@@ -23,7 +23,7 @@
 #define MINIJSON_H
 
 #define MINIJSON_VERSION_MAJOR 1
-#define MINIJSON_VERSION_MINOR 1
+#define MINIJSON_VERSION_MINOR 2
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
@@ -36,11 +36,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <initializer_list>
-#include <istream>
-#include <iterator>
 #include <map>
 #include <ostream>
 #include <string>
@@ -424,7 +421,7 @@ class view {
   }
   // 判定跟着存储种类走：is_int / is_uint / is_double 各自只对应一个 kind 枚举值，
   // 与 kind::integer / kind::uinteger / kind::real 一一对得上（value 侧同义）。
-  // "是不是数值" 由 is_number() 回答；取值时 as_int() 跨这三种转换（判定从严、取值放宽）。
+  // "是不是数值" 由 is_number() 回答；取值时 as<T> 跨这三种转换（判定从严、取值放宽）。
   bool is_int() const { return ok_ && type() == kind::integer; }
   bool is_uint() const { return ok_ && type() == kind::uinteger; }
   bool is_double() const { return ok_ && type() == kind::real; }
@@ -476,57 +473,28 @@ class view {
     return e_.at_key(key).get(r) == simdjson::SUCCESS;
   }
 
-  // ---- 取值（缺失/类型不符返回默认值） ----
-  int64_t as_int(int64_t def = 0) const {
-    if (!ok_) return def;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return v;
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<int64_t>(u);
-    double d;
-    if (e_.get_double().get(d) == simdjson::SUCCESS) return static_cast<int64_t>(d);
-    return def;
-  }
-  uint64_t as_uint(uint64_t def = 0) const {
-    if (!ok_) return def;
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return u;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<uint64_t>(v);
-    return def;
-  }
-  double as_double(double def = 0.0) const {
-    if (!ok_) return def;
-    double d;
-    if (e_.get_double().get(d) == simdjson::SUCCESS) return d;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<double>(v);
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<double>(u);
-    return def;
-  }
-  bool as_bool(bool def = false) const {
-    if (!ok_) return def;
-    bool b;
-    return e_.get_bool().get(b) == simdjson::SUCCESS ? b : def;
-  }
-  // 零拷贝：直接指进 doc 缓冲
+  // ---- 取值：只有两条路，按"借 / 造"分，不按类型分 ----
+  //   sv(def)    借一个 string_view —— 不分配、指进 doc 缓冲，doc 必须活得更久；
+  //   as<T>(def) 造一个值 —— 标量、std::string、vector / map，缺省给 T{}。
+  // 没有 as_int / as_double / str 这些按类型的第二拼写：类型就是模板参数。
   std::string_view sv(std::string_view def = {}) const {
     if (!ok_) return def;
     std::string_view s;
     return e_.get_string().get(s) == simdjson::SUCCESS ? s : def;
   }
-  std::string str(std::string_view def = {}) const { return std::string(sv(def)); }
-
-  // 泛型转换只有一个入口，且与 as_int/as_double/sv/str 一样带默认值：
-  // 缺省就是 T{}，所以 as<int>() 与 as<int>(7) 是同一件事的两种调用。
   template <class T>
   T as(T def = T{}) const {
-    if constexpr (std::is_same_v<T, std::string_view>) return sv(def);
-    else if constexpr (std::is_same_v<T, std::string>) return str(def);
-    else if constexpr (std::is_same_v<T, bool>) return as_bool(def);
-    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(as_double(double(def)));
-    else if constexpr (std::is_integral_v<T>) return static_cast<T>(as_int(int64_t(def)));
+    if constexpr (std::is_same_v<T, std::string>) return std::string(sv(def));
+    // string_view 一律走 sv()：它是"借"，不是"造"，进模板会让两种意图共用一个名字
+    else if constexpr (std::is_same_v<T, std::string_view>) {
+      static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
+    }
+    else if constexpr (std::is_same_v<T, bool>) return bl(def);
+    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
+    else if constexpr (std::is_integral_v<T>) {
+      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64(int64_t(def)));
+      else return static_cast<T>(u64(uint64_t(def)));
+    }
     else { static_assert(!sizeof(T), "unsupported type"); }
   }
 
@@ -574,7 +542,7 @@ class view {
   }
 
   // ---- 迭代 ----
-  struct array_range {
+  struct elements_t {
     class iter_t {
      public:
       iter_t() = default;   // 空哨兵：无效范围上 begin()==end()，不触碰 a_
@@ -595,8 +563,8 @@ class view {
     simdjson::dom::array a_{};
     bool ok_ = false;
   };
-  array_range elements() const {
-    array_range r;
+  elements_t elements() const {
+    elements_t r;
     if (!ok_ || !is_array()) return r;
     simdjson::dom::array a;
     if (e_.get_array().get(a) != simdjson::SUCCESS) return r;
@@ -606,7 +574,7 @@ class view {
   }
 
   // 对象遍历：for (auto [k, v] : o.items())
-  struct object_range {
+  struct items_t {
     class iter_t {
      public:
       iter_t() = default;
@@ -630,8 +598,8 @@ class view {
     simdjson::dom::object o_{};
     bool ok_ = false;
   };
-  object_range items() const {
-    object_range r;
+  items_t items() const {
+    items_t r;
     if (!ok_ || !is_object()) return r;
     simdjson::dom::object o;
     if (e_.get_object().get(o) != simdjson::SUCCESS) return r;
@@ -642,12 +610,9 @@ class view {
 
   // ---- 序列化 ----
   std::string dump(int indent = -1) const { return dump_reserve(indent, 1024); }
+  // 两种 sink：写进现成 string（最快）、或交给任意 ostream（文件 / socket 都覆盖）
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
-  void dump_to(std::FILE* f, int indent = -1) const {
-    const std::string t = dump(indent);
-    if (f) std::fwrite(t.data(), 1, t.size(), f);
-  }
 
   // 与内核的唯一接口：热扫描时拿到底层 element 自己递归。
   // 名字就叫 raw —— 它是逃逸口，不与 elements()（数组遍历）混。
@@ -657,6 +622,41 @@ class view {
   // reserve 是给 doc 用的内部旋钮（doc 知道输入大小，一次分配到位），不进公开签名
   std::string dump_reserve(int indent, size_t reserve) const;
   friend class doc;
+
+  // as<T> 的取值原语：三种数值存储互相兜底（跨类型转换放宽），判定仍由 is_* 从严
+  int64_t i64(int64_t def) const {
+    if (!ok_) return def;
+    int64_t v;
+    if (e_.get_int64().get(v) == simdjson::SUCCESS) return v;
+    uint64_t u;
+    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<int64_t>(u);
+    double d;
+    if (e_.get_double().get(d) == simdjson::SUCCESS) return static_cast<int64_t>(d);
+    return def;
+  }
+  uint64_t u64(uint64_t def) const {
+    if (!ok_) return def;
+    uint64_t u;
+    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return u;
+    int64_t v;
+    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<uint64_t>(v);
+    return def;
+  }
+  double dbl(double def) const {
+    if (!ok_) return def;
+    double d;
+    if (e_.get_double().get(d) == simdjson::SUCCESS) return d;
+    int64_t v;
+    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<double>(v);
+    uint64_t u;
+    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<double>(u);
+    return def;
+  }
+  bool bl(bool def) const {
+    if (!ok_) return def;
+    bool b;
+    return e_.get_bool().get(b) == simdjson::SUCCESS ? b : def;
+  }
 
   simdjson::dom::element e_{};
   bool ok_ = false;
@@ -741,17 +741,13 @@ class doc {
   size_t size() const { return root().size(); }
   bool empty() const { return size() == 0; }
 
-  int64_t as_int(int64_t def = 0) const { return root().as_int(def); }
-  uint64_t as_uint(uint64_t def = 0) const { return root().as_uint(def); }
-  double as_double(double def = 0.0) const { return root().as_double(def); }
-  bool as_bool(bool def = false) const { return root().as_bool(def); }
+  // 取值与 view 同两路：sv(def) 借、as<T>(def) 造（doc 是根句柄，读根不必写 root()）
   std::string_view sv(std::string_view def = {}) const { return root().sv(def); }
-  std::string str(std::string_view def = {}) const { return root().str(def); }
   template <class T>
   T as(T def = T{}) const { return root().as<T>(def); }
 
-  view::array_range elements() const { return root().elements(); }
-  view::object_range items() const { return root().items(); }
+  view::elements_t elements() const { return root().elements(); }
+  view::items_t items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
     return root().dump_reserve(indent, buf_.size() + 32);
@@ -759,10 +755,6 @@ class doc {
 
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
-  void dump_to(std::FILE* f, int indent = -1) const {
-    const std::string t = dump(indent);
-    if (f) std::fwrite(t.data(), 1, t.size(), f);
-  }
 
   std::string_view source() const {
     return std::string_view(buf_.data(), buf_.size());
@@ -900,7 +892,6 @@ class value {
   value(std::string&& s) : k_(kind::string), s_(std::move(s)) {}
   value(std::string_view s) : k_(kind::string), s_(s) {}
   value(double d) : k_(kind::real), d_(d) {}
-  value(float d) : k_(kind::real), d_(double(d)) {}
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
   value(I x) {
     if constexpr (std::is_signed_v<I>) { k_ = kind::integer; i_ = static_cast<long long>(x); }
@@ -1063,12 +1054,6 @@ class value {
     v_.push_back(std::move(x));
   }
   template <class... A>
-  value& emplace_back(A&&... a) {
-    if (k_ == kind::null) k_ = kind::array;
-    if (k_ != kind::array) return sink();
-    v_.emplace_back(std::forward<A>(a)...);
-    return v_.back();
-  }
   bool erase(std::string_view key) {
     if (k_ != kind::object) return false;
     for (size_t i = 0; i < v_.size(); i += 2) {
@@ -1085,51 +1070,23 @@ class value {
     else if (k_ == kind::string) s_.clear();
   }
 
-  // ---- 取标量 / STL ----
-  double as_double(double def = 0.0) const {
-    switch (k_) {
-      case kind::integer: return double(i_);
-      case kind::uinteger: return double(u_);
-      case kind::real: return d_;
-      case kind::boolean: return b_ ? 1.0 : 0.0;
-      default: return def;
-    }
-  }
-  int64_t as_int(int64_t def = 0) const {
-    switch (k_) {
-      case kind::integer: return i_;
-      case kind::uinteger: return static_cast<long long>(u_);
-      case kind::real: return static_cast<long long>(d_);
-      case kind::boolean: return b_ ? 1 : 0;
-      default: return def;
-    }
-  }
-  uint64_t as_uint(uint64_t def = 0) const {
-    switch (k_) {
-      case kind::uinteger: return u_;
-      case kind::integer: return static_cast<unsigned long long>(i_);
-      case kind::real: return static_cast<unsigned long long>(d_);
-      case kind::boolean: return b_ ? 1u : 0u;
-      default: return def;
-    }
-  }
-  bool as_bool(bool def = false) const { return k_ == kind::boolean ? b_ : def; }
+  // ---- 取值：与 view 同一套两条路（借 / 造） ----
   std::string_view sv(std::string_view def = {}) const { return k_ == kind::string ? std::string_view(s_) : def; }
-  std::string str(std::string_view def = {}) const { return std::string(sv(def)); }
-
-  // 泛型转换只有一个入口，与 as_int/as_double/sv/str 一样带默认值：
-  // 缺省就是 T{}；类型不符（或不是容器）时给出 def 本身。
   template <class T>
   T as(T def = T{}) const {
     if constexpr (std::is_same_v<T, std::string>) return k_ == kind::string ? s_ : def;
-    else if constexpr (std::is_same_v<T, std::string_view>) return sv(def);
-    else if constexpr (std::is_same_v<T, const char*>) return k_ == kind::string ? s_.c_str() : (def ? def : "");
+    else if constexpr (std::is_same_v<T, std::string_view>) {
+      static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
+    }
+    else if constexpr (std::is_same_v<T, const char*>) {
+      static_assert(!sizeof(T), "const char* 请用 sv() 或 as<std::string>()：生命周期无法由一个指针表达");
+    }
     else if constexpr (std::is_same_v<T, bool>) return k_ == kind::boolean ? b_ : def;
     else if constexpr (std::is_integral_v<T>) {
-      if constexpr (std::is_signed_v<T>) return static_cast<T>(as_int(int64_t(def)));
-      else return static_cast<T>(as_uint(uint64_t(def)));
+      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64(int64_t(def)));
+      else return static_cast<T>(u64(uint64_t(def)));
     }
-    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(as_double(double(def)));
+    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
     else if constexpr (detail::is_vector<T>::value) {
       using E = typename T::value_type;
       T out;
@@ -1147,7 +1104,7 @@ class value {
 
   // ---- 比较 ----
   bool operator==(const value& o) const {
-    if (is_number() && o.is_number()) return as_double() == o.as_double();
+    if (is_number() && o.is_number()) return dbl(0.0) == o.dbl(0.0);
     if (k_ != o.k_) return false;
     switch (k_) {
       case kind::null: return true;
@@ -1172,10 +1129,8 @@ class value {
     }
   }
   bool operator!=(const value& o) const { return !(*this == o); }
-  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
-  bool operator==(const T& o) const { return *this == value(o); }
-  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
-  bool operator!=(const T& o) const { return !(*this == value(o)); }
+  // 与原生类型比较走隐式构造：v == 5、v == "s"、v == true 都由 value(...) 一次转换完成，
+  // 所以不另设 operator==(const T&) —— 那是同一个意图的第二种拼写。
 
   // 把另一对象的成员并入本对象（同名覆盖）
   void update(const value& o) {
@@ -1201,34 +1156,26 @@ class value {
     wr(out, indent, 0);
   }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
-  void dump_to(std::FILE* f, int indent = -1) const {
-    const std::string t = dump(indent);
-    if (f) std::fwrite(t.data(), 1, t.size(), f);
-  }
-  friend std::ostream& operator<<(std::ostream& os, const value& x) { x.dump_to(os, -1); return os; }
 
   // ---- 解析 ----
-  // 三个入口，三种意图，不设第四个：
-  //   parse(s)            新值（失败得 null）
-  //   parse(s, ec)        新值 + 错误码（程序分支用）
-  //   parse_into(s, out)  解析进你给的对象，可另取人读文案（诊断/复用已有值）
+  // 与 doc 完全对称的两个意图：造新值 parse(...)，复用自身 reload(...)。
+  //   parse(s) / parse(s, ec)      新值（失败得 null / 给 bad_syntax）
+  //   reload(s) / reload(s, ec)    覆盖自身（失败时内容不变），与 doc::reload 同名同义
   static value parse(std::string_view s, comments c = comments::reject) {
     value t;
-    return parse_into(s, t, nullptr, c) ? t : value();
+    return parse_impl(s, t, c) ? t : value();
   }
   static value parse(std::string_view s, err& ec, comments c = comments::reject) {
     value t;
-    std::string msg;
-    if (!parse_into(s, t, &msg, c)) { ec = err::bad_syntax; return value(); }
+    if (!parse_impl(s, t, c)) { ec = err::bad_syntax; return value(); }
     ec = err::ok;
     return t;
   }
-  static bool parse_into(std::string_view s, value& out, std::string* err = nullptr,
-                         comments c = comments::reject);
-  friend std::istream& operator>>(std::istream& is, value& out) {
-    std::string s((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
-    if (!parse_into(s, out)) is.setstate(std::ios::failbit);
-    return is;
+  bool reload(std::string_view s, comments c = comments::reject) { return parse_impl(s, *this, c); }
+  bool reload(std::string_view s, err& ec, comments c = comments::reject) {
+    const bool r = parse_impl(s, *this, c);
+    ec = r ? err::ok : err::bad_syntax;
+    return r;
   }
 
   // 对象成员遍历：for (auto [k, v] : o.items())，kv.first / kv.second（与 std 容器一致）
@@ -1280,6 +1227,38 @@ class value {
   celements_t elements() const { return celements_t(*this); }
 
  private:
+  // 解析实现：先解析进临时值，成功才覆盖目标 —— 失败时内容不变
+  static bool parse_impl(std::string_view s, value& out, comments c);
+
+  // as<T> 的取值原语：数值三种存储互相兜底（与 view 侧同一套规则）
+  int64_t i64(int64_t def) const {
+    switch (k_) {
+      case kind::integer: return i_;
+      case kind::uinteger: return static_cast<int64_t>(u_);
+      case kind::real: return static_cast<int64_t>(d_);
+      case kind::boolean: return b_ ? 1 : 0;
+      default: return def;
+    }
+  }
+  uint64_t u64(uint64_t def) const {
+    switch (k_) {
+      case kind::uinteger: return u_;
+      case kind::integer: return static_cast<uint64_t>(i_);
+      case kind::real: return static_cast<uint64_t>(d_);
+      case kind::boolean: return b_ ? 1u : 0u;
+      default: return def;
+    }
+  }
+  double dbl(double def) const {
+    switch (k_) {
+      case kind::integer: return double(i_);
+      case kind::uinteger: return double(u_);
+      case kind::real: return d_;
+      case kind::boolean: return b_ ? 1.0 : 0.0;
+      default: return def;
+    }
+  }
+
   static constexpr size_t npos = ~size_t(0);
   static uint64_t hsh(std::string_view s) {
     uint64_t h = 1469598103934665603ull;                       // FNV-1a
@@ -1390,11 +1369,9 @@ struct rp {
   const char* e;
   bool ok = true;
   bool cmt = false;
-  std::string* err = nullptr;
 
-  void fail(const char* m) {
-    if (ok) { ok = false; if (err) *err = m; }
-  }
+  // 只有成败：公开错误通道是 err::bad_syntax，不再维护一套人读文案
+  void fail() { ok = false; }
   void ws() {
     for (;;) {
       while (p < e) {
@@ -1407,7 +1384,7 @@ struct rp {
         if (p[1] == '*') {
           p += 2;
           while (e - p >= 2 && !(p[0] == '*' && p[1] == '/')) ++p;
-          if (e - p < 2) { fail("注释未闭合"); return; }
+          if (e - p < 2) { fail(); return; }
           p += 2;
           continue;
         }
@@ -1434,7 +1411,7 @@ struct rp {
     else { o += char(0xF0 | (cp >> 18)); o += char(0x80 | ((cp >> 12) & 0x3F)); o += char(0x80 | ((cp >> 6) & 0x3F)); o += char(0x80 | (cp & 0x3F)); }
   }
   bool str(std::string& o) {
-    if (p >= e || *p != '"') { fail("期望字符串"); return false; }
+    if (p >= e || *p != '"') { fail(); return false; }
     ++p;
     o.clear();
     while (p < e) {
@@ -1442,7 +1419,7 @@ struct rp {
       if (c == '"') { ++p; return true; }
       if (c == '\\') {
         ++p;
-        if (p >= e) { fail("转义截断"); return false; }
+        if (p >= e) { fail(); return false; }
         const char x = *p++;
         switch (x) {
           case '"': o += '"'; break;
@@ -1454,11 +1431,11 @@ struct rp {
           case 'r': o += '\r'; break;
           case 't': o += '\t'; break;
           case 'u': {
-            if (e - p < 4) { fail("\\u 截断"); return false; }
+            if (e - p < 4) { fail(); return false; }
             unsigned cp = 0;
             for (int k = 0; k < 4; ++k) {
               const int h = hex(p[k]);
-              if (h < 0) { fail("\\u 非法十六进制"); return false; }
+              if (h < 0) { fail(); return false; }
               cp = cp * 16 + unsigned(h);
             }
             p += 4;
@@ -1471,15 +1448,15 @@ struct rp {
             put_utf8(o, cp);
             break;
           }
-          default: fail("非法转义"); return false;
+          default: fail(); return false;
         }
         continue;
       }
-      if (c < 0x20) { fail("字符串含裸控制字符"); return false; }
+      if (c < 0x20) { fail(); return false; }
       o += char(c);
       ++p;
     }
-    fail("字符串未闭合");
+    fail();
     return false;
   }
   bool num(value& out) {
@@ -1487,22 +1464,22 @@ struct rp {
     bool neg = false;
     if (p < e && *p == '-') { neg = true; ++p; }
     const char* ip0 = p;
-    if (p >= e) { fail("数字截断"); return false; }
-    if (*p == '0') { ++p; if (p < e && *p >= '0' && *p <= '9') { fail("前导零"); return false; } }
+    if (p >= e) { fail(); return false; }
+    if (*p == '0') { ++p; if (p < e && *p >= '0' && *p <= '9') { fail(); return false; } }
     else if (*p >= '1' && *p <= '9') { while (p < e && *p >= '0' && *p <= '9') ++p; }
-    else { fail("非法数字"); return false; }
+    else { fail(); return false; }
     bool frac = false;
     if (p < e && *p == '.') {
       frac = true;
       ++p;
-      if (p >= e || *p < '0' || *p > '9') { fail("小数位缺失"); return false; }
+      if (p >= e || *p < '0' || *p > '9') { fail(); return false; }
       while (p < e && *p >= '0' && *p <= '9') ++p;
     }
     if (p < e && (*p == 'e' || *p == 'E')) {
       frac = true;
       ++p;
       if (p < e && (*p == '+' || *p == '-')) ++p;
-      if (p >= e || *p < '0' || *p > '9') { fail("指数缺失"); return false; }
+      if (p >= e || *p < '0' || *p > '9') { fail(); return false; }
       while (p < e && *p >= '0' && *p <= '9') ++p;
     }
     if (!frac) {
@@ -1518,17 +1495,17 @@ struct rp {
     }
     double d = 0;
     const auto r = std::from_chars(s0, p, d);
-    if (r.ec != std::errc() || r.ptr != p) { fail("数字越界"); return false; }
+    if (r.ec != std::errc() || r.ptr != p) { fail(); return false; }
     out = value(d);
     return true;
   }
   bool parse_value(value& out, int depth) {
-    if (depth > 512) { fail("嵌套过深"); return false; }
-    if (p >= e) { fail("值缺失"); return false; }
+    if (depth > 512) { fail(); return false; }
+    if (p >= e) { fail(); return false; }
     switch (*p) {
-      case 'n': if (!lit("null")) { fail("非法字面量"); return false; } out = value(); return true;
-      case 't': if (!lit("true")) { fail("非法字面量"); return false; } out = value(true); return true;
-      case 'f': if (!lit("false")) { fail("非法字面量"); return false; } out = value(false); return true;
+      case 'n': if (!lit("null")) { fail(); return false; } out = value(); return true;
+      case 't': if (!lit("true")) { fail(); return false; } out = value(true); return true;
+      case 'f': if (!lit("false")) { fail(); return false; } out = value(false); return true;
       case '"': {
         std::string t;
         if (!str(t)) return false;
@@ -1548,7 +1525,7 @@ struct rp {
           ws();
           if (p < e && *p == ',') { ++p; continue; }
           if (p < e && *p == ']') { ++p; return true; }
-          fail("数组缺 ] 或 ,");
+          fail();
           return false;
         }
       }
@@ -1564,7 +1541,7 @@ struct rp {
           std::string k;
           if (!str(k)) return false;
           ws();
-          if (p >= e || *p != ':') { fail("对象缺冒号"); return false; }
+          if (p >= e || *p != ':') { fail(); return false; }
           ++p;
           ws();
           out.v_.emplace_back(value(std::move(k)));
@@ -1572,7 +1549,7 @@ struct rp {
           ws();
           if (p < e && *p == ',') { ++p; continue; }
           if (p < e && *p == '}') { ++p; return true; }
-          fail("对象缺 } 或 ,");
+          fail();
           return false;
         }
       }
@@ -1599,23 +1576,23 @@ inline value to_value(const view& v) {
       for (auto el : v.elements()) a.push_back(to_value(el));
       return a;
     }
-    case kind::boolean: return value(v.as_bool());
-    case kind::integer: return value(v.as_int());
-    case kind::uinteger: return value(v.as_uint());
-    case kind::real: return value(v.as_double());
+    case kind::boolean: return value(v.as<bool>());
+    case kind::integer: return value(v.as<int64_t>());
+    case kind::uinteger: return value(v.as<uint64_t>());
+    case kind::real: return value(v.as<double>());
     case kind::string: return value(v.sv());
     default: return value();
   }
 }
 
-inline bool value::parse_into(std::string_view s, value& out, std::string* err, comments c) {
-  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow, err};
+inline bool value::parse_impl(std::string_view s, value& out, comments c) {
+  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow};
   R.ws();
   if (!R.ok) return false;
   value tmp;
   if (!R.parse_value(tmp, 0)) return false;
   R.ws();
-  if (R.ok && R.p != R.e) R.fail("多余内容");
+  if (R.ok && R.p != R.e) R.fail();
   if (!R.ok) return false;
   out = std::move(tmp);
   return true;

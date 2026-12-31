@@ -75,13 +75,13 @@ static void canon(mjs::view v, std::string& o) {
   if (!v.valid()) { o += "null"; return; }
   switch (v.type()) {
     case mjs::kind::null: o += "null"; return;
-    case mjs::kind::boolean: o += v.as_bool() ? "true" : "false"; return;
-    case mjs::kind::integer: o += std::to_string(v.as_int()); return;
-    case mjs::kind::uinteger: o += std::to_string(v.as_uint()); return;
+    case mjs::kind::boolean: o += v.as<bool>() ? "true" : "false"; return;
+    case mjs::kind::integer: o += std::to_string(v.as<int64_t>()); return;
+    case mjs::kind::uinteger: o += std::to_string(v.as<uint64_t>()); return;
     case mjs::kind::real: {
-      char t[32]; auto r = std::to_chars(t, t + sizeof t, v.as_double());
+      char t[32]; auto r = std::to_chars(t, t + sizeof t, v.as<double>());
       // 与 std::to_string(double) 不同口径，这里改成 to_string 对齐金标准
-      o += std::to_string(v.as_double());
+      o += std::to_string(v.as<double>());
       (void)r;
       return;
     }
@@ -151,7 +151,7 @@ static void check_file(const char* path) {
 
   // 缺失键：不抛、返回默认、contains 为假
   expect(!d["__definitely_missing__"].valid(), "missing key -> invalid view", path);
-  expect(d["__definitely_missing__"].as_int(-99) == -99, "missing -> default", path);
+  expect(d["__definitely_missing__"].as<int64_t>(-99) == -99, "missing -> default", path);
   expect(!d.contains("__definitely_missing__"), "missing -> contains false", path);
 
   // null 与缺失要能区分
@@ -183,10 +183,10 @@ int main(int argc, char** argv) {
     const char* t = R"({"a":[0,-0.0,1.5,1e308,5e-324,-2.5e-7,true,false,null,""]})";
     auto d = mjs::doc::parse(t);
     expect(d.valid(), "extreme values parse", t);
-    expect(d["a"][size_t(0)].as_int() == 0, "0", t);
-    expect(d["a"][size_t(2)].as_double() == 1.5, "1.5", t);
-    expect(d["a"][size_t(3)].as_double() == 1e308, "1e308", t);
-    expect(d["a"][size_t(4)].as_double() == 5e-324, "5e-324", t);
+    expect(d["a"][size_t(0)].as<int64_t>() == 0, "0", t);
+    expect(d["a"][size_t(2)].as<double>() == 1.5, "1.5", t);
+    expect(d["a"][size_t(3)].as<double>() == 1e308, "1e308", t);
+    expect(d["a"][size_t(4)].as<double>() == 5e-324, "5e-324", t);
     expect(d["a"][size_t(8)].is_null(), "null", t);
     expect(d["a"][size_t(9)].sv().empty(), "empty string", t);
     const std::string rt = d.dump();
@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
     // 直接逐层下钻
     mjs::view cur = d.root();
     for (int i = 0; i < 200 && cur.valid(); ++i) cur = cur["a"];
-    expect(cur.valid() && cur.as_int() == 1, "deep descent", "deep");
+    expect(cur.valid() && cur.as<int64_t>() == 1, "deep descent", "deep");
   }
   // UTF-8 与转义
   {

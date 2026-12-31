@@ -24,7 +24,7 @@ mjs::doc d = mjs::doc::parse(R"({"user":{"name":"ada","tags":["x","y"]}})");
 
 d["user"]["name"].sv();               // "ada" —— 指向 d，零拷贝
 d.find_path("user.tags[1]").sv();     // "y" —— 路径走 find_path，绝不靠嗅探的 find
-d["user"]["missing"].as_int(7);       // 7 —— 不抛异常，不插 null
+d["user"]["missing"].as<int64_t>(7);   // 7 —— 不抛异常，不插 null
 
 mjs::value v = mjs::to_value(d.root());   // 只在必须修改时才物化
 v["user"]["age"] = 36;                    // 像 map 一样改
@@ -53,7 +53,7 @@ v.dump(2);                                // 序列化
 ## 箱子里有什么
 
 - **带类型的路径，只编译一次。** `a.b[2].c` 变成一个 `mjs::path`，循环外建一次、循环内交给 `find_path` / `get_path` 反复用，而不是每次查找都重新切分字符串。
-- **改起来像 map。** `operator[]`、`push_back`、`erase`、`update`、`dump(indent)`、`operator<<` / `>>`，以及和 nlohmann 同一套规则的初始化列表定型（全是键值对就当对象，否则当数组）。
+- **改起来像 map。** `operator[]`、`push_back`、`erase`、`update`、`dump(indent)`，以及和 nlohmann 同一套规则的初始化列表定型（全是键值对就当对象，否则当数组）。
 - **存在性三态。** `contains()` 问在不在；`view`/`doc` 上的 `operator[]` 读但绝不创建（`value` 的 `[]` 会插入，所以那一侧读不插入叫 `find()`）；`get(key, ec)` 与 `get_path(p, ec)` 说明为什么失败——缺失和 null 是两个不同的答案。
 - **对无效视图也安全的遍历。** 对一个缺失的对象写 `for (auto [k, v] : o.items())` 会跑零次，对无效视图也一样。
 
@@ -75,18 +75,18 @@ v.dump(2);                                // 序列化
 |---|---|---|
 | 读单个键 | `operator[]`——只查键，绝不嗅探成路径；`find` 只在 `value` 上，因为那里的 `[]` 会插入 | `d["a.b"]`、`v.find("a.b")` |
 | 读路径 | `find_path` / `get_path`——字面量 `a.b[2].c` 或预编译的 `mjs::path` | `d.find_path("a.b")`、`d.get_path(p, ec)` |
-| 取值、带默认 | `as_<类型>(def)` / `as<T>(def)`——默认值只有这一个机制 | `as_int(0)`、`as<std::string>("")`、`sv(def)` |
-| 转成任意类型 | `as<T>(def = T{})`——只有这一种拼写，`view` 与 `value` 一致，且同一个调用就能给默认值 | `v.as<int>()`、`v.as<std::vector<int>>()` |
+| 取值 | `as<T>(def)`——标量、`std::string`、vector、map 只有这一种拼写；默认值缺省是 `T{}` | `as<int>(0)`、`as<std::string>("")`、`as<std::vector<int>>()` |
+| 借一个字符串 | `sv(def)`——指进 doc 缓冲的 `string_view`，零拷贝；唯一不造值的读法 | `d["name"].sv()` |
 | 判断类型 | `is_<类型>`，一个谓词对应一个 `kind` | `is_int` ↔ `kind::integer` |
 | 问成组的问题 | `is_number` / `is_structured` | |
 | 类型分派 | `type()` 返回 `mjs::kind` | `switch (v.type())` |
 | 存在性+原因 | `get(key, ec)` / `get_path(p, ec)`——`no_such_key`、`no_such_index`、`type_mismatch`、`bad_path` 分开 | `d.get("k", ec)`、`d.get_path("a.b", ec)` |
 | 大小 | `size()` = 元素个数；字符串恒为 0，长度走 `sv().size()` | |
-| 序列化 | `dump(indent)` / `dump_to(sink, indent)`，三种 sink 在三个类型上都有 | `dump_to(os)`、`dump_to(file)` |
+| 序列化 | `dump(indent)` / `dump_to(sink, indent)`——两种 sink（现成的 `std::string`，或任意 `ostream`），三个类型上都有 | `dump_to(s)`、`dump_to(os)` |
 | 物化 | 只有一个入口：`to_value(view)` → `value` | |
 | 造空容器 | `empty_array()` / `empty_object()`——`empty_` 让它不会被读成谓词 | |
 | 对象第 i 个键 | `key(i)`，与 `path::token::key` 同一个词 | |
-| 解析 | 三个意图三个名字：`parse(s)`、`parse(s, ec)`、`parse_into(s, out)`；`adopt(padded)` 接管缓冲，`reload(s, ec)` 复用 parser | `doc::adopt(std::move(pad))` |
+| 解析 | 两个意图两个名字，`doc` 与 `value` 完全一致：`parse(s)` / `parse(s, ec)` 造新值，`reload(s)` / `reload(s, ec)` 覆盖自身；`doc::adopt(padded)` 接管已有缓冲 | `doc::adopt(std::move(pad))`、`v.reload(s)` |
 | 允许注释 | `mjs::comments::allow`，绝不用裸 `true` | `parse(s, comments::allow)` |
 | 有效性 | `valid()` + `explicit operator bool`，`view`、`doc`、`path` 一致；`path::empty()` 表示“什么都没编译出来” | `if (!p.valid())` |
 
@@ -94,7 +94,7 @@ v.dump(2);                                // 序列化
 
 - **查找不猜，`find` 只在它站得住的地方存在。** 对 `{"a.b":1,"a":{"b":2}}`，`d["a.b"]` 给 `1`，`find_path("a.b")` 给 `2`；会嗅探的查找——“里面有连点，那一定是路径”——会静默返回另一个值，而带点的键（`example.com`、`metrics.p99`）太常见了。`view`/`doc` 上再放一个 `find` 只是 `[]` 的第二种拼写，因为那里的 `[]` 本来就不插入；只有 `[]` 会插入 null 的 `value` 才有 `find`。
 - **`size()` 不随接收者改含义。** 它数数组元素和对象成员，`view` 与 `value` 上是同一个答案；字符串恒为 0，长度用 `sv().size()`。`empty()` 遵守同一条规则。
-- **谓词只对应一个枚举值，不取宽松读法。** `is_int` 是“按有符号整数存”，`is_uint` 是“按无符号存”，`is_double` 是“按实数存”——两个类型上都各对应一个 `kind`。“到底是不是数”由 `is_number()` 回答；`as_int()` 仍然跨这三种做转换，于是判定从严、取值放宽。
+- **谓词只对应一个枚举值，不取宽松读法。** `is_int` 是“按有符号整数存”，`is_uint` 是“按无符号存”，`is_double` 是“按实数存”——两个类型上都各对应一个 `kind`。“到底是不是数”由 `is_number()` 回答；`as<int64_t>()` 仍然跨这三种做转换，于是判定从严、取值放宽。
 
 错误码只有三种形状、没有同义形容词：缺失用 `no_such_key` / `no_such_index`，语法错用 `bad_path` / `bad_syntax`，类型不符用 `type_mismatch`。每一个都能被真实调用产出（api_gate 逐个断言），`err_name()` 逐字拼出每一个。这两个在 `view`/`doc` 上还句柄，在 `value` 上还指针（`nullptr` 即缺失）——这是刻意留下的唯一不对称：为了藏住它去造一个 `value_ref`，付出的理解成本比省下的更多。实现细节（`outbuf`、`put_string`、`dump_double`、递归 dumper、手写解析器）全部收进 `mjs::detail`，所以在 `mjs::` 上补全，看到的只有公开面。
 
@@ -185,8 +185,8 @@ try { ... } catch (const json::exception& e) { ... }   // S11 错误即异常
 ```cpp
 // minijson
 mjs::doc d = mjs::doc::parse(buf);         // S1  嵌套读取 —— 写法相同
-int a = d["user"]["age"].as_int();
-int b = d["user"]["missing"].as_int(0);    // S2  缺失键：无效视图，读作默认值
+int a = d["user"]["age"].as<int>();
+int b = d["user"]["missing"].as<int>(0);  // S2  缺失键：无效视图，读作默认值
 mjs::path p("user.tags[1]");               // S3  深层路径，只编译一次
 auto t = d.find_path(p).sv();
 bool has = d["user"].contains("age");      // S4  区分缺失与 null，一次调用；另有 get(k, ec) 与 get_path
@@ -223,6 +223,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **视图不可修改。** 这是零代价的价格；先调 `to_value()`。
 - **不做 `flatten` / `unflatten` / `merge_patch` / JSON Pointer 字符串 API。** 路径是 `a.b[2].c`，编译成 `mjs::path`。
 - **不做 CBOR / UBJSON / MessagePack / SAX 适配器。**
+- **不留第二拼写。** 没有 `as_int` / `as_double` / `str`（那是 `as<T>(def)`）、没有 `FILE*` sink 与 `operator<<` / `>>`（那是 `dump_to(os)`）、没有 `parse_into`（那是 `reload`）、没有 `emplace_back`（那是 `push_back`）。每一条删除都由 `dev/api_gate.cpp` 在编译期断言。
 - **不做 `at()` / `count()`。** `operator[]` 与 `find()` 读但不创建，`contains()` 问在不在；这里什么都不抛，`at()` 没有意义。
 - **重复键：** 查找时后者胜出；两者都保留在遍历顺序里（nlohmann 会静默丢掉前一个）。
 
@@ -231,7 +232,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **`doc` 拥有缓冲。** 一个 `view` 只在那个 `doc` 存活且未被重新加载期间有效——这是所有零拷贝解析器的契约，也正是 `to_value()` 存在的原因。
 - **数字保真。** 整数保持 `int64`/`uint64`；浮点总是带小数点或指数序列化，所以 `1.0` 往返之后仍是浮点，`-0.0` 仍保留符号。
 - **键序处处保留**：解析、dump、遍历。
-- **缺失键不是错误。** 对无效视图调 `as_int(7)` 返回 7；`for (auto v : d["missing"].elements())` 跑零次而不是崩溃。
+- **缺失键不是错误。** 对无效视图调 `as<int64_t>(7)` 返回 7；`for (auto v : d["missing"].elements())` 跑零次而不是崩溃。
 
 ## 安装
 
@@ -247,7 +248,8 @@ g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson app.cpp third_party/
 bash dev/gate.sh     # 8 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
                      # -fno-exceptions 可编、5 个语料的读层黄金对拍、
                      # 写层往返、单头文件检查、显式依赖检查、
-                     # 命名契约（find_path 与 []、get 与 get_path、size、is_*、as<T>）
+                     # 命名契约（find_path 与 []、get 与 get_path、sv 与 as<T>），
+                     # 以及每一条被删拼写都由编译期断言确认不存在
 bash dev/bench.sh    # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
 ```
 

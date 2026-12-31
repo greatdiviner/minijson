@@ -35,15 +35,15 @@ int main() {
     j["nested"]["arr"][0] = 1;
     j["nested"]["arr"][2] = 3;
     ck(j.dump() == R"({"name":"mjs","ver":3,"ok":true,"pi":3.5,"tags":["a","b"],"nested":{"x":1,"arr":[1,null,3]}})", "build+dump");
-    ck(j["ver"].as_int() == 3, "as_int");
+    ck(j["ver"].as<int64_t>() == 3, "as<int64_t>");
     ck(j["tags"].size() == 2 && j["tags"][1] == "b", "size/index/compare");
     ck(j.contains("name") && !j.contains("nope"), "contains");
     ck(j.contains("name") && !j.contains("nope"), "contains 到位");
-    ck(j["nope"].as_int(42) == 42 && j["ver"].as_int(0) == 3, "as_int 带默认值");
+    ck(j["nope"].as<int64_t>(42) == 42 && j["ver"].as<int64_t>(0) == 3, "as<int64_t> 带默认值");
     ck(j.erase("ok") && !j.contains("ok"), "erase");
     ck(j["absent"].is_null(), "missing -> null");
     j["pi"] = 4;                                    // 类型从 double 换成 int
-    ck(j["pi"].is_int() && j["pi"].as_int() == 4, "retype");
+    ck(j["pi"].is_int() && j["pi"].as<int64_t>() == 4, "retype");
     value o2 = value::empty_object();
     o2["ver"] = 9;
     o2["extra"] = {1, 2};
@@ -58,12 +58,10 @@ int main() {
     ck(a == b, "object order-insensitive equal");
     // 流输出 / 流输入
     std::ostringstream os;
-    os << value({{"a", 1}});
-    ck(os.str() == R"({"a":1})", "operator<<");
-    std::istringstream is(R"({"q":[1,2,3],"r":"s"})");
-    value in2;
-    is >> in2;
-    ck(!is.fail() && in2["q"][2] == 3 && in2["r"] == "s", "operator>>");
+    os << value({{"a", 1}}).dump();
+    ck(os.str() == R"({"a":1})", "dump 写进 ostream");
+    value in2 = value::parse("[]");
+    ck(in2.reload(R"({"q":[1,2,3],"r":"s"})") && in2["q"][2] == 3 && in2["r"] == "s", "reload 覆盖自身");
   }
 
   // ---------- 2. initializer_list 定型 ----------
@@ -94,7 +92,6 @@ int main() {
   // ---------- 4. 精确整数 / 转义 / 注释 ----------
   {
     value p;
-    std::string err;
     const char* txt = R"({
       // 行注释
       "a": 1, /* 块注释 */ "b": [1, 2, {"c": "d"}],
@@ -103,16 +100,15 @@ int main() {
       "esc": "a\"b\\c\n\t\u00e9\ud83d\ude00",
       "f": -1.25e-3, "acc": true
     })";
-    ck(value::parse_into(txt, p, &err, mjs::comments::allow), "parse with comments");
-    ck(err.empty(), "no error");
-    ck(p["big"].as_uint() == 18446744073709551615ull, "uint64 exact");
-    ck(p["neg"].as_int() == -9223372036854775807ll, "int64 exact");
+    ck(p.reload(txt, mjs::comments::allow), "reload with comments");
+    ck(p["big"].as<uint64_t>() == 18446744073709551615ull, "uint64 exact");
+    ck(p["neg"].as<int64_t>() == -9223372036854775807ll, "int64 exact");
     ck(p["esc"].as<std::string>() == "a\"b\\c\n\t\xc3\xa9\xf0\x9f\x98\x80", "escape + surrogate");
-    ck(p["f"].as_double() == -1.25e-3, "double");
+    ck(p["f"].as<double>() == -1.25e-3, "double");
     ck(value::parse(p.dump()) == p && value::parse(p.dump(4)) == p, "text roundtrip");
     // 不带注释开关时 // 必须被拒
     value q;
-    ck(!value::parse_into("{\"a\":1} // x", q), "trailing comment rejected by default");
+    ck(!q.reload("{\"a\":1} // x"), "trailing comment rejected by default");
   }
 
   // ---------- 5. 非法输入必须拒绝 ----------
@@ -121,8 +117,7 @@ int main() {
                           "\"\\q\"", "+1", "1.", ".5", "[", "{\"a\" 1}", "\"a\nb\"", "nullx"};
     for (const char* b : bads) {
       value t;
-      std::string e;
-      ck(!value::parse_into(b, t, &e), b);
+      ck(!t.reload(b), b);
     }
   }
 
@@ -134,11 +129,10 @@ int main() {
     for (const char* f : corp) {
       const std::string s = slurp(f);
       value a;
-      std::string err;
-      ck(value::parse_into(s, a, &err), f);
+      ck(a.reload(s), f);
       const std::string d1 = a.dump();
       value b2;
-      ck(value::parse_into(d1, b2, &err), f);
+      ck(b2.reload(d1), f);
       ck(a == b2, f);
       ck(b2.dump() == d1, f);          // dump 幂等
       // 与只读视图（simdjson 内核）转出来的值一致
@@ -156,10 +150,9 @@ int main() {
       std::snprintf(name, sizeof name, "data/fuzz/f%03d.json", i);
       const std::string s = slurp(name);
       value a;
-      std::string err;
-      if (value::parse_into(s, a, &err)) {
+      if (a.reload(s)) {
         value b2;
-        ck(value::parse_into(a.dump(), b2, &err) && a == b2, name);
+        ck(b2.reload(a.dump()) && a == b2, name);
       }
     }
     // NDJSON（一行一篇）：逐行解析，20000 篇
@@ -170,7 +163,7 @@ int main() {
       while (pos < s.size()) {
         size_t e = s.find('\n', pos);
         if (e == std::string::npos) e = s.size();
-        if (e > pos) { value t; std::string er; if (!value::parse_into(std::string_view(s.data() + pos, e - pos), t, &er)) { allok = false; break; } ++cnt; }
+        if (e > pos) { value t; if (!t.reload(std::string_view(s.data() + pos, e - pos))) { allok = false; break; } ++cnt; }
         pos = e + 1;
       }
       ck(allok && cnt == 20000, "ndjson 20000 docs");

@@ -100,9 +100,9 @@ static void scan_sj(dom::element e, acc& a) {
 
 static void scan_v(mjs::view v, acc& a) {
   switch (v.type()) {
-    case mjs::kind::integer:  a.i += v.as_int();  return;
-    case mjs::kind::uinteger: a.i += static_cast<long long>(v.as_uint()); return;
-    case mjs::kind::real:     a.d += v.as_double(); return;
+    case mjs::kind::integer:  a.i += v.as<int64_t>();  return;
+    case mjs::kind::uinteger: a.i += static_cast<long long>(v.as<uint64_t>()); return;
+    case mjs::kind::real:     a.d += v.as<double>(); return;
     case mjs::kind::string:   a.s += v.sv().size(); return;
     case mjs::kind::array:
       for (auto x : v.elements()) scan_v(x, a);
@@ -124,7 +124,7 @@ static void scan_jv(const mjs::value& j, acc& a) {
     return;
   }
   if (j.is_string()) {
-    a.s += j.as<std::string_view>().size();
+    a.s += j.sv().size();
     return;
   }
   if (j.is_int() || j.is_uint()) a.i += j.as<long long>();
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
     });
     const auto t_val_p = best(N, [&] {
       mjs::value v;
-      if (mjs::value::parse_into(s, v)) g_sink += 1;
+      if (v.reload(s)) g_sink += 1;
     });
     double t_nl_p = 0;
 #if MJ_HAVE_NLOHMANN
@@ -340,7 +340,7 @@ int main(int argc, char** argv) {
     });
     const auto t_val_n = best(N, [&] {
       mjs::value j;
-      if (!mjs::value::parse_into(s, j)) return;
+      if (!j.reload(s)) return;
       acc a;
       scan_jv(j, a);
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
