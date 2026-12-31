@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 4
-#define MINIJSON_VERSION_PATCH 0
+#define MINIJSON_VERSION_PATCH 1
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -92,6 +92,10 @@ class value;
 //  其余一律收在这里，免得 IDE 补全和文档被 outbuf / put_* / hex_digits 这类名字占满。
 // ============================================================================
 namespace detail {
+
+// 序列化统一入口（实现见文件后半段）：源码区间用于判定"这个串需不需要转义"
+inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve, bool no_esc,
+                           const char* src_lo, const char* src_hi);
 
 // 序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
 inline void dump_string(std::string& o, std::string_view s) {
@@ -820,7 +824,9 @@ class doc {
   auto items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
-    return root().dump_reserve(indent, buf_.size() + 32, no_esc());
+    if (!ok_) { std::string out = "null"; return out; }
+    return detail::dump_dom(elem_, indent, buf_.size() + 32, no_esc(), buf_.data(),
+                            buf_.data() + buf_.size());
   }
 
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
@@ -854,8 +860,12 @@ namespace detail {
 // 每个节点只做一次 switch 和一次取值。
 // 紧凑 / 缩进两套编译期分支：indent 是运行时参数时每个节点都要判 indent>=0，
 // 模板化之后紧凑路径把换行、缩进、冒号后空格这些分支全部消掉（数字密集语料实测有效）。
+// src_lo/src_hi：整个文档的源码缓冲区间。simdjson 只在字符串**含转义**时才把它写进
+// string_buf，不含转义的串仍然指着源缓冲本身——所以"指针落在源码区间内"就等于
+// "这个串不需要转义"，比重新扫一遍快得多（扫一遍约占 dump 时间的一半）。
 template <bool Pretty>
-inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level, bool no_esc) {
+inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level, bool no_esc,
+                     const char* src_lo, const char* src_hi) {
   using et = simdjson::dom::element_type;
   switch (e.type()) {
     case et::NULL_VALUE: o.put("null", 4); return;
@@ -877,9 +887,11 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
     case et::DOUBLE: put_double(o, e.get_double().value_unsafe()); return;
     case et::STRING: {
       const std::string_view s = e.get_string().value_unsafe();
-      // 整篇源码里一个反斜杠都没有时，字符串里必然没有需要转义的字符，整段搬即可
-      if (no_esc) { o.put('"'); o.put(s.data(), s.size()); o.put('"'); }
-      else put_string(o, s);
+      const char* d = s.data();
+      // 整篇无转义，或这个串本身就指着源码（含转义的串会被搬进 string_buf）：整段搬
+      if (no_esc || (src_lo != nullptr && d >= src_lo && d < src_hi)) {
+        o.put('"'); o.put(d, s.size()); o.put('"');
+      } else put_string(o, s);
       return;
     }
     case et::ARRAY: {
@@ -892,7 +904,7 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
         if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
         if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        put_elem<Pretty>(o, el, indent, level + 1, no_esc);
+        put_elem<Pretty>(o, el, indent, level + 1, no_esc, src_lo, src_hi);
       }
       if (Pretty) {
         o.put('\n');
@@ -911,11 +923,15 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
         if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
         if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        if (no_esc) { o.put('"'); o.put(kv.key.data(), kv.key.size()); o.put('"'); }
-        else put_string(o, kv.key);
+        {
+          const char* kd = kv.key.data();
+          if (no_esc || (src_lo != nullptr && kd >= src_lo && kd < src_hi)) {
+            o.put('"'); o.put(kd, kv.key.size()); o.put('"');
+          } else put_string(o, kv.key);
+        }
         o.put(':');
         if (Pretty) o.put(' ');
-        put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc);
+        put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc, src_lo, src_hi);
       }
       if (Pretty) {
         o.put('\n');
@@ -927,17 +943,21 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
     default: o.put("null", 4); return;
   }
 }
+inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve, bool no_esc,
+                            const char* src_lo, const char* src_hi) {
+  std::string out;
+  if (reserve) out.reserve(reserve);
+  outbuf b(out, reserve ? reserve : 256);
+  if (indent < 0) put_elem<false>(b, e, -1, 0, no_esc, src_lo, src_hi);
+  else put_elem<true>(b, e, indent, 0, no_esc, src_lo, src_hi);
+  b.finish();
+  return out;
+}
 }  // namespace detail
 
 inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) const {
-  std::string out;
-  if (!ok_) { out += "null"; return out; }
-  if (reserve) out.reserve(reserve);
-  detail::outbuf b(out, reserve ? reserve : 256);
-  if (indent < 0) detail::put_elem<false>(b, e_, -1, 0, no_esc);
-  else detail::put_elem<true>(b, e_, indent, 0, no_esc);
-  b.finish();
-  return out;
+  if (!ok_) { std::string out = "null"; return out; }
+  return detail::dump_dom(e_, indent, reserve, no_esc, nullptr, nullptr);
 }
 
 namespace detail {

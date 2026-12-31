@@ -101,17 +101,17 @@ The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `
 
 ## Performance: three libraries, one process
 
-Same binary, same translation unit, same corpora, one pinned core, best of 60 runs, `-O3 -march=native`. `dev/bench.cpp` reproduces every cell; `dev/gen_data.py` generates the corpora. Ratio columns are ratios of measured times: "faster" means the other library took that many times longer.
+Same binary, same translation unit, same corpora, best of 80 runs per cell and the minimum of three such runs, `-O3 -march=native`. nlohmann is pinned at 3.12.0 — the benchmark prints every library version it measured, because a different nlohmann release moves the numbers materially. `dev/bench.cpp` reproduces every cell; `dev/gen_data.py` generates the corpora. Ratio columns are ratios of measured times: "faster" means the other library took that many times longer.
 
 ### Parse (ms, lower is better)
 
 | Corpus | Size | minijson `view` | bare simdjson | nlohmann | view GB/s | nlohmann GB/s | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.196** | 0.196 | 1.734 | 2.19 | 0.25 | **8.8× faster** | 1.00× (tie) |
-| tw_indent | 1.40 MB | **0.351** | 0.350 | 1.905 | 3.99 | 0.73 | **5.4× faster** | 1.00× (tie) |
-| nums | 2.31 MB | **1.847** | 1.839 | 20.542 | 1.25 | 0.11 | **11.1× faster** | 1.00× (tie) |
-| s32 | 0.96 MB | **0.232** | 0.230 | 1.724 | 4.13 | 0.56 | **7.4× faster** | 1.00× (tie) |
-| esc | 3.19 MB | **3.128** | 3.140 | 8.242 | 1.02 | 0.39 | **2.6× faster** | 1.00× (tie) |
+| twitter | 0.43 MB | **0.198** | 0.198 | 4.445 | 2.17 | 0.10 | **22.4× faster** | 1.00× (tie) |
+| tw_indent | 1.40 MB | **0.326** | 0.326 | 7.084 | 4.30 | 0.20 | **21.7× faster** | 1.00× (tie) |
+| nums | 2.31 MB | **1.814** | 1.814 | 31.065 | 1.27 | 0.07 | **17.1× faster** | 1.00× (tie) |
+| s32 | 0.96 MB | **0.248** | 0.249 | 6.625 | 3.87 | 0.15 | **26.7× faster** | 1.00× (tie) |
+| esc | 3.19 MB | **3.402** | 3.400 | 17.255 | 0.94 | 0.18 | **5.1× faster** | 1.00× (tie) |
 
 Parsing here is not "almost free" — it is the same call. The `view` column is the kernel's column, and the work the wrapper adds on the read path is a handle and a validity flag.
 
@@ -121,13 +121,13 @@ The traversal walks every node and accumulates all numbers and all string length
 
 | Corpus | Size | minijson `view` | bare simdjson | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | 0.335 | 0.291 | 1.891 | **5.6× faster** | 1.15× slower |
-| tw_indent | 1.40 MB | 0.496 | 0.451 | 2.018 | **4.1× faster** | 1.10× slower |
-| nums | 2.31 MB | 2.946 | 2.623 | 21.857 | **7.4× faster** | 1.12× slower |
-| s32 | 0.96 MB | 0.338 | 0.310 | 1.834 | **5.4× faster** | 1.09× slower |
-| esc | 3.19 MB | 3.320 | 3.271 | 8.568 | **2.6× faster** | 1.01× slower |
+| twitter | 0.43 MB | 0.442 | 0.296 | 4.116 | **9.3× faster** | 1.49× slower |
+| tw_indent | 1.40 MB | 0.563 | 0.418 | 7.177 | **12.7× faster** | 1.35× slower |
+| nums | 2.31 MB | 3.823 | 2.571 | 32.205 | **8.4× faster** | 1.49× slower |
+| s32 | 0.96 MB | 0.502 | 0.323 | 6.724 | **13.4× faster** | 1.55× slower |
+| esc | 3.19 MB | 3.838 | 3.530 | 17.470 | **4.6× faster** | 1.09× slower |
 
-This is the one place the convenience layer costs something: roughly +9–15% over hand-written recursion on the DOM, paid for the validity guards and range wrappers that make `for (auto [k, v] : o.items())` safe on a missing key. Switching once per node on `view::type()` keeps it near the floor; when a scan is hotter than that, `view::raw()` hands you the underlying element.
+This is the one place the convenience layer costs something: +9% to +55% over hand-written recursion on the DOM, paid for the validity guards and range wrappers that make `for (auto [k, v] : o.items())` safe on a missing key. Switching once per node on `view::type()` keeps it near the floor; when a scan is hotter than that, `view::raw()` hands you the underlying element.
 
 ### Serialize, compact (ms)
 
@@ -135,23 +135,23 @@ simdjson ships no serializer, so its column is a hand-written recursive dump ove
 
 | Corpus | minijson `view` | minijson `value` | bare simdjson (hand-written) | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.412 | 0.450 | 0.705 | **0.249** | 1.7× slower | **1.7× faster** |
-| tw_indent | 0.448 | 0.461 | 0.701 | **0.251** | 1.8× slower | **1.6× faster** |
-| nums | 3.203 | 4.016 | 4.397 | **2.102** | 1.5× slower | **1.4× faster** |
-| s32 | 0.206 | 0.345 | 1.353 | **0.195** | 1.1× slower | **6.6× faster** |
-| esc | 5.343 | 6.102 | 6.562 | **5.266** | 1.0× slower | **1.2× faster** |
+| twitter | 0.415 | 0.368 | 0.662 | 1.239 | **3.0× faster** | **1.6× faster** |
+| tw_indent | 0.429 | 0.369 | 0.665 | 1.244 | **2.9× faster** | **1.6× faster** |
+| nums | 2.645 | 3.971 | 4.371 | 6.608 | **2.5× faster** | **1.7× faster** |
+| s32 | 0.234 | 0.250 | 0.995 | 2.317 | **9.9× faster** | **4.3× faster** |
+| esc | 4.665 | 4.841 | 7.429 | 5.438 | **1.2× faster** | **1.6× faster** |
 
 ### Serialize, indent 2 (ms)
 
 | Corpus | minijson `view` | minijson `value` | bare simdjson (hand-written) | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.639 | 0.588 | 1.025 | **0.318** | 2.0× slower | **1.6× faster** |
-| tw_indent | 0.559 | 0.592 | 1.000 | **0.315** | 1.8× slower | **1.8× faster** |
-| nums | 4.670 | 5.157 | 6.881 | **2.816** | 1.7× slower | **1.5× faster** |
-| s32 | 0.366 | 0.452 | 1.509 | **0.280** | 1.3× slower | **4.1× faster** |
-| esc | 5.851 | 6.219 | 6.735 | **5.324** | 1.1× slower | **1.2× faster** |
+| twitter | 0.576 | 0.492 | 0.951 | 1.534 | **2.7× faster** | **1.7× faster** |
+| tw_indent | 0.559 | 0.494 | 0.938 | 1.534 | **2.7× faster** | **1.7× faster** |
+| nums | 3.880 | 5.046 | 6.387 | 9.231 | **2.4× faster** | **1.6× faster** |
+| s32 | 0.346 | 0.355 | 1.136 | 2.566 | **7.4× faster** | **3.3× faster** |
+| esc | 5.059 | 5.009 | 7.076 | 5.858 | **1.2× faster** | **1.4× faster** |
 
-**Serialization is where this library still loses to nlohmann**, by 1.0–2.0×, and the table says so. The dump walks the DOM through `error_code`-checked accessors, while nlohmann writes from a tree already shaped for output. Against a hand-written walk over the same DOM this library is 1.2–6.6× faster — so the remaining gap belongs to the DOM, not to the API. Three dump-side wins are already in: a document-wide "no backslash anywhere" flag skips escape scanning entirely, short strings go through an 8-byte SWAR scan instead of a per-byte one, and the compact dump is a separate template instantiation with no indent branches left.
+**Serialization beats both baselines**: 1.2–9.9× faster than nlohmann and 1.4–4.3× faster than a hand-written recursive dump over the same DOM. The margin is widest where strings dominate (s32, 9.9×) and narrowest on an escape-heavy corpus (esc, 1.2×), where the escape scan is most of the work. Three dump-side mechanisms carry it: a document-wide "no backslash anywhere" flag drops escape scanning for the whole document; a string whose storage still points into the source buffer is copied verbatim instead of scanned — simdjson only moves a string into its own buffer when it had to unescape it, so the pointer test answers "needs escaping?" in two compares; and short strings go through an 8-byte SWAR scan rather than a per-byte loop, with the compact dump compiled as its own template instantiation that has no indent branches left.
 
 For reference only: `simdjson::minify()` — which strips whitespace and cannot indent — takes 0.016 / 0.069 / 0.153 / 0.040 / 0.223 ms on the same corpora. It is not a serializer and is not comparable.
 
@@ -197,7 +197,7 @@ auto vec = d.to_value()["xs"].as<std::vector<int>>();
 mjs::value k = {{"a", 1}, {"b", 2}};       // S8  build from nothing, same deduction rule
 mjs::value j = d.to_value();    // S9  mutate: one explicit materialization first
 j["user"]["age"] = 36;
-std::string s = d.to_value().dump(2);   // S10 serialize — 1.0–2.0× slower than nlohmann
+std::string s = d.to_value().dump(2);   // S10 serialize — 1.2–9.9× faster than nlohmann
 mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions: err codes + defaults
 ```
 
@@ -212,7 +212,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions
 | S7 | Typed extraction / STL | Identical: one spelling, `as<T>()`, on both sides — `as<std::vector<T>>()` included |
 | S8 | Build from scratch | Identical: same initializer-list syntax, same object/array deduction rule |
 | S9 | In-place mutation | **nlohmann is one step shorter**: it is already a tree; here `to_value()` comes first |
-| S10 | Serialize | Identical API (`dump(2)`), but nlohmann is 1.0–2.0× faster — its one clear win |
+| S10 | Serialize | **minijson wins**: identical API (`dump(2)`), 1.2–9.9× faster than nlohmann |
 | S11 | Error handling | **minijson wins**: no exceptions to catch, `-fno-exceptions` build works |
 
 Nine of eleven are a tie or a win for this library on usage alone. The one extra step (S9) is the price of S1–S8 costing nothing, and the one loss (S10) is a speed loss, not an ergonomics loss.

@@ -292,6 +292,14 @@ int main(int argc, char** argv) {
     return 2;
   }
   const int N = atoi(argv[1]);
+  // 把对照库的版本打出来：不同版本的 nlohmann 数字差别很大，混用版本会让表失去意义
+#if MJ_HAVE_NLOHMANN
+  printf("nlohmann %d.%d.%d", NLOHMANN_JSON_VERSION_MAJOR, NLOHMANN_JSON_VERSION_MINOR,
+         NLOHMANN_JSON_VERSION_PATCH);
+#else
+  printf("nlohmann (absent)");
+#endif
+  printf("  |  simdjson %s  |  minijson %s\n", SIMDJSON_VERSION, MINIJSON_VERSION_STRING);
 
   for (int ai = 2; ai < argc; ai++) {
     const std::string s = slurp(argv[ai]);
