@@ -74,26 +74,26 @@ static void bare_serialize(dom::element e, std::string& o) {
 static void canon(mjs::view v, std::string& o) {
   if (!v.valid()) { o += "null"; return; }
   switch (v.type()) {
-    case dom::element_type::NULL_VALUE: o += "null"; return;
-    case dom::element_type::BOOL: o += v.as_bool() ? "true" : "false"; return;
-    case dom::element_type::INT64: o += std::to_string(v.as_int()); return;
-    case dom::element_type::UINT64: o += std::to_string(v.as_uint()); return;
-    case dom::element_type::DOUBLE: {
+    case mjs::kind::null: o += "null"; return;
+    case mjs::kind::boolean: o += v.as_bool() ? "true" : "false"; return;
+    case mjs::kind::integer: o += std::to_string(v.as_int()); return;
+    case mjs::kind::uinteger: o += std::to_string(v.as_uint()); return;
+    case mjs::kind::real: {
       char t[32]; auto r = std::to_chars(t, t + sizeof t, v.as_double());
       // 与 std::to_string(double) 不同口径，这里改成 to_string 对齐金标准
       o += std::to_string(v.as_double());
       (void)r;
       return;
     }
-    case dom::element_type::STRING: bare_ser_str(o, v.sv()); return;
-    case dom::element_type::ARRAY: {
-      auto a = v.items();
+    case mjs::kind::string: bare_ser_str(o, v.sv()); return;
+    case mjs::kind::array: {
+      auto a = v.elements();
       o.push_back('['); bool first = true;
       for (auto x : a) { if (!first) o.push_back(','); first = false; canon(x, o); }
       o.push_back(']'); return;
     }
-    case dom::element_type::OBJECT: {
-      auto ob = v.entries();
+    case mjs::kind::object: {
+      auto ob = v.items();
       o.push_back('{'); bool first = true;
       for (auto kv : ob) {
         if (!first) o.push_back(','); first = false;

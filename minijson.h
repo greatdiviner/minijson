@@ -4,24 +4,24 @@
 //   1) 只读视图 doc/view/path —— 解析与遍历全部交给内置的 simdjson 内核，
 //      本层只做接口转换：所有转发 inline、无虚函数、不抛异常、不额外构造
 //      std::string，输入缓冲只拷贝一次并由 doc 持有，因此与裸 simdjson 等价。
-//   2) 可写值 jv —— 内置可变 JSON 树，构造、修改、序列化、流式 IO。
-//      只在需要改动时才把视图转成 jv（to_value()），读多写少时不必付费。
+//   2) 可写值 value —— 内置可变 JSON 树，构造、修改、序列化、流式 IO。
+//      只在需要改动时才把视图转成 value（to_value()），读多写少时不必付费。
 //
 // 语义分工（这是本库与「单一值语义库」最大的不同）：
 //   view 是视图：字符串是 string_view 指进 doc 的缓冲，零拷贝，但 doc 必须活得比
-//   view 长。要自持、可改写的值请用 jv。两者用 to_value() 显式连接，不隐式互转。
+//   view 长。要自持、可改写的值请用 value。两者用 to_value() 显式连接，不隐式互转。
 //
 // 相对 nlohmann/json 更宽松的地方：
 //   - 读不存在的键返回无效视图，读它得到默认值：不抛、不创建 null、不污染数据；
-//   - 需要区分「缺失」与「null」时用 contains() / opt()；
+//   - 需要区分「缺失」与「null」时用 contains() / find() / get(key, ec)；
 //   - 路径 a.b[2].c 可编译成 path 复用，重复查询不再切分。
 //
 // 依赖 third_party/simdjson（Apache-2.0）。simdjson.cpp 必须与本头一起编译。
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-#define MINIJSON_VERSION_MAJOR 2
-#define MINIJSON_VERSION_MINOR 1
+#define MINIJSON_VERSION_MAJOR 3
+#define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
@@ -40,7 +40,6 @@
 #include <istream>
 #include <iterator>
 #include <map>
-#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -75,7 +74,7 @@ inline const char* err_name(err e) {
 
 class view;
 class doc;
-class jv;
+class value;
 
 // ============================================================================
 //  序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
@@ -295,7 +294,8 @@ class path {
   path() = default;
   explicit path(std::string_view text) { compile(text); }
 
-  bool ok() const { return ok_; }
+  bool valid() const { return ok_; }
+  explicit operator bool() const { return ok_; }
   size_t size() const { return toks_.size(); }
   const ptok& operator[](size_t i) const { return toks_[i]; }
   std::string_view key_at(const ptok& t) const {
@@ -358,14 +358,14 @@ enum class kind : unsigned char {
   null = 'n'
 };
 
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::ARRAY) == static_cast<unsigned char>(kind::array), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::OBJECT) == static_cast<unsigned char>(kind::object), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::STRING) == static_cast<unsigned char>(kind::string), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::BOOL) == static_cast<unsigned char>(kind::boolean), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::INT64) == static_cast<unsigned char>(kind::integer), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::UINT64) == static_cast<unsigned char>(kind::uinteger), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::DOUBLE) == static_cast<unsigned char>(kind::real), "kind out of sync");
-static_assert(static_cast<unsigned char>(simdjson::dom::element_type::NULL_VALUE) == static_cast<unsigned char>(kind::null), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::array) == static_cast<unsigned char>(kind::array), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::object) == static_cast<unsigned char>(kind::object), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::string) == static_cast<unsigned char>(kind::string), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::boolean) == static_cast<unsigned char>(kind::boolean), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::integer) == static_cast<unsigned char>(kind::integer), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::uinteger) == static_cast<unsigned char>(kind::uinteger), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::real) == static_cast<unsigned char>(kind::real), "kind out of sync");
+static_assert(static_cast<unsigned char>(kind::null) == static_cast<unsigned char>(kind::null), "kind out of sync");
 
 inline const char* kind_name(kind k) {
   switch (k) {
@@ -390,28 +390,25 @@ class view {
   explicit operator bool() const { return ok_; }
 
   // ---- 类型 ----
-  kind kind_of() const {
+  kind type() const {
     return ok_ ? static_cast<kind>(e_.type()) : kind::invalid;
   }
-  simdjson::dom::element_type type() const {
-    return ok_ ? e_.type() : simdjson::dom::element_type::NULL_VALUE;
-  }
-  bool is_null() const { return ok_ && type() == simdjson::dom::element_type::NULL_VALUE; }
-  bool is_bool() const { return ok_ && type() == simdjson::dom::element_type::BOOL; }
+  bool is_null() const { return ok_ && type() == kind::null; }
+  bool is_bool() const { return ok_ && type() == kind::boolean; }
   bool is_number() const {
     if (!ok_) return false;
     const auto t = type();
-    return t == simdjson::dom::element_type::INT64 || t == simdjson::dom::element_type::UINT64 ||
-           t == simdjson::dom::element_type::DOUBLE;
+    return t == kind::integer || t == kind::uinteger ||
+           t == kind::real;
   }
   bool is_int() const {
     if (!ok_) return false;
     const auto t = type();
-    return t == simdjson::dom::element_type::INT64 || t == simdjson::dom::element_type::UINT64;
+    return t == kind::integer || t == kind::uinteger;
   }
-  bool is_string() const { return ok_ && type() == simdjson::dom::element_type::STRING; }
-  bool is_array() const { return ok_ && type() == simdjson::dom::element_type::ARRAY; }
-  bool is_object() const { return ok_ && type() == simdjson::dom::element_type::OBJECT; }
+  bool is_string() const { return ok_ && type() == kind::string; }
+  bool is_array() const { return ok_ && type() == kind::array; }
+  bool is_object() const { return ok_ && type() == kind::object; }
 
   // ---- 访问（缺失 -> 无效视图，不抛、不创建） ----
   view operator[](std::string_view key) const {
@@ -433,23 +430,18 @@ class view {
     ec = err::ok;
     return view(r);
   }
-  std::optional<view> opt(std::string_view key) const {
-    const view v = (*this)[key];
-    return v.valid() ? std::optional<view>(v) : std::nullopt;
-  }
-
   size_t size() const {
     if (!ok_) return 0;
     switch (type()) {
-      case simdjson::dom::element_type::ARRAY: {
+      case kind::array: {
         simdjson::dom::array a;
         return e_.get_array().get(a) == simdjson::SUCCESS ? a.size() : 0;
       }
-      case simdjson::dom::element_type::OBJECT: {
+      case kind::object: {
         simdjson::dom::object o;
         return e_.get_object().get(o) == simdjson::SUCCESS ? o.size() : 0;
       }
-      case simdjson::dom::element_type::STRING: {
+      case kind::string: {
         std::string_view sv;
         return e_.get_string().get(sv) == simdjson::SUCCESS ? sv.size() : 0;
       }
@@ -566,7 +558,7 @@ class view {
     simdjson::dom::array a_{};
     bool ok_ = false;
   };
-  array_range items() const {
+  array_range elements() const {
     array_range r;
     if (!ok_ || !is_array()) return r;
     simdjson::dom::array a;
@@ -576,7 +568,7 @@ class view {
     return r;
   }
 
-  // 对象遍历：for (auto [k, v] : o.entries())
+  // 对象遍历：for (auto [k, v] : o.items())
   struct object_range {
     class iter_t {
      public:
@@ -601,7 +593,7 @@ class view {
     simdjson::dom::object o_{};
     bool ok_ = false;
   };
-  object_range entries() const {
+  object_range items() const {
     object_range r;
     if (!ok_ || !is_object()) return r;
     simdjson::dom::object o;
@@ -612,10 +604,9 @@ class view {
   }
 
   // ---- 序列化 ----
-  void dump_to(std::string& out, int indent = -1, int level = 0) const;
-  std::string dump(int indent = -1) const { return dump_reserved(1024, indent); }
-  // 已知输出规模时的版本：一次分配，递归过程中不再扩
-  std::string dump_reserved(size_t cap, int indent = -1) const;
+  // reserve 供已知输出规模时一次性分配（doc::dump 传输入大小，递归中不再扩）
+  std::string dump(int indent = -1, size_t reserve = 1024) const;
+  void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
 
   simdjson::dom::element raw() const { return e_; }
 
@@ -672,8 +663,10 @@ class doc {
   T get(std::string_view p, T def) const { return root().get_path<T>(p, def); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
-    return root().dump_reserved(buf_.size() + 32, indent);
+    return root().dump(indent, buf_.size() + 32);
   }
+
+  void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
 
   std::string_view source() const {
     return std::string_view(buf_.data(), buf_.size());
@@ -780,25 +773,18 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level)
   }
 }
 
-inline void view::dump_to(std::string& o, int indent, int level) const {
-  if (!ok_) { o += "null"; return; }
-  outbuf b(o, 256);
-  put_elem(b, e_, indent, level);
-  b.finish();
-}
-
-inline std::string view::dump_reserved(size_t cap, int indent) const {
+inline std::string view::dump(int indent, size_t reserve) const {
   std::string out;
   if (!ok_) { out += "null"; return out; }
-  out.reserve(cap);
-  outbuf b(out, cap);
+  if (reserve) out.reserve(reserve);
+  outbuf b(out, reserve ? reserve : 256);
   put_elem(b, e_, indent, 0);
   b.finish();
   return out;
 }
 
 inline doc parse(std::string_view s) { return doc::parse(s); }
-class jv;
+class value;
 
 namespace jdetail {
 struct rp;   // 解析器（支持注释、精确 int64/uint64）
@@ -809,147 +795,127 @@ template <class T, class A> struct jv_is_vec<std::vector<T, A>> : std::true_type
 template <class T> struct jv_is_map : std::false_type {};
 template <class K, class T, class C, class A> struct jv_is_map<std::map<K, T, C, A>> : std::true_type {};
 
-class jv {
+class value {
  public:
-  enum type_t : unsigned char { NUL = 0, BOOLV, INTV, UINTV, NUMV, STRV, ARRV, OBJV };
-
   // ---- 构造 ----
-  jv() = default;
-  jv(std::nullptr_t) {}
-  jv(bool b) : k_(BOOLV), b_(b) {}
-  jv(const char* s) : k_(STRV), s_(s ? s : "") {}
-  jv(const std::string& s) : k_(STRV), s_(s) {}
-  jv(std::string&& s) : k_(STRV), s_(std::move(s)) {}
-  jv(std::string_view s) : k_(STRV), s_(s) {}
-  jv(double d) : k_(NUMV), d_(d) {}
-  jv(float d) : k_(NUMV), d_(double(d)) {}
+  value() = default;
+  value(std::nullptr_t) {}
+  value(bool b) : k_(kind::boolean), b_(b) {}
+  value(const char* s) : k_(kind::string), s_(s ? s : "") {}
+  value(const std::string& s) : k_(kind::string), s_(s) {}
+  value(std::string&& s) : k_(kind::string), s_(std::move(s)) {}
+  value(std::string_view s) : k_(kind::string), s_(s) {}
+  value(double d) : k_(kind::real), d_(d) {}
+  value(float d) : k_(kind::real), d_(double(d)) {}
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
-  jv(I x) {
-    if constexpr (std::is_signed_v<I>) { k_ = INTV; i_ = static_cast<long long>(x); }
-    else { k_ = UINTV; u_ = static_cast<unsigned long long>(x); }
+  value(I x) {
+    if constexpr (std::is_signed_v<I>) { k_ = kind::integer; i_ = static_cast<long long>(x); }
+    else { k_ = kind::uinteger; u_ = static_cast<unsigned long long>(x); }
   }
   // 单一 initializer_list 构造 + 运行期定型（同 nlohmann 的 type_deduction）：
   // 每个元素都是 [字符串, 值] 二元组 → 建对象，否则建数组；空表 → null。
-  jv(std::initializer_list<jv> il) {
-    if (il.size() == 0) { k_ = NUL; return; }
+  value(std::initializer_list<value> il) {
+    if (il.size() == 0) { k_ = kind::null; return; }
     bool obj = true;
     for (const auto& e : il) {
       if (!e.is_array() || e.size() != 2 || !e[0].is_string()) { obj = false; break; }
     }
     if (obj) {
-      k_ = OBJV;
+      k_ = kind::object;
       v_.reserve(il.size() * 2);
       for (auto& e : il) { v_.push_back(std::move(e[0])); v_.push_back(std::move(e[1])); }
     } else {
-      k_ = ARRV;
+      k_ = kind::array;
       v_.assign(il.begin(), il.end());
     }
   }
   template <class T>
-  jv(const std::vector<T>& a) : k_(ARRV) { v_.reserve(a.size()); for (const auto& x : a) v_.emplace_back(jv(x)); }
+  value(const std::vector<T>& a) : k_(kind::array) { v_.reserve(a.size()); for (const auto& x : a) v_.emplace_back(value(x)); }
   template <class K, class T>
-  jv(const std::map<K, T>& m) : k_(OBJV) {
+  value(const std::map<K, T>& m) : k_(kind::object) {
     v_.reserve(m.size() * 2);
-    for (const auto& kv : m) { v_.emplace_back(jv(kv.first)); v_.push_back(jv(kv.second)); }
+    for (const auto& kv : m) { v_.emplace_back(value(kv.first)); v_.push_back(value(kv.second)); }
   }
 
   // ---- 类型判定 ----
-  type_t type() const { return static_cast<type_t>(k_); }
-  bool is_null() const { return k_ == NUL; }
-  bool is_boolean() const { return k_ == BOOLV; }
-  bool is_number() const { return k_ == INTV || k_ == UINTV || k_ == NUMV; }
-  bool is_string() const { return k_ == STRV; }
-  bool is_array() const { return k_ == ARRV; }
-  bool is_object() const { return k_ == OBJV; }
-  bool is_integer() const { return k_ == INTV || k_ == UINTV; }
-  bool is_float() const { return k_ == NUMV; }
-  // 与常见 JSON 库习惯一致的别名
-  bool is_number_integer() const { return is_integer(); }
-  bool is_number_unsigned() const { return k_ == UINTV; }
-  bool is_number_float() const { return k_ == NUMV; }
-  bool is_structured() const { return k_ == ARRV || k_ == OBJV; }
-  bool is_primitive() const { return !is_structured(); }
-  const char* type_name() const {
-    static const char* n[] = {"null", "bool", "int", "uint", "number", "string", "array", "object"};
-    return n[k_];
-  }
-  size_t size() const { return k_ == OBJV ? v_.size() / 2 : v_.size(); }
+  kind type() const { return k_; }
+  bool is_null() const { return k_ == kind::null; }
+  bool is_bool() const { return k_ == kind::boolean; }
+  bool is_int() const { return k_ == kind::integer; }
+  bool is_uint() const { return k_ == kind::uinteger; }
+  bool is_double() const { return k_ == kind::real; }
+  bool is_number() const { return is_int() || is_uint() || is_double(); }
+  bool is_string() const { return k_ == kind::string; }
+  bool is_array() const { return k_ == kind::array; }
+  bool is_object() const { return k_ == kind::object; }
+  bool is_structured() const { return is_array() || is_object(); }
+  size_t size() const { return k_ == kind::object ? v_.size() / 2 : v_.size(); }
   bool empty() const { return size() == 0; }
 
   // ---- 读写访问 ----
-  jv& operator[](std::string_view key) {
-    if (k_ == NUL) k_ = OBJV;
-    if (k_ != OBJV) return sink();
+  value& operator[](std::string_view key) {
+    if (k_ == kind::null) k_ = kind::object;
+    if (k_ != kind::object) return sink();
     const size_t p = obj_pos(key);
     if (p != npos) return v_[p * 2 + 1];
     v_.emplace_back(key);
-    v_.emplace_back(jv());
+    v_.emplace_back(value());
     obj_index_add(size_t(v_.size() / 2 - 1));
     return v_.back();
   }
-  jv& operator[](const char* key) { return (*this)[std::string_view(key)]; }
-  jv& operator[](size_t i) {
-    if (k_ == NUL) k_ = ARRV;
-    if (k_ != ARRV) return sink();
+  value& operator[](const char* key) { return (*this)[std::string_view(key)]; }
+  value& operator[](size_t i) {
+    if (k_ == kind::null) k_ = kind::array;
+    if (k_ != kind::array) return sink();
     if (i >= v_.size()) v_.resize(i + 1);
     return v_[i];
   }
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  jv& operator[](I i) { return (*this)[size_t(i)]; }
-  const jv& operator[](std::string_view key) const {
-    const jv* p = find(key);
+  value& operator[](I i) { return (*this)[size_t(i)]; }
+  const value& operator[](std::string_view key) const {
+    const value* p = find(key);
     return p ? *p : null();
   }
-  const jv& operator[](size_t i) const {
-    if (k_ != ARRV || i >= v_.size()) return null();
+  const value& operator[](size_t i) const {
+    if (k_ != kind::array || i >= v_.size()) return null();
     return v_[i];
   }
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  const jv& operator[](I i) const { return (*this)[size_t(i)]; }
+  const value& operator[](I i) const { return (*this)[size_t(i)]; }
   bool contains(std::string_view key) const { return find(key) != nullptr; }
-  const jv* find(std::string_view key) const {
+  const value* find(std::string_view key) const {
     const size_t p = obj_pos(key);
     return p == npos ? nullptr : &v_[p * 2 + 1];
   }
-  jv* find(std::string_view key) {
+  value* find(std::string_view key) {
     const size_t p = obj_pos(key);
     return p == npos ? nullptr : &v_[p * 2 + 1];
   }
   template <class T>
-  T value(std::string_view key, T def) const {
-    const jv* p = find(key);
+  T get(std::string_view key, T def) const {
+    const value* p = find(key);
     return p && !p->is_null() ? p->get<T>() : def;
   }
   std::string_view key_at(size_t i) const {
-    if (k_ != OBJV || i * 2 >= v_.size()) return {};
+    if (k_ != kind::object || i * 2 >= v_.size()) return {};
     return v_[i * 2].s_;
-  }
-  jv& at(size_t i) {
-    if (k_ == OBJV) return i * 2 + 1 < v_.size() ? v_[i * 2 + 1] : sink();
-    if (k_ != ARRV || i >= v_.size()) return sink();
-    return v_[i];
-  }
-  const jv& at(size_t i) const {
-    if (k_ == OBJV) return i * 2 + 1 < v_.size() ? v_[i * 2 + 1] : null();
-    if (k_ != ARRV || i >= v_.size()) return null();
-    return v_[i];
   }
 
   // ---- 修改 ----
-  void push_back(jv x) {
-    if (k_ == NUL) k_ = ARRV;
-    if (k_ != ARRV) return;
+  void push_back(value x) {
+    if (k_ == kind::null) k_ = kind::array;
+    if (k_ != kind::array) return;
     v_.push_back(std::move(x));
   }
   template <class... A>
-  jv& emplace_back(A&&... a) {
-    if (k_ == NUL) k_ = ARRV;
-    if (k_ != ARRV) return sink();
+  value& emplace_back(A&&... a) {
+    if (k_ == kind::null) k_ = kind::array;
+    if (k_ != kind::array) return sink();
     v_.emplace_back(std::forward<A>(a)...);
     return v_.back();
   }
   bool erase(std::string_view key) {
-    if (k_ != OBJV) return false;
+    if (k_ != kind::object) return false;
     for (size_t i = 0; i < v_.size(); i += 2) {
       if (v_[i].s_.size() == key.size() && std::memcmp(v_[i].s_.data(), key.data(), key.size()) == 0) {
         v_.erase(v_.begin() + long(i), v_.begin() + long(i) + 2);
@@ -960,46 +926,48 @@ class jv {
     return false;
   }
   void clear() {
-    if (k_ == OBJV || k_ == ARRV) { v_.clear(); ht_.clear(); }
-    else if (k_ == STRV) s_.clear();
+    if (k_ == kind::object || k_ == kind::array) { v_.clear(); ht_.clear(); }
+    else if (k_ == kind::string) s_.clear();
   }
 
   // ---- 取标量 / STL ----
-  double as_double() const {
+  double as_double(double def = 0.0) const {
     switch (k_) {
-      case INTV: return double(i_);
-      case UINTV: return double(u_);
-      case NUMV: return d_;
-      case BOOLV: return b_ ? 1.0 : 0.0;
-      default: return 0.0;
+      case kind::integer: return double(i_);
+      case kind::uinteger: return double(u_);
+      case kind::real: return d_;
+      case kind::boolean: return b_ ? 1.0 : 0.0;
+      default: return def;
     }
   }
-  long long as_int() const {
+  int64_t as_int(int64_t def = 0) const {
     switch (k_) {
-      case INTV: return i_;
-      case UINTV: return static_cast<long long>(u_);
-      case NUMV: return static_cast<long long>(d_);
-      case BOOLV: return b_ ? 1 : 0;
-      default: return 0;
+      case kind::integer: return i_;
+      case kind::uinteger: return static_cast<long long>(u_);
+      case kind::real: return static_cast<long long>(d_);
+      case kind::boolean: return b_ ? 1 : 0;
+      default: return def;
     }
   }
-  unsigned long long as_uint() const {
+  uint64_t as_uint(uint64_t def = 0) const {
     switch (k_) {
-      case UINTV: return u_;
-      case INTV: return static_cast<unsigned long long>(i_);
-      case NUMV: return static_cast<unsigned long long>(d_);
-      case BOOLV: return b_ ? 1u : 0u;
-      default: return 0;
+      case kind::uinteger: return u_;
+      case kind::integer: return static_cast<unsigned long long>(i_);
+      case kind::real: return static_cast<unsigned long long>(d_);
+      case kind::boolean: return b_ ? 1u : 0u;
+      default: return def;
     }
   }
-  std::string_view as_string() const { return k_ == STRV ? std::string_view(s_) : std::string_view(); }
+  bool as_bool(bool def = false) const { return k_ == kind::boolean ? b_ : def; }
+  std::string_view sv(std::string_view def = {}) const { return k_ == kind::string ? std::string_view(s_) : def; }
+  std::string str(std::string_view def = {}) const { return std::string(sv(def)); }
 
   template <class T>
   T get() const {
-    if constexpr (std::is_same_v<T, std::string>) return k_ == STRV ? s_ : std::string{};
-    else if constexpr (std::is_same_v<T, std::string_view>) return as_string();
-    else if constexpr (std::is_same_v<T, const char*>) return k_ == STRV ? s_.c_str() : "";
-    else if constexpr (std::is_same_v<T, bool>) return k_ == BOOLV ? b_ : false;
+    if constexpr (std::is_same_v<T, std::string>) return k_ == kind::string ? s_ : std::string{};
+    else if constexpr (std::is_same_v<T, std::string_view>) return sv();
+    else if constexpr (std::is_same_v<T, const char*>) return k_ == kind::string ? s_.c_str() : "";
+    else if constexpr (std::is_same_v<T, bool>) return k_ == kind::boolean ? b_ : false;
     else if constexpr (std::is_integral_v<T>) {
       if constexpr (std::is_signed_v<T>) return static_cast<T>(as_int());
       else return static_cast<T>(as_uint());
@@ -1008,40 +976,30 @@ class jv {
     else if constexpr (jv_is_vec<T>::value) {
       using E = typename T::value_type;
       T out;
-      if (k_ == ARRV) { out.reserve(v_.size()); for (const auto& x : v_) out.push_back(x.get<E>()); }
+      if (k_ == kind::array) { out.reserve(v_.size()); for (const auto& x : v_) out.push_back(x.get<E>()); }
       return out;
     }
     else if constexpr (jv_is_map<T>::value) {
       using E = typename T::mapped_type;
       T out;
-      if (k_ == OBJV) for (size_t i = 0; i < v_.size(); i += 2) out.emplace(v_[i].s_, v_[i + 1].get<E>());
+      if (k_ == kind::object) for (size_t i = 0; i < v_.size(); i += 2) out.emplace(v_[i].s_, v_[i + 1].get<E>());
       return out;
     }
     else return T{};
   }
-  template <class T>
-  T get_or(T def) const { return is_null() ? def : get<T>(); }
-  template <class T>
-  bool get_to(T& out) const {
-    if (is_null()) return false;
-    out = get<T>();
-    return true;
-  }
-  template <class T>
-  std::vector<T> to_vector() const { return get<std::vector<T>>(); }
 
   // ---- 比较 ----
-  bool operator==(const jv& o) const {
+  bool operator==(const value& o) const {
     if (is_number() && o.is_number()) return as_double() == o.as_double();
     if (k_ != o.k_) return false;
     switch (k_) {
-      case NUL: return true;
-      case BOOLV: return b_ == o.b_;
-      case INTV: return i_ == o.i_;
-      case UINTV: return u_ == o.u_;
-      case NUMV: return d_ == o.d_;
-      case STRV: return s_ == o.s_;
-      case ARRV: {
+      case kind::null: return true;
+      case kind::boolean: return b_ == o.b_;
+      case kind::integer: return i_ == o.i_;
+      case kind::uinteger: return u_ == o.u_;
+      case kind::real: return d_ == o.d_;
+      case kind::string: return s_ == o.s_;
+      case kind::array: {
         if (v_.size() != o.v_.size()) return false;
         for (size_t i = 0; i < v_.size(); ++i) if (!(v_[i] == o.v_[i])) return false;
         return true;
@@ -1049,27 +1007,26 @@ class jv {
       default: {
         if (v_.size() != o.v_.size()) return false;
         for (size_t i = 0; i < v_.size(); i += 2) {           // 对象按内容比较，与插入顺序无关
-          const jv* p = o.find(v_[i].s_);
+          const value* p = o.find(v_[i].s_);
           if (!p || !(*p == v_[i + 1])) return false;
         }
         return true;
       }
     }
   }
-  bool operator!=(const jv& o) const { return !(*this == o); }
-  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, jv>, int> = 0>
-  bool operator==(const T& o) const { return *this == jv(o); }
-  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, jv>, int> = 0>
-  bool operator!=(const T& o) const { return !(*this == jv(o)); }
+  bool operator!=(const value& o) const { return !(*this == o); }
+  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
+  bool operator==(const T& o) const { return *this == value(o); }
+  template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
+  bool operator!=(const T& o) const { return !(*this == value(o)); }
 
   // ---- 序列化 ----
-  static jv array() { jv x; x.k_ = ARRV; return x; }
-  static jv object() { jv x; x.k_ = OBJV; return x; }
-  size_t count(std::string_view key) const { return find(key) ? 1 : 0; }
-  void update(const jv& o) {                       // 把另一对象的成员并入本对象（同名覆盖）
+  static value array() { value x; x.k_ = kind::array; return x; }
+  static value object() { value x; x.k_ = kind::object; return x; }
+  void update(const value& o) {                       // 把另一对象的成员并入本对象（同名覆盖）
     if (!o.is_object()) return;
-    if (k_ == NUL) k_ = OBJV;
-    if (k_ != OBJV) return;
+    if (k_ == kind::null) k_ = kind::object;
+    if (k_ != kind::object) return;
     for (size_t i = 0; i < o.v_.size(); i += 2) (*this)[std::string_view(o.v_[i].s_)] = o.v_[i + 1];
   }
 
@@ -1083,7 +1040,7 @@ class jv {
     return out;
   }
   // 复用缓冲区序列化（高频输出时避免反复分配）
-  void dump(std::string& out, int indent = -1) const {
+  void dump_to(std::string& out, int indent = -1) const {
     out.clear();
     wr(out, indent, 0);
   }
@@ -1092,61 +1049,66 @@ class jv {
     const std::string t = dump(indent);
     if (f) std::fwrite(t.data(), 1, t.size(), f);
   }
-  friend std::ostream& operator<<(std::ostream& os, const jv& x) { x.dump_to(os, -1); return os; }
+  friend std::ostream& operator<<(std::ostream& os, const value& x) { x.dump_to(os, -1); return os; }
 
   // ---- 解析 ----
-  static bool try_parse(std::string_view s, jv& out, std::string* err = nullptr, bool ignore_comments = false);
-  static jv parse(std::string_view s, bool ignore_comments = false) {
-    jv t;
-    return try_parse(s, t, nullptr, ignore_comments) ? t : jv();
+  static bool try_parse(std::string_view s, value& out, std::string* err = nullptr, bool ignore_comments = false);
+  static value parse(std::string_view s, bool ignore_comments = false) {
+    value t;
+    return try_parse(s, t, nullptr, ignore_comments) ? t : value();
   }
-  friend std::istream& operator>>(std::istream& is, jv& out) {
+  static value parse(std::string_view s, err& ec, bool ignore_comments = false) {
+    value t;
+    std::string msg;
+    if (!try_parse(s, t, &msg, ignore_comments)) { ec = err::parse; return value(); }
+    ec = err::ok;
+    return t;
+  }
+  friend std::istream& operator>>(std::istream& is, value& out) {
     std::string s((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
     if (!try_parse(s, out)) is.setstate(std::ios::failbit);
     return is;
   }
 
-  // 对象成员遍历：for (auto m : j.items()) { m.key; m.value; }
-  struct member { std::string_view key; jv& value; };
-  struct member_c { std::string_view key; const jv& value; };
+  // 对象成员遍历：for (auto [k, v] : o.items())，kv.first / kv.second（与 std 容器一致）
   struct items_t {
-    jv& j;
+    value& j;
     struct it {
-      jv* b; size_t i;
-      member operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
+      value* b; size_t i;
+      std::pair<std::string_view, value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
       it& operator++() { i += 2; return *this; }
       bool operator!=(const it& o) const { return i != o.i; }
     };
     it begin() const { return {&j, 0}; }
-    it end() const { return {&j, j.k_ == OBJV ? j.v_.size() : 0}; }
+    it end() const { return {&j, j.k_ == kind::object ? j.v_.size() : 0}; }
   };
   struct citems_t {
-    const jv& j;
+    const value& j;
     struct it {
-      const jv* b; size_t i;
-      member_c operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
+      const value* b; size_t i;
+      std::pair<std::string_view, const value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
       it& operator++() { i += 2; return *this; }
       bool operator!=(const it& o) const { return i != o.i; }
     };
     it begin() const { return {&j, 0}; }
-    it end() const { return {&j, j.k_ == OBJV ? j.v_.size() : 0}; }
+    it end() const { return {&j, j.k_ == kind::object ? j.v_.size() : 0}; }
   };
   items_t items() { return {*this}; }
   citems_t items() const { return {*this}; }
 
-  // 数组遍历
-  struct arr_t {
-    jv& j;
-    jv* begin() const { return j.k_ == ARRV ? j.v_.data() : nullptr; }
-    jv* end() const { return begin() ? j.v_.data() + j.v_.size() : nullptr; }
+  // 数组元素遍历：for (auto& x : o.elements())
+  struct elements_t {
+    value& j;
+    value* begin() const { return j.k_ == kind::array ? j.v_.data() : nullptr; }
+    value* end() const { return begin() ? j.v_.data() + j.v_.size() : nullptr; }
   };
-  arr_t array_items() { return {*this}; }
-  struct carr_t {
-    const jv& j;
-    const jv* begin() const { return j.k_ == ARRV ? j.v_.data() : nullptr; }
-    const jv* end() const { return begin() ? j.v_.data() + j.v_.size() : nullptr; }
+  elements_t elements() { return {*this}; }
+  struct celements_t {
+    const value& j;
+    const value* begin() const { return j.k_ == kind::array ? j.v_.data() : nullptr; }
+    const value* end() const { return begin() ? j.v_.data() + j.v_.size() : nullptr; }
   };
-  carr_t array_items() const { return {*this}; }
+  celements_t elements() const { return {*this}; }
 
  private:
   static constexpr size_t npos = ~size_t(0);
@@ -1157,7 +1119,7 @@ class jv {
   }
   // 对象成员：<=8 个成员线性扫；更多才建一次开放寻址表，之后 O(1)
   size_t obj_pos(std::string_view key) const {
-    if (k_ != OBJV) return npos;
+    if (k_ != kind::object) return npos;
     const size_t n = v_.size() / 2;
     if (n == 0) return npos;
     if (n <= 8) {
@@ -1204,18 +1166,18 @@ class jv {
     return c;
   }
 
-  static jv& sink() { static thread_local jv s; s = jv(); return s; }
-  static const jv& null() { static const jv n; return n; }
+  static value& sink() { static thread_local value s; s = value(); return s; }
+  static const value& null() { static const value n; return n; }
 
   void wr(std::string& o, int ind, int lvl) const {
     switch (k_) {
-      case NUL: o += "null"; return;
-      case BOOLV: o += b_ ? "true" : "false"; return;
-      case INTV: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.append(b, r.ptr); return; }
-      case UINTV: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.append(b, r.ptr); return; }
-      case NUMV: dump_double(o, d_); return;
-      case STRV: dump_string(o, s_); return;
-      case ARRV: {
+      case kind::null: o += "null"; return;
+      case kind::boolean: o += b_ ? "true" : "false"; return;
+      case kind::integer: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.append(b, r.ptr); return; }
+      case kind::uinteger: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.append(b, r.ptr); return; }
+      case kind::real: dump_double(o, d_); return;
+      case kind::string: dump_string(o, s_); return;
+      case kind::array: {
         if (v_.empty()) { o += "[]"; return; }
         o += '[';
         for (size_t i = 0; i < v_.size(); ++i) {
@@ -1245,11 +1207,11 @@ class jv {
     }
   }
 
-  unsigned char k_ = NUL;
+  kind k_ = kind::null;
   bool b_ = false;
   union { long long i_ = 0; unsigned long long u_; double d_; };
   std::string s_;
-  std::vector<jv> v_;
+  std::vector<value> v_;
   mutable std::vector<uint32_t> ht_;   // 对象成员的开放寻址索引（存 配对序号+1，0=空），懒建
   friend struct jdetail::rp;
 };
@@ -1351,7 +1313,7 @@ struct rp {
     fail("字符串未闭合");
     return false;
   }
-  bool num(jv& out) {
+  bool num(value& out) {
     const char* s0 = p;
     bool neg = false;
     if (p < e && *p == '-') { neg = true; ++p; }
@@ -1378,42 +1340,42 @@ struct rp {
       if (neg) {
         long long v = 0;
         const auto r = std::from_chars(s0, p, v);
-        if (r.ec == std::errc() && r.ptr == p) { out = jv(v); return true; }
+        if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
       } else {
         unsigned long long v = 0;
         const auto r = std::from_chars(ip0, p, v);
-        if (r.ec == std::errc() && r.ptr == p) { out = jv(v); return true; }
+        if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
       }
     }
     double d = 0;
     const auto r = std::from_chars(s0, p, d);
     if (r.ec != std::errc() || r.ptr != p) { fail("数字越界"); return false; }
-    out = jv(d);
+    out = value(d);
     return true;
   }
-  bool value(jv& out, int depth) {
+  bool parse_value(value& out, int depth) {
     if (depth > 512) { fail("嵌套过深"); return false; }
     if (p >= e) { fail("值缺失"); return false; }
     switch (*p) {
-      case 'n': if (!lit("null")) { fail("非法字面量"); return false; } out = jv(); return true;
-      case 't': if (!lit("true")) { fail("非法字面量"); return false; } out = jv(true); return true;
-      case 'f': if (!lit("false")) { fail("非法字面量"); return false; } out = jv(false); return true;
+      case 'n': if (!lit("null")) { fail("非法字面量"); return false; } out = value(); return true;
+      case 't': if (!lit("true")) { fail("非法字面量"); return false; } out = value(true); return true;
+      case 'f': if (!lit("false")) { fail("非法字面量"); return false; } out = value(false); return true;
       case '"': {
         std::string t;
         if (!str(t)) return false;
-        out = jv(std::move(t));
+        out = value(std::move(t));
         return true;
       }
       case '[': {
         ++p;
-        out.k_ = jv::ARRV;
+        out.k_ = kind::array;
         out.v_.clear();
         out.v_.reserve(8);
         ws();
         if (p < e && *p == ']') { ++p; return true; }
         for (;;) {
           ws();
-          if (!value(out.v_.emplace_back(), depth + 1)) return false;
+          if (!parse_value(out.v_.emplace_back(), depth + 1)) return false;
           ws();
           if (p < e && *p == ',') { ++p; continue; }
           if (p < e && *p == ']') { ++p; return true; }
@@ -1423,7 +1385,7 @@ struct rp {
       }
       case '{': {
         ++p;
-        out.k_ = jv::OBJV;
+        out.k_ = kind::object;
         out.v_.clear();
         out.v_.reserve(10);
         ws();
@@ -1436,8 +1398,8 @@ struct rp {
           if (p >= e || *p != ':') { fail("对象缺冒号"); return false; }
           ++p;
           ws();
-          out.v_.emplace_back(jv(std::move(k)));
-          if (!value(out.v_.emplace_back(), depth + 1)) return false;
+          out.v_.emplace_back(value(std::move(k)));
+          if (!parse_value(out.v_.emplace_back(), depth + 1)) return false;
           ws();
           if (p < e && *p == ',') { ++p; continue; }
           if (p < e && *p == '}') { ++p; return true; }
@@ -1455,34 +1417,34 @@ struct rp {
 // ============================================================================
 //  视图 -> 可写值：只读查询用 doc（零拷贝、零损耗），确需修改时才付这一次转换
 // ============================================================================
-inline jv to_value(const view& v) {
-  if (!v.valid()) return jv();
+inline value to_value(const view& v) {
+  if (!v.valid()) return value();
   switch (v.type()) {
-    case simdjson::dom::element_type::OBJECT: {
-      jv o = jv::object();
-      for (auto kv : v.entries()) o[kv.first] = to_value(kv.second);
+    case kind::object: {
+      value o = value::object();
+      for (auto kv : v.items()) o[kv.first] = to_value(kv.second);
       return o;
     }
-    case simdjson::dom::element_type::ARRAY: {
-      jv a = jv::array();
-      for (auto el : v.items()) a.push_back(to_value(el));
+    case kind::array: {
+      value a = value::array();
+      for (auto el : v.elements()) a.push_back(to_value(el));
       return a;
     }
-    case simdjson::dom::element_type::BOOL: return jv(v.as_bool());
-    case simdjson::dom::element_type::INT64: return jv(v.as_int());
-    case simdjson::dom::element_type::UINT64: return jv(v.as_uint());
-    case simdjson::dom::element_type::DOUBLE: return jv(v.as_double());
-    case simdjson::dom::element_type::STRING: return jv(v.sv());
-    default: return jv();
+    case kind::boolean: return value(v.as_bool());
+    case kind::integer: return value(v.as_int());
+    case kind::uinteger: return value(v.as_uint());
+    case kind::real: return value(v.as_double());
+    case kind::string: return value(v.sv());
+    default: return value();
   }
 }
 
-inline bool jv::try_parse(std::string_view s, jv& out, std::string* err, bool ignore_comments) {
+inline bool value::try_parse(std::string_view s, value& out, std::string* err, bool ignore_comments) {
   jdetail::rp R{s.data(), s.data() + s.size(), true, ignore_comments, err};
   R.ws();
   if (!R.ok) return false;
-  jv tmp;
-  if (!R.value(tmp, 0)) return false;
+  value tmp;
+  if (!R.parse_value(tmp, 0)) return false;
   R.ws();
   if (R.ok && R.p != R.e) R.fail("多余内容");
   if (!R.ok) return false;

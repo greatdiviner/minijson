@@ -1,4 +1,4 @@
-// 三方对比基准：minijson（view 只读层 / jv 可写层）/ simdjson / nlohmann
+// 三方对比基准：minijson（view 只读层 / value 可写层）/ simdjson / nlohmann
 //
 // 四个维度，全部在同一进程、同一 TU、同一语料上跑：
 //   parse        纯解析
@@ -99,36 +99,36 @@ static void scan_sj(dom::element e, acc& a) {
 }
 
 static void scan_v(mjs::view v, acc& a) {
-  switch (v.kind_of()) {
+  switch (v.type()) {
     case mjs::kind::integer:  a.i += v.as_int();  return;
     case mjs::kind::uinteger: a.i += static_cast<long long>(v.as_uint()); return;
     case mjs::kind::real:     a.d += v.as_double(); return;
     case mjs::kind::string:   a.s += v.sv().size(); return;
     case mjs::kind::array:
-      for (auto x : v.items()) scan_v(x, a);
+      for (auto x : v.elements()) scan_v(x, a);
       return;
     case mjs::kind::object:
-      for (auto kv : v.entries()) scan_v(kv.second, a);
+      for (auto kv : v.items()) scan_v(kv.second, a);
       return;
     default: return;
   }
 }
 
-static void scan_jv(const mjs::jv& j, acc& a) {
+static void scan_jv(const mjs::value& j, acc& a) {
   if (j.is_array()) {
-    for (auto& x : j.array_items()) scan_jv(x, a);
+    for (auto& x : j.elements()) scan_jv(x, a);
     return;
   }
   if (j.is_object()) {
-    for (auto m : j.items()) scan_jv(m.value, a);
+    for (auto m : j.items()) scan_jv(m.second, a);
     return;
   }
   if (j.is_string()) {
     a.s += j.get<std::string_view>().size();
     return;
   }
-  if (j.is_integer()) a.i += j.get<long long>();
-  else if (j.is_float()) a.d += j.get<double>();
+  if (j.is_int() || j.is_uint()) a.i += j.get<long long>();
+  else if (j.is_double()) a.d += j.get<double>();
 }
 
 #if MJ_HAVE_NLOHMANN
@@ -310,8 +310,8 @@ int main(int argc, char** argv) {
       g_sink += d ? 1 : 0;
     });
     const auto t_jv_p = best(N, [&] {
-      mjs::jv v;
-      if (mjs::jv::try_parse(s, v)) g_sink += 1;
+      mjs::value v;
+      if (mjs::value::try_parse(s, v)) g_sink += 1;
     });
     double t_nl_p = 0;
 #if MJ_HAVE_NLOHMANN
@@ -339,8 +339,8 @@ int main(int argc, char** argv) {
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
     });
     const auto t_jv_n = best(N, [&] {
-      mjs::jv j;
-      if (!mjs::jv::try_parse(s, j)) return;
+      mjs::value j;
+      if (!mjs::value::try_parse(s, j)) return;
       acc a;
       scan_jv(j, a);
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
 
     // ---------------- 序列化（解析在计时外）----------------
     const auto d = mjs::doc::parse(s);
-    const auto jv = mjs::jv::parse(s);
+    const auto value = mjs::value::parse(s);
     padded_string spad(s);
     dom::parser rp;
     dom::element re;
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
     }
 
     const auto t_v_c = best(N, [&] { std::string o = d.dump(); g_sink += (long long)o.size(); });
-    const auto t_jv_c = best(N, [&] { std::string o = jv.dump(); g_sink += (long long)o.size(); });
+    const auto t_jv_c = best(N, [&] { std::string o = value.dump(); g_sink += (long long)o.size(); });
     const auto t_raw_c = best(N, [&] { std::string o = raw::dump(re, -1, cap); g_sink += (long long)o.size(); });
     const auto t_min_c = best(N, [&] {
       padded_string out(s.size() + 64);
@@ -376,7 +376,7 @@ int main(int argc, char** argv) {
       g_sink += (long long)n;
     });
     const auto t_v_i = best(N, [&] { std::string o = d.dump(2); g_sink += (long long)o.size(); });
-    const auto t_jv_i = best(N, [&] { std::string o = jv.dump(2); g_sink += (long long)o.size(); });
+    const auto t_jv_i = best(N, [&] { std::string o = value.dump(2); g_sink += (long long)o.size(); });
     const auto t_raw_i = best(N, [&] { std::string o = raw::dump(re, 2, cap); g_sink += (long long)o.size(); });
     double t_nl_c = 0, t_nl_i = 0;
 #if MJ_HAVE_NLOHMANN
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
     }
 
     printf("\n== %s  %.2f MB ==\n", argv[ai], mb);
-    printf("%-12s %9s %9s %9s %9s   %8s %8s\n", "ms", "view", "jv", "simdjson", "nlohmann", "view/sj", "view/nl");
+    printf("%-12s %9s %9s %9s %9s   %8s %8s\n", "ms", "view", "value", "simdjson", "nlohmann", "view/sj", "view/nl");
     printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse", t_v_p, t_jv_p, t_sj_p, t_nl_p,
            100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p);
     printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse+scan", t_v_n, t_jv_n, t_sj_n, t_nl_n,
