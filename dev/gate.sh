@@ -58,6 +58,25 @@ step "8  api_gate（命名契约）"
 if $CXX $COMMON -O1 -o "$OUT/api_gate" "$R/dev/api_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/ag.log" &&
    "$OUT/api_gate" > "$OUT/ag.out" 2>&1; then ok; else bad; tail -20 "$OUT/ag.out" 2>/dev/null; sed -n '1,10p' "$OUT/ag.log"; fi
 
+# 9. CMake 入口：配置必须成功，解析出的版本必须与头里的版本一致
+#    MJ_GATE_CMAKE=1 时额外全量构建并跑 ctest（约 30s，默认跳过以免拖慢门禁）
+step "9  CMake 配置与版本单一来源"
+cm="$OUT/cmake"
+rm -rf "$cm"
+ver_hdr=$(sed -n 's/^#define MINIJSON_VERSION_\(MAJOR\|MINOR\|PATCH\) \([0-9]*\)/\2/p' "$R/minijson.h" | paste -sd.)
+if cmake -S "$R" -B "$cm" -DMINIJSON_BUILD_TESTS=ON > "$OUT/cmake.log" 2>&1; then
+  ver_cm=$(sed -n 's/^set(PACKAGE_VERSION "\(.*\)")$/\1/p' "$cm/minijsonConfigVersion.cmake" | head -1)
+  if [ "$ver_cm" = "$ver_hdr" ] && [ -n "$ver_hdr" ]; then ok; else bad; echo "    头 $ver_hdr ≠ CMake $ver_cm"; fi
+  if [ "${MJ_GATE_CMAKE:-0}" = "1" ]; then
+    cmake --build "$cm" -j "$(nproc)" > "$OUT/cmakebuild.log" 2>&1 && ( cd "$cm" && ctest --output-on-failure > "$OUT/ctest.log" 2>&1 )
+    step "9b CMake 全量构建 + ctest"
+    if [ $? -eq 0 ]; then ok; else bad; tail -15 "$OUT/ctest.log" "$OUT/cmakebuild.log" 2>/dev/null; fi
+  fi
+else
+  bad
+  tail -15 "$OUT/cmake.log"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"

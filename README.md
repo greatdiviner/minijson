@@ -235,21 +235,34 @@ Ten of eleven are a tie or a win for this library on usage alone. The one extra 
 
 ## Install
 
-```bash
-g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+Under CMake one line is enough — the target carries the include paths, the C++17 floor and the parse kernel:
+
+```cmake
+add_subdirectory(minijson)                    # in-tree
+find_package(minijson CONFIG REQUIRED)        # or after cmake --install
+
+target_link_libraries(app PRIVATE minijson::minijson)
 ```
 
-Copy `minijson.h` plus `third_party/simdjson/{simdjson.h,simdjson.cpp}`. CMake users build the amalgamation as a static library and link it.
+`minijson::minijson` is the only target you name: it pulls in `minijson::simdjson` (the compiled kernel) and the C++17 floor. `-DMINIJSON_USE_VENDORED_SIMDJSON=OFF` drops the bundled kernel so you can supply your own simdjson.
+
+Without CMake, copy `minijson.h` plus `third_party/simdjson/{simdjson.h,simdjson.cpp}` and build the kernel exactly once:
+
+```bash
+g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+```
+
+`CMakeLists.txt` reads its version from the header's `MINIJSON_VERSION_*` macros, so there is no second number to bump.
 
 ## Verify
 
 ```bash
-bash dev/gate.sh     # 8 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
-                     # -fno-exceptions build, read-layer golden match over 5 corpora,
-                     # write-layer round trip, single-header check, explicit dependency,
-                     # naming contract: find_path vs [], get vs get_path, sv vs as<T>,
-                     # and every deleted spelling asserted absent at compile time
-bash dev/bench.sh    # optional: the tables above; set NLOHMANN_INC to get the third column
+bash dev/gate.sh                  # 9 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
+                                  # -fno-exceptions build, read-layer golden match over 5 corpora,
+                                  # write-layer round trip, single-header check, explicit dependency,
+                                  # naming contract, CMake configure with the version read from the header
+MJ_GATE_CMAKE=1 bash dev/gate.sh  # the same plus a full CMake build and ctest (about 30s more)
+bash dev/bench.sh                 # optional: the tables above; set NLOHMANN_INC for the third column
 ```
 
 ## License

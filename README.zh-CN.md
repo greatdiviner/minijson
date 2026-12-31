@@ -235,21 +235,34 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 
 ## 安装
 
-```bash
-g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+用 CMake 一行就够——目标自带 include 路径、C++17 下限和解析内核：
+
+```cmake
+add_subdirectory(minijson)                    # 源码内嵌
+find_package(minijson CONFIG REQUIRED)        # 或 cmake --install 之后
+
+target_link_libraries(app PRIVATE minijson::minijson)
 ```
 
-拷走 `minijson.h` 加上 `third_party/simdjson/{simdjson.h,simdjson.cpp}`。用 CMake 的话，把 amalgamation 编成静态库再链接。
+你只需要写 `minijson::minijson` 这一个目标名：它把 `minijson::simdjson`（编好的内核）和 C++17 下限一起带过来。`-DMINIJSON_USE_VENDORED_SIMDJSON=OFF` 会去掉自带内核，改由你自己提供 simdjson。
+
+不用 CMake 的话，拷走 `minijson.h` 加上 `third_party/simdjson/{simdjson.h,simdjson.cpp}`，并把内核只编译一次：
+
+```bash
+g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+```
+
+`CMakeLists.txt` 的版本号来自头里的 `MINIJSON_VERSION_*` 宏，不存在第二个要改的数字。
 
 ## 验证
 
 ```bash
-bash dev/gate.sh     # 8 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
-                     # -fno-exceptions 可编、5 个语料的读层黄金对拍、
-                     # 写层往返、单头文件检查、显式依赖检查、
-                     # 命名契约（find_path 与 []、get 与 get_path、sv 与 as<T>），
-                     # 以及每一条被删拼写都由编译期断言确认不存在
-bash dev/bench.sh    # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
+bash dev/gate.sh                  # 9 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
+                                  # -fno-exceptions 可编、5 个语料的读层黄金对拍、
+                                  # 写层往返、单头文件检查、显式依赖检查、
+                                  # 命名契约、CMake 配置且版本来自头文件
+MJ_GATE_CMAKE=1 bash dev/gate.sh  # 同上，外加 CMake 全量构建与 ctest（多约 30 秒）
+bash dev/bench.sh                 # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
 ```
 
 ## 许可
