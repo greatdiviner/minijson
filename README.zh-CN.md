@@ -23,7 +23,7 @@
 mjs::doc d = mjs::doc::parse(R"({"user":{"name":"ada","tags":["x","y"]}})");
 
 d["user"]["name"].sv();               // "ada" —— 指向 d，零拷贝
-d.find("user.tags[1]").sv();          // "y"
+d.find_path("user.tags[1]").sv();     // "y" —— 路径用 find_path，单个键才用 find
 d["user"]["missing"].as_int(7);       // 7 —— 不抛异常，不插 null
 
 mjs::value v = mjs::to_value(d.root());   // 只在必须修改时才物化
@@ -52,9 +52,9 @@ v.dump(2);                                // 序列化
 
 ## 箱子里有什么
 
-- **带类型的路径，只编译一次。** `a.b[2].c` 变成一个 `mjs::path`，循环外建一次、循环内反复用，而不是每次查找都重新切分字符串。
+- **带类型的路径，只编译一次。** `a.b[2].c` 变成一个 `mjs::path`，循环外建一次、循环内交给 `find_path` / `get_path` 反复用，而不是每次查找都重新切分字符串。
 - **改起来像 map。** `operator[]`、`push_back`、`erase`、`update`、`dump(indent)`、`operator<<` / `>>`，以及和 nlohmann 同一套规则的初始化列表定型（全是键值对就当对象，否则当数组）。
-- **存在性三态。** `contains()` 问在不在，`find()` 读但绝不创建，`get(key, ec)` 说明为什么失败——缺失和 null 是两个不同的答案。
+- **存在性三态。** `contains()` 问在不在，`find()` 读但绝不创建，`find_path()` 沿路径做同一件事，`get(key, ec)` 说明为什么失败——缺失和 null 是两个不同的答案。
 - **对无效视图也安全的遍历。** 对一个缺失的对象写 `for (auto [k, v] : o.items())` 会跑零次，对无效视图也一样。
 
 ## 为什么是这个形状
@@ -69,19 +69,36 @@ v.dump(2);                                // 序列化
 
 ## 命名
 
-一个意图，一种拼写。不为兼容保留别名，也不留 `[[deprecated]]` 转发层。
+一个意图，一种拼写。不为兼容保留别名，也不留 `[[deprecated]]` 转发层。这些是头文件写作时遵守的规则，因此它们也是可执行的：`dev/api_gate.cpp` 把下表每一行都变成断言，谁破坏规则谁先红。
 
 | 意图 | 规则 | 例 |
 |---|---|---|
-| 读、绝不创建 | `operator[]` / `find` / `get` | `d["a"]["b"]`、`d["a"].find("b[0]")` |
+| 读单个键 | `operator[]` / `find`——只查键，绝不嗅探成路径 | `d["a.b"]`、`d.find("a.b")` |
+| 读路径 | `find_path` / `get_path`——字面量 `a.b[2].c` 或预编译的 `mjs::path` | `d.find_path("a.b")`、`d.get_path(p, 0)` |
 | 取值、带默认 | `as_<类型>(def)` | `as_int(0)`、`as_double(0.0)`、`sv(def)` |
-| 判断类型 | `is_<类型>`，与被它喂的 `as_<类型>` 同名 | `is_int` ↔ `as_int` |
+| 转成任意类型 | `as<T>()`——只有这一种拼写，`view` 与 `value` 一致 | `v.as<int>()`、`v.as<std::vector<int>>()` |
+| 判断类型 | `is_<类型>`，一个谓词对应一个 `kind` | `is_int` ↔ `kind::integer` |
+| 问成组的问题 | `is_number` / `is_structured` | |
 | 类型分派 | `type()` 返回 `mjs::kind` | `switch (v.type())` |
-| 序列化 | `dump(indent)` / `dump_to(sink, indent)` | `dump(2)`、`dump_to(os)` |
+| 存在性+原因 | `get(key, ec)`——`no_such_key` 与 `wrong_type` 分开 | `d.get("k", ec)` |
+| 大小 | `size()` = 元素个数；字符串恒为 0，长度走 `sv().size()` | |
+| 序列化 | `dump(indent)` / `dump_to(sink, indent)`，三种 sink 在三个类型上都有 | `dump_to(os)`、`dump_to(file)` |
 | 物化 | 只有一个入口：`to_value(view)` → `value` | |
-| 有效性 | `valid()` + `explicit operator bool`，`view`、`value`、`path` 一致 | `if (!p.valid())` |
+| 造空容器 | `empty_array()` / `empty_object()`——`empty_` 让它不会被读成谓词 | |
+| 对象第 i 个键 | `key(i)`，与 `path::token::key` 同一个词 | |
+| 解析 | 三个意图三个名字：`parse(s)`、`parse(s, ec)`、`parse_into(s, out)` | |
+| 允许注释 | `mjs::comments::allow`，绝不用裸 `true` | `parse(s, comments::allow)` |
+| 有效性 | `valid()` + `explicit operator bool`，`view`、`doc`、`path` 一致 | `if (!p.valid())` |
 
-类型名走的是 `string_view` / `string` 那个对偶：`doc` 拥有字节，`view` 借用字节，`value` 自己拥有整棵树——这也正是 `to_value()` 返回 `value` 的原因。对象遍历与数组遍历在两个类型上拼写完全相同：`items()` 产出 `(key, value)` 对，`elements()` 产出数组元素。
+有三条后果值得单独写成段，因为命名真正起作用的就是这些地方：
+
+- **`find` 不猜。** 对 `{"a.b":1,"a":{"b":2}}`，`find("a.b")` 给 `1`，`find_path("a.b")` 给 `2`。会嗅探的 `find`——“里面有连点，那一定是路径”——会静默返回另一个值，而带点的键（`example.com`、`metrics.p99`）太常见了。
+- **`size()` 不随接收者改含义。** 它数数组元素和对象成员，`view` 与 `value` 上是同一个答案；字符串恒为 0，长度用 `sv().size()`。`empty()` 遵守同一条规则。
+- **谓词只对应一个枚举值，不取宽松读法。** `is_int` 是“按有符号整数存”，`is_uint` 是“按无符号存”，`is_double` 是“按实数存”——两个类型上都各对应一个 `kind`。“到底是不是数”由 `is_number()` 回答；`as_int()` 仍然跨这三种做转换，于是判定从严、取值放宽。
+
+错误码是同一族的名字——`no_such_key`、`no_such_index`、`wrong_type`、`bad_path`、`bad_syntax`——`err_name()` 逐字拼出每一个。实现细节（`outbuf`、`put_string`、`dump_double`、递归 dumper、手写解析器）全部收进 `mjs::detail`，所以在 `mjs::` 上补全，看到的只有公开面。
+
+类型名走的是 `string_view` / `string` 那个对偶：`doc` 拥有字节，`view` 借用字节，`value` 自己拥有整棵树——这也正是 `to_value()` 返回 `value` 的原因。对象遍历与数组遍历在两个类型上拼写完全相同：`items()` 产出 `(key, value)` 对，`elements()` 产出数组元素。`doc` 把根上的整套读法都转发出来——`type`、`is_*`、`as_*`、`get`、`items`、`elements`、`dump_to`——想读根不必先写 `.root()`。
 
 ## 性能：三个库，同一个进程
 
@@ -189,11 +206,11 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 |---|---|---|
 | S1 | 嵌套读取 | 相同：两边都是 `x["a"]["b"]`，同样的语法、同样的返回类别 |
 | S2 | 缺失键 | **minijson 胜**：给默认值，而不是抛异常 / UB / 插入 `null` |
-| S3 | 反复深层查找 | **minijson 胜**：路径只编译一次，每次查找不再切分字符串 |
-| S4 | 区分缺失与 null | **minijson 胜**：`contains` / `find` / `get(k, ec)`，不用再补一次手写的 null 判断 |
+| S3 | 反复深层查找 | **minijson 胜**：路径只编译一次，每次查找不再切分字符串；`find_path(p)` 还从名字上说明了这是路径 |
+| S4 | 区分缺失与 null | **minijson 胜**：`contains` / `find` / `find_path` / `get(k, ec)`，不用再补一次手写的 null 判断 |
 | S5 | 类型分派 | **minijson 胜**：一次 `switch (type())`，不用 `is_*` 链 |
 | S6 | 遍历 | 相同：`items()` 对 `items()`，`elements()` 对范围 for |
-| S7 | 带类型取值 / 转 STL | 相同：值侧都是 `as<T>()` 和 `get<std::vector<T>>()` |
+| S7 | 带类型取值 / 转 STL | 相同：两侧都只有一种拼写 `as<T>()`，含 `as<std::vector<T>>()` |
 | S8 | 从空构造 | 相同：同一套初始化列表语法，同一套对象/数组定型规则 |
 | S9 | 原地修改 | **nlohmann 少一步**：它本身就是树；这里得先 `to_value()` |
 | S10 | 序列化 | API 相同（`dump(2)`），但 nlohmann 快 1.0–2.7×——它唯一明确的胜项 |
@@ -227,9 +244,10 @@ g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson app.cpp third_party/
 ## 验证
 
 ```bash
-bash dev/gate.sh     # 7 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
+bash dev/gate.sh     # 8 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
                      # -fno-exceptions 可编、5 个语料的读层黄金对拍、
-                     # 写层往返、单头文件检查、显式依赖检查
+                     # 写层往返、单头文件检查、显式依赖检查、
+                     # 命名契约（find 与 find_path、size、is_*、as<T>、get(k, ec)）
 bash dev/bench.sh    # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
 ```
 

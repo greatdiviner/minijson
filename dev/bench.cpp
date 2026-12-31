@@ -124,11 +124,11 @@ static void scan_jv(const mjs::value& j, acc& a) {
     return;
   }
   if (j.is_string()) {
-    a.s += j.get<std::string_view>().size();
+    a.s += j.as<std::string_view>().size();
     return;
   }
-  if (j.is_int() || j.is_uint()) a.i += j.get<long long>();
-  else if (j.is_double()) a.d += j.get<double>();
+  if (j.is_int() || j.is_uint()) a.i += j.as<long long>();
+  else if (j.is_double()) a.d += j.as<double>();
 }
 
 #if MJ_HAVE_NLOHMANN
@@ -309,9 +309,9 @@ int main(int argc, char** argv) {
       auto d = mjs::doc::parse(s);
       g_sink += d ? 1 : 0;
     });
-    const auto t_jv_p = best(N, [&] {
+    const auto t_val_p = best(N, [&] {
       mjs::value v;
-      if (mjs::value::try_parse(s, v)) g_sink += 1;
+      if (mjs::value::parse_into(s, v)) g_sink += 1;
     });
     double t_nl_p = 0;
 #if MJ_HAVE_NLOHMANN
@@ -338,9 +338,9 @@ int main(int argc, char** argv) {
       scan_v(d.root(), a);
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
     });
-    const auto t_jv_n = best(N, [&] {
+    const auto t_val_n = best(N, [&] {
       mjs::value j;
-      if (!mjs::value::try_parse(s, j)) return;
+      if (!mjs::value::parse_into(s, j)) return;
       acc a;
       scan_jv(j, a);
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
     }
 
     const auto t_v_c = best(N, [&] { std::string o = d.dump(); g_sink += (long long)o.size(); });
-    const auto t_jv_c = best(N, [&] { std::string o = value.dump(); g_sink += (long long)o.size(); });
+    const auto t_val_c = best(N, [&] { std::string o = value.dump(); g_sink += (long long)o.size(); });
     const auto t_raw_c = best(N, [&] { std::string o = raw::dump(re, -1, cap); g_sink += (long long)o.size(); });
     const auto t_min_c = best(N, [&] {
       padded_string out(s.size() + 64);
@@ -376,7 +376,7 @@ int main(int argc, char** argv) {
       g_sink += (long long)n;
     });
     const auto t_v_i = best(N, [&] { std::string o = d.dump(2); g_sink += (long long)o.size(); });
-    const auto t_jv_i = best(N, [&] { std::string o = value.dump(2); g_sink += (long long)o.size(); });
+    const auto t_val_i = best(N, [&] { std::string o = value.dump(2); g_sink += (long long)o.size(); });
     const auto t_raw_i = best(N, [&] { std::string o = raw::dump(re, 2, cap); g_sink += (long long)o.size(); });
     double t_nl_c = 0, t_nl_i = 0;
 #if MJ_HAVE_NLOHMANN
@@ -399,13 +399,13 @@ int main(int argc, char** argv) {
 
     printf("\n== %s  %.2f MB ==\n", argv[ai], mb);
     printf("%-12s %9s %9s %9s %9s   %8s %8s\n", "ms", "view", "value", "simdjson", "nlohmann", "view/sj", "view/nl");
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse", t_v_p, t_jv_p, t_sj_p, t_nl_p,
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse", t_v_p, t_val_p, t_sj_p, t_nl_p,
            100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse+scan", t_v_n, t_jv_n, t_sj_n, t_nl_n,
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse+scan", t_v_n, t_val_n, t_sj_n, t_nl_n,
            100.0 * (t_v_n / t_sj_n - 1), t_nl_n / t_v_n);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser compact", t_v_c, t_jv_c, t_raw_c, t_nl_c,
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser compact", t_v_c, t_val_c, t_raw_c, t_nl_c,
            100.0 * (t_v_c / t_raw_c - 1), t_nl_c / t_v_c);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser indent2", t_v_i, t_jv_i, t_raw_i, t_nl_i,
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser indent2", t_v_i, t_val_i, t_raw_i, t_nl_i,
            100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i);
     printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f\n",
            t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p);

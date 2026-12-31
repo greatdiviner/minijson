@@ -161,10 +161,10 @@ static void check_file(const char* path) {
 
   // 路径查找
   if (d.root().is_object() && d.contains("statuses")) {
-    auto first = d.find("statuses[0]");
+    auto first = d.find_path("statuses[0]");
     expect(first.valid() == d["statuses"][size_t(0)].valid(), "path == operator[]", path);
     mjs::path P("statuses[0]");
-    expect(d.find(P).valid() == first.valid(), "precompiled path agrees", path);
+    expect(d.find_path(P).valid() == first.valid(), "precompiled path agrees", path);
   }
 
   // dump 往返：view 的 dump 再解析，结果应稳定

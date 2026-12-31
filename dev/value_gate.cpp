@@ -44,7 +44,7 @@ int main() {
     ck(j["absent"].is_null(), "missing -> null");
     j["pi"] = 4;                                    // 类型从 double 换成 int
     ck(j["pi"].is_int() && j["pi"].as_int() == 4, "retype");
-    value o2 = value::object();
+    value o2 = value::empty_object();
     o2["ver"] = 9;
     o2["extra"] = {1, 2};
     j.update(o2);
@@ -80,15 +80,15 @@ int main() {
   {
     std::vector<int> vi = {1, 2, 3};
     value j1 = vi;
-    ck(j1.dump() == "[1,2,3]" && j1.get<std::vector<int>>() == vi, "vector <-> value");
+    ck(j1.dump() == "[1,2,3]" && j1.as<std::vector<int>>() == vi, "vector <-> value");
     std::map<std::string, int> m = {{"x", 1}, {"y", 2}};
     value j2 = m;
-    ck(j2.get<std::map<std::string, int>>() == m, "map <-> value");
+    ck(j2.as<std::map<std::string, int>>() == m, "map <-> value");
     std::map<std::string, std::vector<double>> deep = {{"v", {1.5, 2.5}}};
-    ck(value(deep).get<std::map<std::string, std::vector<double>>>()["v"][1] == 2.5, "nested STL");
+    ck(value(deep).as<std::map<std::string, std::vector<double>>>()["v"][1] == 2.5, "nested STL");
     value fromtext = value::parse(R"({"ids":[1,2,3],"w":[1.5]})");
-    ck(fromtext["ids"].get<std::vector<long long>>().size() == 3, "get<vector> from text");
-    ck(fromtext["ids"].get<std::vector<int>>().size() == 3, "get_or");
+    ck(fromtext["ids"].as<std::vector<long long>>().size() == 3, "get<vector> from text");
+    ck(fromtext["ids"].as<std::vector<int>>().size() == 3, "get_or");
   }
 
   // ---------- 4. 精确整数 / 转义 / 注释 ----------
@@ -103,16 +103,16 @@ int main() {
       "esc": "a\"b\\c\n\t\u00e9\ud83d\ude00",
       "f": -1.25e-3, "acc": true
     })";
-    ck(value::try_parse(txt, p, &err, true), "parse with comments");
+    ck(value::parse_into(txt, p, &err, mjs::comments::allow), "parse with comments");
     ck(err.empty(), "no error");
     ck(p["big"].as_uint() == 18446744073709551615ull, "uint64 exact");
     ck(p["neg"].as_int() == -9223372036854775807ll, "int64 exact");
-    ck(p["esc"].get<std::string>() == "a\"b\\c\n\t\xc3\xa9\xf0\x9f\x98\x80", "escape + surrogate");
+    ck(p["esc"].as<std::string>() == "a\"b\\c\n\t\xc3\xa9\xf0\x9f\x98\x80", "escape + surrogate");
     ck(p["f"].as_double() == -1.25e-3, "double");
     ck(value::parse(p.dump()) == p && value::parse(p.dump(4)) == p, "text roundtrip");
     // 不带注释开关时 // 必须被拒
     value q;
-    ck(!value::try_parse("{\"a\":1} // x", q), "trailing comment rejected by default");
+    ck(!value::parse_into("{\"a\":1} // x", q), "trailing comment rejected by default");
   }
 
   // ---------- 5. 非法输入必须拒绝 ----------
@@ -122,7 +122,7 @@ int main() {
     for (const char* b : bads) {
       value t;
       std::string e;
-      ck(!value::try_parse(b, t, &e), b);
+      ck(!value::parse_into(b, t, &e), b);
     }
   }
 
@@ -135,10 +135,10 @@ int main() {
       const std::string s = slurp(f);
       value a;
       std::string err;
-      ck(value::try_parse(s, a, &err), f);
+      ck(value::parse_into(s, a, &err), f);
       const std::string d1 = a.dump();
       value b2;
-      ck(value::try_parse(d1, b2, &err), f);
+      ck(value::parse_into(d1, b2, &err), f);
       ck(a == b2, f);
       ck(b2.dump() == d1, f);          // dump 幂等
       // 与只读视图（simdjson 内核）转出来的值一致
@@ -157,9 +157,9 @@ int main() {
       const std::string s = slurp(name);
       value a;
       std::string err;
-      if (value::try_parse(s, a, &err)) {
+      if (value::parse_into(s, a, &err)) {
         value b2;
-        ck(value::try_parse(a.dump(), b2, &err) && a == b2, name);
+        ck(value::parse_into(a.dump(), b2, &err) && a == b2, name);
       }
     }
     // NDJSON（一行一篇）：逐行解析，20000 篇
@@ -170,7 +170,7 @@ int main() {
       while (pos < s.size()) {
         size_t e = s.find('\n', pos);
         if (e == std::string::npos) e = s.size();
-        if (e > pos) { value t; std::string er; if (!value::try_parse(std::string_view(s.data() + pos, e - pos), t, &er)) { allok = false; break; } ++cnt; }
+        if (e > pos) { value t; std::string er; if (!value::parse_into(std::string_view(s.data() + pos, e - pos), t, &er)) { allok = false; break; } ++cnt; }
         pos = e + 1;
       }
       ck(allok && cnt == 20000, "ndjson 20000 docs");

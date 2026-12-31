@@ -23,7 +23,7 @@ So "which type do I hold" is answered by structure, not taste: read with `view`,
 mjs::doc d = mjs::doc::parse(R"({"user":{"name":"ada","tags":["x","y"]}})");
 
 d["user"]["name"].sv();               // "ada" — into d, zero copy
-d.find("user.tags[1]").sv();          // "y"
+d.find_path("user.tags[1]").sv();     // "y" — find_path for a path, find for one key
 d["user"]["missing"].as_int(7);       // 7 — no throw, no null inserted
 
 mjs::value v = mjs::to_value(d.root());   // materialize only when you must edit
@@ -52,9 +52,9 @@ Read-heavy services land at 5–10× fewer cores. Dump-heavy pipelines land at a
 
 ## What is in the box
 
-- **Typed paths, compiled once.** `a.b[2].c` becomes an `mjs::path` you build once and reuse in a loop, instead of re-splitting a string per lookup.
+- **Typed paths, compiled once.** `a.b[2].c` becomes an `mjs::path` you build once and reuse with `find_path` / `get_path` in a loop, instead of re-splitting a string per lookup.
 - **Editing feels like a map.** `operator[]`, `push_back`, `erase`, `update`, `dump(indent)`, `operator<<` / `>>`, and initializer-list deduction with nlohmann's rule (all pairs become an object, otherwise an array).
-- **Three-state presence.** `contains()` asks, `find()` returns without creating, `get(key, ec)` reports why it failed — missing and null are different answers.
+- **Three-state presence.** `contains()` asks, `find()` returns a handle without creating, `find_path()` does the same along a path, `get(key, ec)` reports why it failed — missing and null are different answers.
 - **Iteration that is safe on an invalid view.** `for (auto [k, v] : o.items())` over a missing object runs zero times, including on an invalid view.
 
 ## Why this shape
@@ -69,19 +69,36 @@ Keeping them apart is what lets the read path stay free.
 
 ## Naming
 
-One intent, one spelling. No aliases kept for compatibility, no `[[deprecated]]` forwarders.
+One intent, one spelling. No aliases kept for compatibility, no `[[deprecated]]` forwarders. These are the rules the header is written under, so they are also executable: `dev/api_gate.cpp` asserts every row below and turns red when a change breaks one.
 
 | Intent | Rule | Examples |
 |---|---|---|
-| Read, never create | `operator[]` / `find` / `get` | `d["a"]["b"]`, `d["a"].find("b[0]")` |
+| Read one key | `operator[]` / `find` — a key, never sniffed for a path | `d["a.b"]`, `d.find("a.b")` |
+| Read a path | `find_path` / `get_path` — literal `a.b[2].c` or a compiled `mjs::path` | `d.find_path("a.b")`, `d.get_path(p, 0)` |
 | Take a value with a default | `as_<type>(def)` | `as_int(0)`, `as_double(0.0)`, `sv(def)` |
-| Ask the type | `is_<type>`, spelling the `as_<type>` it feeds | `is_int` ↔ `as_int` |
+| Convert to any type | `as<T>()` — one spelling, on `view` and `value` alike | `v.as<int>()`, `v.as<std::vector<int>>()` |
+| Ask the type | `is_<type>`, one `kind` per predicate | `is_int` ↔ `kind::integer` |
+| Ask a grouped question | `is_number` / `is_structured` | |
 | Dispatch on type | `type()` returns `mjs::kind` | `switch (v.type())` |
-| Serialize | `dump(indent)` / `dump_to(sink, indent)` | `dump(2)`, `dump_to(os)` |
+| Presence with a reason | `get(key, ec)` — `no_such_key` vs `wrong_type` | `d.get("k", ec)` |
+| Size | `size()` = element count; a string is 0, its length is `sv().size()` | |
+| Serialize | `dump(indent)` / `dump_to(sink, indent)`, three sinks on all three types | `dump_to(os)`, `dump_to(file)` |
 | Materialize | one single entry: `to_value(view)` → `value` | |
-| Validity | `valid()` + `explicit operator bool`, on `view`, `value`, `path` | `if (!p.valid())` |
+| Build an empty container | `empty_array()` / `empty_object()` — the `empty_` keeps it from reading as a predicate | |
+| Object key by index | `key(i)`, the same word as `path::token::key` | |
+| Parse | three intents, three names: `parse(s)`, `parse(s, ec)`, `parse_into(s, out)` | |
+| Allow comments | `mjs::comments::allow`, never a bare `true` | `parse(s, comments::allow)` |
+| Validity | `valid()` + `explicit operator bool`, on `view`, `doc` and `path` | `if (!p.valid())` |
 
-The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `view` borrows them, `value` owns a tree of its own — which is why `to_value()` returns a `value`. Both object iteration and array iteration spell the same thing on both types: `items()` yields `(key, value)` pairs, `elements()` yields array members.
+Three consequences earn their lines, because this is where naming does real work:
+
+- **`find` does not guess.** For `{"a.b":1,"a":{"b":2}}`, `find("a.b")` answers `1` and `find_path("a.b")` answers `2`. A sniffing `find` — "has a dot, must be a path" — silently returns the other one, and dotted keys (`example.com`, `metrics.p99`) are ordinary.
+- **`size()` does not change meaning with its receiver.** It counts array members and object members on both `view` and `value`; a string is always 0 and `sv().size()` is its length. `empty()` follows the same rule.
+- **A predicate matches one enum value, not a loose reading.** `is_int` is "stored signed", `is_uint` "stored unsigned", `is_double` "stored real" — one `kind` each, on both types. "Is it a number at all" is `is_number()`; `as_int()` still converts across all three, so predicates stay strict while extraction stays forgiving.
+
+Error codes are nouns of one family — `no_such_key`, `no_such_index`, `wrong_type`, `bad_path`, `bad_syntax` — and `err_name()` spells each exactly. Implementation helpers (`outbuf`, `put_string`, `dump_double`, the recursive dumper, the hand-written parser) live in `mjs::detail`, so completion on `mjs::` shows the public surface and nothing else.
+
+The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `view` borrows them, `value` owns a tree of its own — which is why `to_value()` returns a `value`. Both object iteration and array iteration spell the same thing on both types: `items()` yields `(key, value)` pairs, `elements()` yields array members. `doc` forwards the whole root surface — `type`, `is_*`, `as_*`, `get`, `items`, `elements`, `dump_to` — so the root is reachable without writing `.root()` first.
 
 ## Performance: three libraries, one process
 
@@ -171,13 +188,13 @@ mjs::doc d = mjs::doc::parse(buf);         // S1  nested read — same shape
 int a = d["user"]["age"].as_int();
 int b = d["user"]["missing"].as_int(0);    // S2  missing key: invalid view, reads as the default
 mjs::path p("user.tags[1]");               // S3  deep path, compiled once
-auto t = d.find(p).sv();
-bool has = d["user"].contains("age");      // S4  missing vs null, one call; find() and get(k, ec) too
+auto t = d.find_path(p).sv();
+bool has = d["user"].contains("age");      // S4  missing vs null, one call; get(k, ec) too
 switch (d["v"].type()) { case mjs::kind::integer: ... }   // S5  one switch per node
-for (auto [k, v] : d.root().items()) { ... }     // S6  iterate object
-for (auto v : d["xs"].elements()) { ... }        //     iterate array
+for (auto [k, v] : d.items()) { ... }      // S6  iterate object — the root is forwarded
+for (auto v : d["xs"].elements()) { ... }  //     iterate array
 int n = d["n"].as<int>();                  // S7  typed extraction
-auto vec = mjs::to_value(d.root())["xs"].get<std::vector<int>>();
+auto vec = mjs::to_value(d.root())["xs"].as<std::vector<int>>();
 mjs::value k = {{"a", 1}, {"b", 2}};       // S8  build from nothing, same deduction rule
 mjs::value j = mjs::to_value(d.root());    // S9  mutate: one explicit materialization first
 j["user"]["age"] = 36;
@@ -189,11 +206,11 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions
 |---|---|---|
 | S1 | Nested read | Identical: `x["a"]["b"]` in both, same syntax, same return category |
 | S2 | Missing key | **minijson wins**: default instead of throw / UB / inserted `null` |
-| S3 | Repeated deep lookup | **minijson wins**: path compiled once, no per-lookup string splitting |
-| S4 | Missing vs null | **minijson wins**: `contains` / `find` / `get(k, ec)` instead of `contains` plus a manual null check |
+| S3 | Repeated deep lookup | **minijson wins**: path compiled once, no per-lookup string splitting; `find_path(p)` states that it is a path |
+| S4 | Missing vs null | **minijson wins**: `contains` / `find` / `find_path` / `get(k, ec)` instead of `contains` plus a manual null check |
 | S5 | Type dispatch | **minijson wins**: one `switch (type())` instead of an `is_*` chain |
 | S6 | Iteration | Identical: `items()` mirrors `items()`, `elements()` mirrors range-for |
-| S7 | Typed extraction / STL | Identical: `as<T>()` and `get<std::vector<T>>()` on the value side |
+| S7 | Typed extraction / STL | Identical: one spelling, `as<T>()`, on both sides — `as<std::vector<T>>()` included |
 | S8 | Build from scratch | Identical: same initializer-list syntax, same object/array deduction rule |
 | S9 | In-place mutation | **nlohmann is one step shorter**: it is already a tree; here `to_value()` comes first |
 | S10 | Serialize | Identical API (`dump(2)`), but nlohmann is 1.0–2.7× faster — its one clear win |
@@ -227,9 +244,10 @@ Copy `minijson.h` plus `third_party/simdjson/{simdjson.h,simdjson.cpp}`. CMake u
 ## Verify
 
 ```bash
-bash dev/gate.sh     # 7 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
+bash dev/gate.sh     # 8 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
                      # -fno-exceptions build, read-layer golden match over 5 corpora,
-                     # write-layer round trip, single-header check, explicit dependency
+                     # write-layer round trip, single-header check, explicit dependency,
+                     # naming contract (find vs find_path, size, is_*, as<T>, get(k, ec))
 bash dev/bench.sh    # optional: the tables above; set NLOHMANN_INC to get the third column
 ```
 

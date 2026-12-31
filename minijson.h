@@ -14,13 +14,14 @@
 // 相对 nlohmann/json 更宽松的地方：
 //   - 读不存在的键返回无效视图，读它得到默认值：不抛、不创建 null、不污染数据；
 //   - 需要区分「缺失」与「null」时用 contains() / find() / get(key, ec)；
-//   - 路径 a.b[2].c 可编译成 path 复用，重复查询不再切分。
+//   - 路径 a.b[2].c 可编译成 path 复用。find() 只查单个键，路径一律用 find_path()：
+//     键名里带点（"a.b"、"example.com"）太常见，靠嗅探决定语义会静默取到别的值。
 //
 // 依赖 third_party/simdjson（Apache-2.0）。simdjson.cpp 必须与本头一起编译。
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-#define MINIJSON_VERSION_MAJOR 3
+#define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
@@ -58,7 +59,10 @@ namespace mjs {
 // ============================================================================
 //  错误码
 // ============================================================================
-enum class err : uint8_t { ok = 0, no_such_key, no_such_index, wrong_type, bad_path, parse };
+enum class err : uint8_t { ok = 0, no_such_key, no_such_index, wrong_type, bad_path, bad_syntax };
+
+// 注释开关。parse(s, comments::allow) 在调用点自解释，parse(s, true) 不自解释。
+enum class comments : uint8_t { reject = 0, allow = 1 };
 
 inline const char* err_name(err e) {
   switch (e) {
@@ -67,7 +71,7 @@ inline const char* err_name(err e) {
     case err::no_such_index: return "no_such_index";
     case err::wrong_type: return "wrong_type";
     case err::bad_path: return "bad_path";
-    case err::parse: return "parse";
+    case err::bad_syntax: return "bad_syntax";
   }
   return "?";
 }
@@ -77,8 +81,12 @@ class doc;
 class value;
 
 // ============================================================================
-//  序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
+//  detail：实现细节。公开面只留 view/doc/value/path/kind/err/comments 与少数自由函数，
+//  其余一律收在这里，免得 IDE 补全和文档被 outbuf / put_* / hex_digits 这类名字占满。
 // ============================================================================
+namespace detail {
+
+// 序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
 inline void dump_string(std::string& o, std::string_view s) {
   const char* p = s.data();
   const size_t len = s.size();
@@ -279,66 +287,68 @@ inline void put_double(outbuf& o, double v) {
   o.put(tmp, n);
 }
 
+}  // namespace detail
+
 // ============================================================================
 //  路径：a.b[2].c 编译成 token 序列，重复查询不再切分
 // ============================================================================
-struct ptok {
-  uint32_t off;
-  uint32_t len;
-  uint32_t index;
-  bool is_index;
-};
-
 class path {
  public:
+  // 一个 token：要么是对象键，要么是数组下标。键自带（短键走 SSO，不额外分配），
+  // 因此读键不再需要回头问 path —— 没有 path::key_at(tok) 这种东西。
+  struct token {
+    std::string key;            // is_index 时为空
+    size_t index = 0;           // 仅 is_index 时有效
+    bool is_index = false;
+  };
+
   path() = default;
-  explicit path(std::string_view text) { compile(text); }
+  explicit path(std::string_view text) { ok_ = compile(text); }
 
   bool valid() const { return ok_; }
   explicit operator bool() const { return ok_; }
   size_t size() const { return toks_.size(); }
-  const ptok& operator[](size_t i) const { return toks_[i]; }
-  std::string_view key_at(const ptok& t) const {
-    return std::string_view(st_.data() + t.off, t.len);
-  }
+  const token& operator[](size_t i) const { return toks_[i]; }
 
+ private:
+  // 只认 a.b[2].c 这一种写法：'$' 与紧随的首个 '.' 可省，不支持 $['a'][0] 引号形式。
+  // 唯一入口是构造函数 —— 不存在"构造完再调 compile 改一遍"的第二条路。
   bool compile(std::string_view text) {
     ok_ = true;
     toks_.clear();
-    st_.clear();
-    st_.reserve(text.size());
     size_t i = 0;
     if (i < text.size() && text[i] == '$') ++i;
     if (i < text.size() && text[i] == '.') ++i;
     while (i < text.size()) {
       if (text[i] == '[') {
         ++i;
-        uint32_t idx = 0;
+        size_t idx = 0;
         const size_t st = i;
         while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-          idx = idx * 10u + static_cast<uint32_t>(text[i] - '0');
+          idx = idx * 10u + static_cast<size_t>(text[i] - '0');
           ++i;
         }
         if (i == st || i >= text.size() || text[i] != ']') { ok_ = false; return false; }
         ++i;
-        toks_.push_back(ptok{0, 0, idx, true});
+        token t;
+        t.index = idx;
+        t.is_index = true;
+        toks_.push_back(std::move(t));
         if (i < text.size() && text[i] == '.') ++i;
         continue;
       }
       const size_t st = i;
       while (i < text.size() && text[i] != '.' && text[i] != '[') ++i;
       if (i == st) { ok_ = false; return false; }
-      toks_.push_back(ptok{static_cast<uint32_t>(st_.size()),
-                           static_cast<uint32_t>(i - st), 0, false});
-      st_.append(text.substr(st, i - st));
+      token t;
+      t.key.assign(text.data() + st, i - st);
+      toks_.push_back(std::move(t));
       if (i < text.size() && text[i] == '.') ++i;
     }
     return ok_;
   }
 
- private:
-  std::vector<ptok> toks_;
-  std::string st_;
+  std::vector<token> toks_;
   bool ok_ = false;
 };
 
@@ -401,14 +411,16 @@ class view {
     return t == kind::integer || t == kind::uinteger ||
            t == kind::real;
   }
-  bool is_int() const {
-    if (!ok_) return false;
-    const auto t = type();
-    return t == kind::integer || t == kind::uinteger;
-  }
+  // 判定跟着存储种类走：is_int / is_uint / is_double 各自只对应一个 kind 枚举值，
+  // 与 kind::integer / kind::uinteger / kind::real 一一对得上（value 侧同义）。
+  // "是不是数值" 由 is_number() 回答；取值时 as_int() 跨这三种转换（判定从严、取值放宽）。
+  bool is_int() const { return ok_ && type() == kind::integer; }
+  bool is_uint() const { return ok_ && type() == kind::uinteger; }
+  bool is_double() const { return ok_ && type() == kind::real; }
   bool is_string() const { return ok_ && type() == kind::string; }
   bool is_array() const { return ok_ && type() == kind::array; }
   bool is_object() const { return ok_ && type() == kind::object; }
+  bool is_structured() const { return is_array() || is_object(); }
 
   // ---- 访问（缺失 -> 无效视图，不抛、不创建） ----
   view operator[](std::string_view key) const {
@@ -430,6 +442,8 @@ class view {
     ec = err::ok;
     return view(r);
   }
+  // size() 只对 array/object 有意义，字符串一律 0（长度走 sv().size()）。
+  // 同一个表达式换掉接收者（view -> value）不能给出不同答案。
   size_t size() const {
     if (!ok_) return 0;
     switch (type()) {
@@ -440,10 +454,6 @@ class view {
       case kind::object: {
         simdjson::dom::object o;
         return e_.get_object().get(o) == simdjson::SUCCESS ? o.size() : 0;
-      }
-      case kind::string: {
-        std::string_view sv;
-        return e_.get_string().get(sv) == simdjson::SUCCESS ? sv.size() : 0;
       }
       default: return 0;
     }
@@ -513,26 +523,30 @@ class view {
   }
 
   // ---- 路径 ----
-  view find(std::string_view p) const {
+  // find() 只查单个键，与 operator[] 完全等价，不做"看见 . 或 [ 就改当路径"的嗅探：
+  // 键名里带点（"a.b"、"example.com"）太常见，嗅探会静默取到另一个值。
+  // 路径一律走 find_path() / get_path()，重复查询请先编译好 path 再传。
+  view find_path(std::string_view p) const {
     if (!ok_) return view{};
-    if (p.find('.') == std::string_view::npos && p.find('[') == std::string_view::npos) {
-      return (*this)[p];
-    }
-    path pp;
-    if (!pp.compile(p)) return view{};
-    return find(pp);
+    const path pp(p);
+    return pp.valid() ? find_path(pp) : view{};
   }
-  view find(const path& p) const {
+  view find_path(const path& p) const {
     view cur = *this;
     for (size_t i = 0; i < p.size() && cur.valid(); ++i) {
-      const ptok& t = p[i];
-      cur = t.is_index ? cur[static_cast<size_t>(t.index)] : cur[p.key_at(t)];
+      const path::token& t = p[i];
+      cur = t.is_index ? cur[t.index] : cur[t.key];
     }
     return cur;
   }
   template <class T>
   T get_path(std::string_view p, T def) const {
-    const view v = find(p);
+    const view v = find_path(p);
+    return v.valid() ? v.as<T>() : def;
+  }
+  template <class T>
+  T get_path(const path& p, T def) const {
+    const view v = find_path(p);
     return v.valid() ? v.as<T>() : def;
   }
 
@@ -607,6 +621,11 @@ class view {
   // reserve 供已知输出规模时一次性分配（doc::dump 传输入大小，递归中不再扩）
   std::string dump(int indent = -1, size_t reserve = 1024) const;
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
+  void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
+  void dump_to(std::FILE* f, int indent = -1) const {
+    const std::string t = dump(indent);
+    if (f) std::fwrite(t.data(), 1, t.size(), f);
+  }
 
   simdjson::dom::element raw() const { return e_; }
 
@@ -652,21 +671,64 @@ class doc {
   bool valid() const { return ok_; }
   explicit operator bool() const { return ok_; }
 
+  // ---- 根视图转发 ----
+  // doc 是"文档 + 根句柄"：根上的读法一条不少，调用方不必写 d.root().xxx()。
+  // root() 仍然保留，用于把根当作 view 传给别的函数。
   view root() const { return ok_ ? view(elem_) : view{}; }
+
+  kind type() const { return root().type(); }
+  bool is_null() const { return root().is_null(); }
+  bool is_bool() const { return root().is_bool(); }
+  bool is_number() const { return root().is_number(); }
+  bool is_int() const { return root().is_int(); }
+  bool is_uint() const { return root().is_uint(); }
+  bool is_double() const { return root().is_double(); }
+  bool is_string() const { return root().is_string(); }
+  bool is_array() const { return root().is_array(); }
+  bool is_object() const { return root().is_object(); }
+  bool is_structured() const { return root().is_structured(); }
+
   view operator[](std::string_view key) const { return root()[key]; }
   view operator[](size_t i) const { return root()[i]; }
-  view find(std::string_view p) const { return root().find(p); }
-  view find(const path& p) const { return root().find(p); }
+  // find 只查单个键（等价于 []）；路径用 find_path，可传已编译的 path 复用
+  view find(std::string_view key) const { return root()[key]; }
+  view find_path(std::string_view p) const { return root().find_path(p); }
+  view find_path(const path& p) const { return root().find_path(p); }
   bool contains(std::string_view key) const { return root().contains(key); }
+  view get(std::string_view key, err& ec) const { return root().get(key, ec); }
   size_t size() const { return root().size(); }
+  bool empty() const { return size() == 0; }
+
+  // 按键取值用 get(key, def)；按路径取值用 get_path(p, def)。两者不会混。
   template <class T>
-  T get(std::string_view p, T def) const { return root().get_path<T>(p, def); }
+  T get(std::string_view key, T def) const { return root().get(key, def); }
+  template <class T>
+  T get_path(std::string_view p, T def) const { return root().get_path(p, def); }
+  template <class T>
+  T get_path(const path& p, T def) const { return root().get_path(p, def); }
+
+  int64_t as_int(int64_t def = 0) const { return root().as_int(def); }
+  uint64_t as_uint(uint64_t def = 0) const { return root().as_uint(def); }
+  double as_double(double def = 0.0) const { return root().as_double(def); }
+  bool as_bool(bool def = false) const { return root().as_bool(def); }
+  std::string_view sv(std::string_view def = {}) const { return root().sv(def); }
+  std::string str(std::string_view def = {}) const { return root().str(def); }
+  template <class T>
+  T as() const { return root().as<T>(); }
+
+  view::array_range elements() const { return root().elements(); }
+  view::object_range items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
     return root().dump(indent, buf_.size() + 32);
   }
 
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
+  void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
+  void dump_to(std::FILE* f, int indent = -1) const {
+    const std::string t = dump(indent);
+    if (f) std::fwrite(t.data(), 1, t.size(), f);
+  }
 
   std::string_view source() const {
     return std::string_view(buf_.data(), buf_.size());
@@ -679,6 +741,7 @@ class doc {
   bool ok_ = false;
 };
 
+namespace detail {
 // ---------------------------------------------------------------- 序列化实现
 // 直接在 simdjson 的 element 上递归：不构造 view、不重复做类型判定，
 // 每个节点只做一次 switch 和一次取值。
@@ -772,28 +835,25 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level)
     default: o.put("null", 4); return;
   }
 }
+}  // namespace detail
 
 inline std::string view::dump(int indent, size_t reserve) const {
   std::string out;
   if (!ok_) { out += "null"; return out; }
   if (reserve) out.reserve(reserve);
-  outbuf b(out, reserve ? reserve : 256);
-  put_elem(b, e_, indent, 0);
+  detail::outbuf b(out, reserve ? reserve : 256);
+  detail::put_elem(b, e_, indent, 0);
   b.finish();
   return out;
 }
 
-inline doc parse(std::string_view s) { return doc::parse(s); }
-class value;
-
-namespace jdetail {
-struct rp;   // 解析器（支持注释、精确 int64/uint64）
-}
-
-template <class T> struct jv_is_vec : std::false_type {};
-template <class T, class A> struct jv_is_vec<std::vector<T, A>> : std::true_type {};
-template <class T> struct jv_is_map : std::false_type {};
-template <class K, class T, class C, class A> struct jv_is_map<std::map<K, T, C, A>> : std::true_type {};
+namespace detail {
+struct rp;   // 手写解析器（支持注释、精确 int64/uint64）
+template <class T> struct is_vector : std::false_type {};
+template <class T, class A> struct is_vector<std::vector<T, A>> : std::true_type {};
+template <class T> struct is_map : std::false_type {};
+template <class K, class T, class C, class A> struct is_map<std::map<K, T, C, A>> : std::true_type {};
+}  // namespace detail
 
 class value {
  public:
@@ -883,6 +943,8 @@ class value {
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
   const value& operator[](I i) const { return (*this)[size_t(i)]; }
   bool contains(std::string_view key) const { return find(key) != nullptr; }
+  // find 只查单个键；路径用 find_path。value 没有句柄类型，所以两侧都返回指针，
+  // 跨不过去就是 nullptr（与 view 的"无效视图"同义）。
   const value* find(std::string_view key) const {
     const size_t p = obj_pos(key);
     return p == npos ? nullptr : &v_[p * 2 + 1];
@@ -891,15 +953,55 @@ class value {
     const size_t p = obj_pos(key);
     return p == npos ? nullptr : &v_[p * 2 + 1];
   }
+  const value* find_path(std::string_view p) const {
+    const path pp(p);
+    return pp.valid() ? find_path(pp) : nullptr;
+  }
+  value* find_path(std::string_view p) {
+    return const_cast<value*>(static_cast<const value&>(*this).find_path(p));
+  }
+  const value* find_path(const path& p) const {
+    const value* cur = this;
+    for (size_t i = 0; i < p.size() && cur; ++i) {
+      const path::token& t = p[i];
+      if (t.is_index) {
+        if (!cur->is_array() || t.index >= cur->v_.size()) return nullptr;
+        cur = &cur->v_[t.index];
+      } else {
+        cur = cur->find(t.key);
+      }
+    }
+    return cur;
+  }
+  value* find_path(const path& p) {
+    return const_cast<value*>(static_cast<const value&>(*this).find_path(p));
+  }
+
+  // 按键取值并报告错误：指针非空且 ec==ok 表示命中；缺键 no_such_key，非对象 wrong_type。
+  // 与 view::get(key, ec) 同一个意图，差别只在 view 还句柄、value 还指针。
+  const value* get(std::string_view key, err& ec) const {
+    if (k_ != kind::object) { ec = err::wrong_type; return nullptr; }
+    const size_t p = obj_pos(key);
+    if (p == npos) { ec = err::no_such_key; return nullptr; }
+    ec = err::ok;
+    return &v_[p * 2 + 1];
+  }
   template <class T>
   T get(std::string_view key, T def) const {
     const value* p = find(key);
-    return p && !p->is_null() ? p->get<T>() : def;
+    return p && !p->is_null() ? p->as<T>() : def;
   }
-  std::string_view key_at(size_t i) const {
+  // 对象第 i 个键。名字就叫 key —— 和 path::token::key 是同一件事，不再有 key_at 这种说法。
+  std::string_view key(size_t i) const {
     if (k_ != kind::object || i * 2 >= v_.size()) return {};
     return v_[i * 2].s_;
   }
+
+  // ---- 工厂 ----
+  // 造空容器。带 empty_ 是为了和谓词 is_array()/is_object() 分开：
+  // 一个答"造一个空的"，一个答"是不是"。读作 value::empty_array()，不会被误认成转换。
+  static value empty_array() { value x; x.k_ = kind::array; return x; }
+  static value empty_object() { value x; x.k_ = kind::object; return x; }
 
   // ---- 修改 ----
   void push_back(value x) {
@@ -963,7 +1065,7 @@ class value {
   std::string str(std::string_view def = {}) const { return std::string(sv(def)); }
 
   template <class T>
-  T get() const {
+  T as() const {
     if constexpr (std::is_same_v<T, std::string>) return k_ == kind::string ? s_ : std::string{};
     else if constexpr (std::is_same_v<T, std::string_view>) return sv();
     else if constexpr (std::is_same_v<T, const char*>) return k_ == kind::string ? s_.c_str() : "";
@@ -973,16 +1075,16 @@ class value {
       else return static_cast<T>(as_uint());
     }
     else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(as_double());
-    else if constexpr (jv_is_vec<T>::value) {
+    else if constexpr (detail::is_vector<T>::value) {
       using E = typename T::value_type;
       T out;
-      if (k_ == kind::array) { out.reserve(v_.size()); for (const auto& x : v_) out.push_back(x.get<E>()); }
+      if (k_ == kind::array) { out.reserve(v_.size()); for (const auto& x : v_) out.push_back(x.as<E>()); }
       return out;
     }
-    else if constexpr (jv_is_map<T>::value) {
+    else if constexpr (detail::is_map<T>::value) {
       using E = typename T::mapped_type;
       T out;
-      if (k_ == kind::object) for (size_t i = 0; i < v_.size(); i += 2) out.emplace(v_[i].s_, v_[i + 1].get<E>());
+      if (k_ == kind::object) for (size_t i = 0; i < v_.size(); i += 2) out.emplace(v_[i].s_, v_[i + 1].as<E>());
       return out;
     }
     else return T{};
@@ -1020,16 +1122,15 @@ class value {
   template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
   bool operator!=(const T& o) const { return !(*this == value(o)); }
 
-  // ---- 序列化 ----
-  static value array() { value x; x.k_ = kind::array; return x; }
-  static value object() { value x; x.k_ = kind::object; return x; }
-  void update(const value& o) {                       // 把另一对象的成员并入本对象（同名覆盖）
+  // 把另一对象的成员并入本对象（同名覆盖）
+  void update(const value& o) {
     if (!o.is_object()) return;
     if (k_ == kind::null) k_ = kind::object;
     if (k_ != kind::object) return;
     for (size_t i = 0; i < o.v_.size(); i += 2) (*this)[std::string_view(o.v_[i].s_)] = o.v_[i + 1];
   }
 
+  // ---- 序列化 ----
   // 线程内复用缓冲，避免每次序列化都重新增长（大文档可省掉多次 realloc 与页故障）
   std::string dump(int indent = -1) const {
     static thread_local std::string buf;
@@ -1052,21 +1153,26 @@ class value {
   friend std::ostream& operator<<(std::ostream& os, const value& x) { x.dump_to(os, -1); return os; }
 
   // ---- 解析 ----
-  static bool try_parse(std::string_view s, value& out, std::string* err = nullptr, bool ignore_comments = false);
-  static value parse(std::string_view s, bool ignore_comments = false) {
+  // 三个入口，三种意图，不设第四个：
+  //   parse(s)            新值（失败得 null）
+  //   parse(s, ec)        新值 + 错误码（程序分支用）
+  //   parse_into(s, out)  解析进你给的对象，可另取人读文案（诊断/复用已有值）
+  static value parse(std::string_view s, comments c = comments::reject) {
     value t;
-    return try_parse(s, t, nullptr, ignore_comments) ? t : value();
+    return parse_into(s, t, nullptr, c) ? t : value();
   }
-  static value parse(std::string_view s, err& ec, bool ignore_comments = false) {
+  static value parse(std::string_view s, err& ec, comments c = comments::reject) {
     value t;
     std::string msg;
-    if (!try_parse(s, t, &msg, ignore_comments)) { ec = err::parse; return value(); }
+    if (!parse_into(s, t, &msg, c)) { ec = err::bad_syntax; return value(); }
     ec = err::ok;
     return t;
   }
+  static bool parse_into(std::string_view s, value& out, std::string* err = nullptr,
+                         comments c = comments::reject);
   friend std::istream& operator>>(std::istream& is, value& out) {
     std::string s((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
-    if (!try_parse(s, out)) is.setstate(std::ios::failbit);
+    if (!parse_into(s, out)) is.setstate(std::ios::failbit);
     return is;
   }
 
@@ -1175,8 +1281,8 @@ class value {
       case kind::boolean: o += b_ ? "true" : "false"; return;
       case kind::integer: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.append(b, r.ptr); return; }
       case kind::uinteger: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.append(b, r.ptr); return; }
-      case kind::real: dump_double(o, d_); return;
-      case kind::string: dump_string(o, s_); return;
+      case kind::real: detail::dump_double(o, d_); return;
+      case kind::string: detail::dump_string(o, s_); return;
       case kind::array: {
         if (v_.empty()) { o += "[]"; return; }
         o += '[';
@@ -1195,7 +1301,7 @@ class value {
         for (size_t i = 0; i < v_.size(); i += 2) {
           if (i) o += ',';
           if (ind >= 0) { o += '\n'; o.append(size_t(lvl + 1) * size_t(ind), ' '); }
-          dump_string(o, v_[i].s_);
+          detail::dump_string(o, v_[i].s_);
           o += ':';
           if (ind >= 0) o += ' ';
           v_[i + 1].wr(o, ind, lvl + 1);
@@ -1213,9 +1319,9 @@ class value {
   std::string s_;
   std::vector<value> v_;
   mutable std::vector<uint32_t> ht_;   // 对象成员的开放寻址索引（存 配对序号+1，0=空），懒建
-  friend struct jdetail::rp;
+  friend struct detail::rp;
 };
-namespace jdetail {
+namespace detail {
 struct rp {
   const char* p;
   const char* e;
@@ -1411,7 +1517,7 @@ struct rp {
     }
   }
 };
-}  // namespace jdetail
+}  // namespace detail
 
 
 // ============================================================================
@@ -1421,12 +1527,12 @@ inline value to_value(const view& v) {
   if (!v.valid()) return value();
   switch (v.type()) {
     case kind::object: {
-      value o = value::object();
+      value o = value::empty_object();
       for (auto kv : v.items()) o[kv.first] = to_value(kv.second);
       return o;
     }
     case kind::array: {
-      value a = value::array();
+      value a = value::empty_array();
       for (auto el : v.elements()) a.push_back(to_value(el));
       return a;
     }
@@ -1439,8 +1545,8 @@ inline value to_value(const view& v) {
   }
 }
 
-inline bool value::try_parse(std::string_view s, value& out, std::string* err, bool ignore_comments) {
-  jdetail::rp R{s.data(), s.data() + s.size(), true, ignore_comments, err};
+inline bool value::parse_into(std::string_view s, value& out, std::string* err, comments c) {
+  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow, err};
   R.ws();
   if (!R.ok) return false;
   value tmp;

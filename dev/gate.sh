@@ -40,9 +40,9 @@ if $CXX $COMMON -O2 -o "$OUT/view_gate" "$R/dev/view_gate.cpp" "$SIMD/simdjson.c
    ( cd "$R" && "$OUT/view_gate" data/twitter.json data/esc.json data/s32.json data/tw_indent.json data/nums.json > "$OUT/vg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/vg.out" 2>/dev/null; sed -n '1,10p' "$OUT/vg.log"; fi
 
 # 5. 可写层：往返、修改、转换、边界
-step "5  jv_gate（可写层）"
-if $CXX $COMMON -O2 -o "$OUT/jv_gate" "$R/dev/jv_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/jg.log" &&
-   ( cd "$R" && "$OUT/jv_gate" > "$OUT/jg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/jg.out" 2>/dev/null; sed -n '1,10p' "$OUT/jg.log"; fi
+step "5  value_gate（可写层）"
+if $CXX $COMMON -O2 -o "$OUT/value_gate" "$R/dev/value_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/jg.log" &&
+   ( cd "$R" && "$OUT/value_gate" > "$OUT/jg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/jg.out" 2>/dev/null; sed -n '1,10p' "$OUT/jg.log"; fi
 
 # 6. 单头体检：本项目只暴露一个头
 step "6  只有一个公开头文件"
@@ -52,6 +52,11 @@ if [ "$n" -eq 1 ] && [ -f "$R/minijson.h" ]; then ok; else bad; echo "    $R 下
 # 7. 依赖声明：头里对 simdjson 的依赖是显式的
 step "7  显式依赖 simdjson"
 if grep -q '#include "simdjson.h"' "$R/minijson.h"; then ok; else bad; fi
+
+# 8. 命名契约：同名同义、一个意图一种拼写（find/find_path、size、is_*、as<T>、get(key,ec)…）
+step "8  api_gate（命名契约）"
+if $CXX $COMMON -O1 -o "$OUT/api_gate" "$R/dev/api_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/ag.log" &&
+   "$OUT/api_gate" > "$OUT/ag.out" 2>&1; then ok; else bad; tail -20 "$OUT/ag.out" 2>/dev/null; sed -n '1,10p' "$OUT/ag.log"; fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
