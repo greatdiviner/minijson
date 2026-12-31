@@ -1,4 +1,15 @@
-// 三方对比：minijson(view 只读层) / minijson(jv 可写层) / 裸 simdjson / nlohmann
+// 三方对比基准：minijson（view 只读层 / jv 可写层）/ simdjson / nlohmann
+//
+// 四个维度，全部在同一进程、同一 TU、同一语料上跑：
+//   parse        纯解析
+//   parse+scan   解析后递归遍历整棵树（累加所有数值、所有字符串长度，两边做同样的活）
+//   ser compact  序列化为紧凑 JSON（解析在计时外）
+//   ser indent2  序列化为缩进 2 空格 JSON（解析在计时外）
+//
+// 关于 simdjson 的序列化：
+//   simdjson 不提供通用序列化器。表里的 simdjson 列是手写的 dom::element 递归 dump，
+//   用来隔离「封装层自身开销」——它不是库能力，只是把 minijson 的实现砍到最朴素样子。
+//   库自带的相关能力只有 minify()（仅去空白、只能产紧凑输出），单独作为参考值打印。
 #include "minijson.h"
 #if __has_include(<nlohmann/json.hpp>)
 #include <nlohmann/json.hpp>
@@ -6,83 +17,401 @@
 #else
 #define MJ_HAVE_NLOHMANN 0
 #endif
+
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+
 using namespace simdjson;
 #if MJ_HAVE_NLOHMANN
 using njson = nlohmann::json;
 #endif
 
-static std::string slurp(const char* p){ FILE* f=fopen(p,"rb"); std::string s; char b[1<<16]; size_t n; while((n=fread(b,1,sizeof b,f))>0) s.append(b,n); fclose(f); return s; }
-template<class F> double best(int iters,F&&f){ double b=1e9; for(int i=0;i<iters;i++){ auto t0=std::chrono::steady_clock::now(); f(); auto t1=std::chrono::steady_clock::now(); double ms=std::chrono::duration<double,std::milli>(t1-t0).count(); if(ms<b)b=ms;} return b; }
-volatile long long g_sink = 0;
+static std::string slurp(const char* p) {
+  FILE* f = fopen(p, "rb");
+  if (!f) { fprintf(stderr, "cannot open %s\n", p); exit(2); }
+  std::string s;
+  char b[1 << 16];
+  size_t n;
+  while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+  fclose(f);
+  return s;
+}
 
-int main(int argc, char** argv){
-  std::string s = slurp(argv[1]);
-  const char* key = argv[2];
-  const int N = argc > 3 ? atoi(argv[3]) : 40;
-  const double mb = double(s.size()) / 1e6;
+template <class F> static double best(int iters, F&& f) {
+  double b = 1e9;
+  for (int i = 0; i < iters; i++) {
+    auto t0 = std::chrono::steady_clock::now();
+    f();
+    auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (ms < b) b = ms;
+  }
+  return b;
+}
 
-  // 1. 纯解析
-  auto t_sj_p = best(N,[&]{ padded_string pad(s); dom::parser p; dom::element e; (void)!p.parse(pad).get(e); });
-  auto t_mj_p = best(N,[&]{ auto d = mjs::doc::parse(s); g_sink += d ? 1 : 0; });
-  auto t_jv_p = best(N,[&]{ mjs::jv v; if(mjs::jv::try_parse(s, v)) g_sink += 1; });
-  double t_nl_p = 0;
+long long g_sink = 0;
+
+struct acc {
+  long long i = 0;
+  double d = 0;
+  size_t s = 0;
+};
+
+// ---------------------------------------------------------------- 全树遍历：四个后端各一份
+static void scan_sj(dom::element e, acc& a) {
+  switch (e.type()) {
+    case dom::element_type::INT64: {
+      int64_t v = 0;
+      if (!e.get_int64().get(v)) a.i += v;
+      return;
+    }
+    case dom::element_type::UINT64: {
+      uint64_t v = 0;
+      if (!e.get_uint64().get(v)) a.i += static_cast<long long>(v);
+      return;
+    }
+    case dom::element_type::DOUBLE: {
+      double v = 0;
+      if (!e.get_double().get(v)) a.d += v;
+      return;
+    }
+    case dom::element_type::STRING: {
+      std::string_view sv;
+      if (!e.get_string().get(sv)) a.s += sv.size();
+      return;
+    }
+    case dom::element_type::ARRAY: {
+      dom::array ar;
+      if (!e.get_array().get(ar)) for (auto x : ar) scan_sj(x, a);
+      return;
+    }
+    case dom::element_type::OBJECT: {
+      dom::object ob;
+      if (!e.get_object().get(ob)) for (auto kv : ob) scan_sj(kv.value, a);
+      return;
+    }
+    default: return;
+  }
+}
+
+static void scan_v(mjs::view v, acc& a) {
+  switch (v.kind_of()) {
+    case mjs::kind::integer:  a.i += v.as_int();  return;
+    case mjs::kind::uinteger: a.i += static_cast<long long>(v.as_uint()); return;
+    case mjs::kind::real:     a.d += v.as_double(); return;
+    case mjs::kind::string:   a.s += v.sv().size(); return;
+    case mjs::kind::array:
+      for (auto x : v.items()) scan_v(x, a);
+      return;
+    case mjs::kind::object:
+      for (auto kv : v.entries()) scan_v(kv.second, a);
+      return;
+    default: return;
+  }
+}
+
+static void scan_jv(const mjs::jv& j, acc& a) {
+  if (j.is_array()) {
+    for (auto& x : j.array_items()) scan_jv(x, a);
+    return;
+  }
+  if (j.is_object()) {
+    for (auto m : j.items()) scan_jv(m.value, a);
+    return;
+  }
+  if (j.is_string()) {
+    a.s += j.get<std::string_view>().size();
+    return;
+  }
+  if (j.is_integer()) a.i += j.get<long long>();
+  else if (j.is_float()) a.d += j.get<double>();
+}
+
 #if MJ_HAVE_NLOHMANN
-  t_nl_p = best(N,[&]{ auto j = njson::parse(s); g_sink += j.is_array() ? 1 : 0; });
+static void scan_nl(const njson& j, acc& a) {
+  if (j.is_string()) {
+    a.s += j.get_ref<const std::string&>().size();
+    return;
+  }
+  if (j.is_number_unsigned()) {
+    a.i += static_cast<long long>(j.get<unsigned long long>());
+    return;
+  }
+  if (j.is_number_integer()) {
+    a.i += j.get<long long>();
+    return;
+  }
+  if (j.is_number_float()) {
+    a.d += j.get<double>();
+    return;
+  }
+  if (j.is_array()) {
+    for (auto it = j.begin(); it != j.end(); ++it) scan_nl(it.value(), a);
+    return;
+  }
+  if (j.is_object()) {
+    for (auto it = j.begin(); it != j.end(); ++it) scan_nl(it.value(), a);
+  }
+}
 #endif
 
-  // 2. 解析 + 遍历取数值字段
-  auto t_sj_i = best(N,[&]{ padded_string pad(s); dom::parser p; dom::element e; if(p.parse(pad).get(e)) return;
-    dom::array a; if(e[key].get_array().get(a)) return; long long sum=0;
-    for(auto el : a){ int64_t v; if(!el["id"].get_int64().get(v)) sum+=v; } g_sink += sum; });
-  auto t_mj_i = best(N,[&]{ auto d = mjs::doc::parse(s); if(!d) return; long long sum=0;
-    for(auto v : d[key].items()) if (v.contains("id")) sum += v["id"].as_int(); g_sink += sum; });
-  auto t_jv_i = best(N,[&]{ mjs::jv j; if(!mjs::jv::try_parse(s, j)) return; long long sum=0;
-    if(!j[key].is_array()) return; for(auto& v : j[key].array_items()){ const mjs::jv* it=v.find("id"); if(it) sum += it->get<int64_t>(); } g_sink += sum; });
-  double t_nl_i = 0;
+// ---------------------------------------------------------------- 手写 simdjson 序列化基线
+namespace raw {
+static void num(std::string& o, double v) {
+  char t[32];
+  const auto r = std::to_chars(t, t + sizeof t, v, std::chars_format::general);
+  const size_t n = static_cast<size_t>(r.ptr - t);
+  o.append(t, n);
+  if (!std::memchr(t, '.', n) && !std::memchr(t, 'e', n) && !std::memchr(t, 'E', n)) o += ".0";
+}
+
+static void str(std::string& o, std::string_view s) {
+  o += '"';
+  const char* p = s.data();
+  const size_t n = s.size();
+  size_t start = 0;
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char c = static_cast<unsigned char>(p[i]);
+    if (c >= 0x20 && c != '"' && c != '\\') continue;
+    o.append(p + start, i - start);
+    switch (c) {
+      case '"':  o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n";  break;
+      case '\r': o += "\\r";  break;
+      case '\t': o += "\\t";  break;
+      case '\b': o += "\\b";  break;
+      case '\f': o += "\\f";  break;
+      default: {
+        char b[8];
+        snprintf(b, sizeof b, "\\u%04x", static_cast<unsigned>(c));
+        o += b;
+      }
+    }
+    start = i + 1;
+  }
+  o.append(p + start, n - start);
+  o += '"';
+}
+
+static void pad(std::string& o, int w) { o.append(static_cast<size_t>(w), ' '); }
+
+static void walk(std::string& o, dom::element e, int ind, int level) {
+  switch (e.type()) {
+    case dom::element_type::NULL_VALUE: o += "null"; return;
+    case dom::element_type::BOOL: {
+      bool b = false;
+      if (e.get_bool().get(b)) { o += "null"; return; }
+      o += b ? "true" : "false";
+      return;
+    }
+    case dom::element_type::INT64: {
+      int64_t v = 0;
+      if (e.get_int64().get(v)) { o += "null"; return; }
+      char t[24];
+      const auto r = std::to_chars(t, t + sizeof t, v);
+      o.append(t, static_cast<size_t>(r.ptr - t));
+      return;
+    }
+    case dom::element_type::UINT64: {
+      uint64_t v = 0;
+      if (e.get_uint64().get(v)) { o += "null"; return; }
+      char t[24];
+      const auto r = std::to_chars(t, t + sizeof t, v);
+      o.append(t, static_cast<size_t>(r.ptr - t));
+      return;
+    }
+    case dom::element_type::DOUBLE: {
+      double v = 0;
+      if (e.get_double().get(v)) { o += "null"; return; }
+      num(o, v);
+      return;
+    }
+    case dom::element_type::STRING: {
+      std::string_view sv;
+      if (e.get_string().get(sv)) { o += "null"; return; }
+      str(o, sv);
+      return;
+    }
+    case dom::element_type::ARRAY: {
+      dom::array ar;
+      if (e.get_array().get(ar)) { o += "null"; return; }
+      if (ar.size() == 0) { o += "[]"; return; }
+      o += '[';
+      if (ind >= 0) o += '\n';
+      bool first = true;
+      for (auto x : ar) {
+        if (!first) { o += ','; if (ind >= 0) o += '\n'; }
+        first = false;
+        if (ind >= 0) pad(o, ind * (level + 1));
+        walk(o, x, ind, level + 1);
+      }
+      if (ind >= 0) { o += '\n'; pad(o, ind * level); }
+      o += ']';
+      return;
+    }
+    case dom::element_type::OBJECT: {
+      dom::object ob;
+      if (e.get_object().get(ob)) { o += "null"; return; }
+      if (ob.size() == 0) { o += "{}"; return; }
+      o += '{';
+      if (ind >= 0) o += '\n';
+      bool first = true;
+      for (auto kv : ob) {
+        if (!first) { o += ','; if (ind >= 0) o += '\n'; }
+        first = false;
+        if (ind >= 0) pad(o, ind * (level + 1));
+        str(o, kv.key);
+        o += ':';
+        if (ind >= 0) o += ' ';
+        walk(o, kv.value, ind, level + 1);
+      }
+      if (ind >= 0) { o += '\n'; pad(o, ind * level); }
+      o += '}';
+      return;
+    }
+    default: o += "null"; return;
+  }
+}
+
+static std::string dump(dom::element e, int ind, size_t cap) {
+  std::string o;
+  o.reserve(cap);
+  walk(o, e, ind, 0);
+  return o;
+}
+}  // namespace raw
+
+int main(int argc, char** argv) {
+  if (argc < 3) {
+    fprintf(stderr, "usage: %s <iters> <corpus.json> [more.json ...]\n", argv[0]);
+    return 2;
+  }
+  const int N = atoi(argv[1]);
+
+  for (int ai = 2; ai < argc; ai++) {
+    const std::string s = slurp(argv[ai]);
+    const double mb = double(s.size()) / 1e6;
+    const size_t cap = s.size() + s.size() / 2 + 64;
+
+    // ---------------- 解析 ----------------
+    const auto t_sj_p = best(N, [&] {
+      padded_string pad(s);
+      dom::parser p;
+      dom::element e;
+      (void)!p.parse(pad).get(e);
+    });
+    const auto t_v_p = best(N, [&] {
+      auto d = mjs::doc::parse(s);
+      g_sink += d ? 1 : 0;
+    });
+    const auto t_jv_p = best(N, [&] {
+      mjs::jv v;
+      if (mjs::jv::try_parse(s, v)) g_sink += 1;
+    });
+    double t_nl_p = 0;
 #if MJ_HAVE_NLOHMANN
-  t_nl_i = best(N,[&]{ auto j = njson::parse(s); long long sum=0;
-    for(auto& v : j[key]){ if(!v.is_object()) continue; auto it=v.find("id"); if(it!=v.end()) sum += it->get<int64_t>(); } g_sink += sum; });
+    t_nl_p = best(N, [&] {
+      auto j = njson::parse(s);
+      g_sink += j.is_array() ? 1 : 0;
+    });
 #endif
 
-  // 3. 解析 + 遍历取字符串字段
-  auto t_sj_s = best(N,[&]{ padded_string pad(s); dom::parser p; dom::element e; if(p.parse(pad).get(e)) return;
-    dom::array a; if(e[key].get_array().get(a)) return; size_t t=0;
-    for(auto el : a){ std::string_view sv; if(!el["text"].get_string().get(sv)) t+=sv.size(); } g_sink += (long long)t; });
-  auto t_mj_s = best(N,[&]{ auto d = mjs::doc::parse(s); if(!d) return; size_t t=0;
-    for(auto v : d[key].items()) if (v.contains("text")) t += v["text"].sv().size(); g_sink += (long long)t; });
-  auto t_jv_s = best(N,[&]{ mjs::jv j; if(!mjs::jv::try_parse(s, j)) return; size_t t=0;
-    if(!j[key].is_array()) return; for(auto& v : j[key].array_items()){ const mjs::jv* it=v.find("text"); if(it && it->is_string()) t += it->get<std::string_view>().size(); } g_sink += (long long)t; });
-  double t_nl_s = 0;
+    // ---------------- 解析 + 全树遍历 ----------------
+    const auto t_sj_n = best(N, [&] {
+      padded_string pad(s);
+      dom::parser p;
+      dom::element e;
+      if (p.parse(pad).get(e)) return;
+      acc a;
+      scan_sj(e, a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+    });
+    const auto t_v_n = best(N, [&] {
+      auto d = mjs::doc::parse(s);
+      if (!d) return;
+      acc a;
+      scan_v(d.root(), a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+    });
+    const auto t_jv_n = best(N, [&] {
+      mjs::jv j;
+      if (!mjs::jv::try_parse(s, j)) return;
+      acc a;
+      scan_jv(j, a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+    });
+    double t_nl_n = 0;
 #if MJ_HAVE_NLOHMANN
-  t_nl_s = best(N,[&]{ auto j = njson::parse(s); size_t t=0;
-    for(auto& v : j[key]){ if(!v.is_object()) continue; auto it=v.find("text"); if(it!=v.end() && it->is_string()) t += it->get_ref<const std::string&>().size(); } g_sink += (long long)t; });
+    t_nl_n = best(N, [&] {
+      auto j = njson::parse(s);
+      acc a;
+      scan_nl(j, a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+    });
 #endif
 
-  // 4. 序列化
-  auto mj_doc = mjs::doc::parse(s);
-  auto mj_jv  = mjs::jv::parse(s);
+    // ---------------- 序列化（解析在计时外）----------------
+    const auto d = mjs::doc::parse(s);
+    const auto jv = mjs::jv::parse(s);
+    padded_string spad(s);
+    dom::parser rp;
+    dom::element re;
+    if (!d || rp.parse(spad).get(re)) {
+      fprintf(stderr, "%s: parse failed\n", argv[ai]);
+      continue;
+    }
+
+    const auto t_v_c = best(N, [&] { std::string o = d.dump(); g_sink += (long long)o.size(); });
+    const auto t_jv_c = best(N, [&] { std::string o = jv.dump(); g_sink += (long long)o.size(); });
+    const auto t_raw_c = best(N, [&] { std::string o = raw::dump(re, -1, cap); g_sink += (long long)o.size(); });
+    const auto t_min_c = best(N, [&] {
+      padded_string out(s.size() + 64);
+      size_t n = s.size();
+      (void)simdjson::minify(s.data(), s.size(), out.data(), n);
+      g_sink += (long long)n;
+    });
+    const auto t_v_i = best(N, [&] { std::string o = d.dump(2); g_sink += (long long)o.size(); });
+    const auto t_jv_i = best(N, [&] { std::string o = jv.dump(2); g_sink += (long long)o.size(); });
+    const auto t_raw_i = best(N, [&] { std::string o = raw::dump(re, 2, cap); g_sink += (long long)o.size(); });
+    double t_nl_c = 0, t_nl_i = 0;
 #if MJ_HAVE_NLOHMANN
-  auto nl_j   = njson::parse(s);
-#endif
-  auto t_mj_d = best(N,[&]{ std::string o = mj_doc.dump(); g_sink += (long long)o.size(); });
-  auto t_jv_d = best(N,[&]{ std::string o = mj_jv.dump(); g_sink += (long long)o.size(); });
-  double t_nl_d = 0;
-#if MJ_HAVE_NLOHMANN
-  t_nl_d = best(N,[&]{ auto o = nl_j.dump(); g_sink += (long long)o.size(); });
+    const auto nj = njson::parse(s);
+    t_nl_c = best(N, [&] { auto o = nj.dump(); g_sink += (long long)o.size(); });
+    t_nl_i = best(N, [&] { auto o = nj.dump(2); g_sink += (long long)o.size(); });
 #endif
 
-  auto gb=[](double ms,double m){ return m/ms*1000.0; };
-  printf("== %s  %.2f MB ==\n", argv[1], mb);
-  printf("%-18s %9s %9s %9s %9s %11s %11s %8s\n","场景","view","jv","simdjson","nlohmann","view GB/s","nl GB/s","view/nl");
-  printf("%-18s %9.4f %9.4f %9.4f %9.4f %11.2f %11.2f %7.1fx\n","parse", t_mj_p,t_jv_p,t_sj_p,t_nl_p, gb(t_mj_p,mb), gb(t_nl_p,mb), t_nl_p/t_mj_p);
-  printf("%-18s %9.4f %9.4f %9.4f %9.4f\n","parse+遍历数值", t_mj_i,t_jv_i,t_sj_i,t_nl_i);
-  printf("%-18s %9.4f %9.4f %9.4f %9.4f\n","parse+遍历字符串", t_mj_s,t_jv_s,t_sj_s,t_nl_s);
-  printf("%-18s %9.4f %9.4f %9s %9.4f\n","序列化", t_mj_d,t_jv_d,"-",t_nl_d);
-  printf("view 相对裸 simdjson: parse %+.2f%%  遍历数值 %+.2f%%  遍历字符串 %+.2f%%\n",
-    100.0*(t_mj_p/t_sj_p-1), 100.0*(t_mj_i/t_sj_i-1), 100.0*(t_mj_s/t_sj_s-1));
+    // ---------------- 输出一致性 ----------------
+    const std::string oc = d.dump();
+    const std::string rc = raw::dump(re, -1, cap);
+    const std::string oi = d.dump(2);
+    const std::string ri = raw::dump(re, 2, cap);
+    std::string mc;
+    {
+      padded_string out(s.size() + 64);
+      size_t n = s.size();
+      if (!simdjson::minify(s.data(), s.size(), out.data(), n)) mc.assign(out.data(), n);
+    }
+
+    printf("\n== %s  %.2f MB ==\n", argv[ai], mb);
+    printf("%-12s %9s %9s %9s %9s   %8s %8s\n", "ms", "view", "jv", "simdjson", "nlohmann", "view/sj", "view/nl");
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse", t_v_p, t_jv_p, t_sj_p, t_nl_p,
+           100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse+scan", t_v_n, t_jv_n, t_sj_n, t_nl_n,
+           100.0 * (t_v_n / t_sj_n - 1), t_nl_n / t_v_n);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser compact", t_v_c, t_jv_c, t_raw_c, t_nl_c,
+           100.0 * (t_v_c / t_raw_c - 1), t_nl_c / t_v_c);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser indent2", t_v_i, t_jv_i, t_raw_i, t_nl_i,
+           100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i);
+    printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f\n",
+           t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p);
+    printf("  identical  compact %s  indent2 %s  minify==view %s\n",
+           oc == rc ? "yes" : "NO", oi == ri ? "yes" : "NO", mc == oc ? "yes" : "NO");
+  }
+  printf("\n(sink=%lld)\n", g_sink);
   return 0;
 }

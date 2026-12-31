@@ -1,150 +1,155 @@
 # minijson
 
-[English](README.md) | 中文
+中文 | [English](README.md)
 
-一个 C++23 的单头 JSON 库，解析器**就是** simdjson。
+**一个头文件。SIMD 级解析，可变树编辑，零拷贝读取。**
 
-读路径跑在这个头文件内置的 simdjson 内核上，所以读的成本就是 simdjson 的成本——是实测出来的，不是宣称的。写路径用内置的可变树做构造与修改。一个头文件、两层能力、一次 include。
+读路径跑在这份头里内置的 simdjson 内核上，解析开销与内核本身完全一致——下面是实测，不是宣称。写路径用内置的可变树，改起来像 nlohmann/json。两层能力，一次 include。
 
 ```cpp
 #include "minijson.h"
 
 mjs::doc d = mjs::doc::parse(R"({"user":{"name":"ada","tags":["x","y"]}})");
-d.find("user.tags[1]").sv();          // "y"  —— 零拷贝，直接指向 d 的缓冲
+d.find("user.tags[1]").sv();          // "y"，零拷贝，指进 d
 d["user"]["name"].str();              // "ada"
+d["user"]["missing"].as_int(7);       // 7，不抛异常，不插入 null
 
-mjs::jv v = mjs::to_value(d.root());  // 确需修改时再物化
+mjs::jv v = mjs::to_value(d.root());  // 只在确实要改时才实体化
 v["user"]["age"] = 36;
 v.dump(2);
 ```
 
+## 你得到什么
+
+- **内核级读取。** 解析就是内核的解析：输入不二次拷贝、不分配内存、无虚函数调用，字符串是指向你缓冲的 `string_view`。
+- **缺失的键不是错误。** `d["missing"]` 是一个无效视图，读它得到默认值；不抛异常、不插入 `null`、不把文档改坏。需要区分缺失与 null 时用 `contains()` / `opt()` / `get(key, ec)`。
+- **带类型的路径，编译一次复用。** `a.b[2].c` 编译成 `mjs::path`，循环里重复查询不必每次切字符串。
+- **改起来像 std::map。** `jv` 支持 `operator[]`、`push_back`、`erase`、`update`、`dump(indent)`、`operator<<`/`>>`，以及初始化列表推导（规则与 nlohmann 相同：全是二元组就成对象，否则成数组）。
+- **键序、精确整数、不抛异常。** 从输入到 dump 全程保序；整数保持 `int64`/`uint64`，不经 `double` 往返；`-fno-exceptions -fno-rtti` 下可编译。
+
 ## 为什么是这个形状
 
-视图和值本来就是两回事，把它们硬压成同一套语义，正是单语义库开始别扭的地方：
+视图和值是两种东西；把它们混成一个类型，正是单一语义库开始别扭的地方：
 
-- **`mjs::view` 是视图。** 字符串是 `string_view`，指进文档缓冲。不拷贝、不分配。`doc` 必须活得比视图长。
-- **`mjs::jv` 是值。** 自己持有数据，可以从空构造、可以改、可以独立传递和释放。
-- **`mjs::to_value()` 是唯一的桥**，显式且单向。没有隐藏拷贝，也不会因为对临时对象写了 `operator[]` 就把 3 GB 文档整个物化。
+- **`mjs::view` 是视图。** 字符串指向文档缓冲，不拷贝、不分配。`doc` 必须活得比它的视图长。
+- **`mjs::jv` 是值。** 自持数据，可以从零构造、修改、传递、独立释放。
+- **`mjs::to_value()` 是唯一的桥**，显式且单向——不会因为有人在临时量上写了 `operator[]`，就把 2 GB 文档悄悄实体化。
 
-把两者分开，正是读路径能保持零成本的原因。
+把两者分开，读路径才可能保持免费。
 
-## 安装
+## 性能：三个库，同一个进程
 
-把 `minijson.h` 放进项目，连同内置依赖：
+同一个二进制、同一个编译单元、同一批语料，绑单核、60 次取最小值，`-O3 -march=native`。每一格都由 `dev/bench.cpp` 复现；语料由 `dev/gen_data.py` 生成。
 
-```
-minijson.h
-third_party/simdjson/simdjson.h
-third_party/simdjson/simdjson.cpp
-```
+### 解析（ms，越低越好）
 
-```bash
-g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson your.cpp third_party/simdjson/simdjson.cpp
-```
+| 语料 | 大小 | minijson `view` | simdjson | nlohmann | view GB/s | nlohmann GB/s | 相对 nlohmann |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| twitter | 0.43 MB | **0.195** | 0.196 | 1.74 | 2.19 | 0.25 | 8.9× |
+| tw_indent | 1.40 MB | **0.346** | 0.346 | 1.91 | 4.04 | 0.73 | 5.5× |
+| nums | 2.31 MB | **1.81** | 1.81 | 20.2 | 1.27 | 0.11 | 11.1× |
+| s32 | 0.96 MB | **0.230** | 0.234 | 1.70 | 4.17 | 0.57 | 7.4× |
+| esc | 3.19 MB | **3.21** | 3.21 | 8.23 | 1.00 | 0.39 | 2.6× |
 
-CMake：
+每一格与裸内核的差都在 ±2% 以内，也就是这台机器的噪声底（2 vCPU、未做核隔离）。这里的解析不是"几乎免费"，而是同一次调用。
 
-```cmake
-add_library(simdjson STATIC third_party/simdjson/simdjson.cpp)
-target_include_directories(simdjson PUBLIC third_party/simdjson)
-target_link_libraries(app PRIVATE simdjson)
-```
+### 解析 + 全树遍历（ms）
 
-本头不抛异常，可在 `-fno-exceptions -fno-rtti` 下编译。
+遍历走遍文档每个节点，累加所有数值与所有字符串长度——两边做完全相同的活，不给字段捷径。
 
-## 读层：相对 simdjson 零成本
+| 语料 | 大小 | minijson `view` | simdjson | nlohmann | 相对 simdjson | 相对 nlohmann |
+|---|---:|---:|---:|---:|---:|---:|
+| twitter | 0.43 MB | 0.336 | 0.286 | 1.94 | +17% | 快 5.8× |
+| tw_indent | 1.40 MB | 0.492 | 0.442 | 2.07 | +11% | 快 4.2× |
+| nums | 2.31 MB | 2.90 | 2.60 | 21.6 | +11% | 快 7.5× |
+| s32 | 0.96 MB | 0.327 | 0.309 | 1.80 | +6% | 快 5.5× |
+| esc | 3.19 MB | 3.36 | 3.33 | 8.51 | +1% | 快 2.5× |
 
-同进程、同编译单元，`-O3 -march=native`，N 次取最小值。`view` 指本库的对外接口（解析、取成员、迭代数组、抽标量）；`simdjson` 是干同样活的裸内核。
+这是便利层唯一要付钱的地方：相对手写 DOM 递归约 +10%，买到的是有效性与范围守卫——正是它让 `for (auto [k, v] : o.entries())` 在缺键时不崩。每个节点用一次 `switch (v.kind_of())` 判型就能贴近地板；如果扫描比这更热，用 `view::raw()` 拿到下层的 element。
 
-### 解析（ms，越小越好）
+### 序列化，紧凑（ms）
 
-| 语料 | 大小 | view | simdjson | 偏差 | view GB/s |
+simdjson 不提供序列化器。它那一列是对 `dom::element` 手写的递归 dump——也就是你能写出来的最朴素版本——所以这张表同时说明本库的 dump 相对"自己写一份"省了多少。
+
+| 语料 | minijson `view` | minijson `jv` | simdjson（手写） | nlohmann | view 相对 nlohmann |
 |---|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | 0.196 | 0.197 | −0.6% | 2.19 |
-| tw_indent | 1.40 MB | 0.355 | 0.355 | −0.03% | 3.94 |
-| nums | 2.31 MB | 1.84 | 1.86 | −1.0% | 1.24 |
-| s32 | 0.96 MB | 0.227 | 0.231 | −1.7% | 4.23 |
-| esc | 3.19 MB | 3.24 | 3.23 | +0.3% | 0.99 |
+| twitter | 0.407 | 0.538 | 0.645 | **0.249** | 慢 1.6× |
+| tw_indent | 0.435 | 0.545 | 0.643 | **0.258** | 慢 1.7× |
+| nums | 3.54 | 4.29 | 4.43 | **1.87** | 慢 1.9× |
+| s32 | 0.492 | 0.641 | 1.05 | **0.189** | 慢 2.6× |
+| esc | 5.35 | 6.06 | 6.53 | **5.17** | 慢 1.03× |
 
-解析 + 迭代 + 抽字段（数值与字符串）落在同一条带内：每个测点都在裸内核的 ±1.5% 以内，多数在 ±0.5% 以内。1% 以下的差值属于本机的测量噪声（2 vCPU、无隔离核）。
+### 序列化，缩进 2（ms）
 
-封装层不增加分配、不做虚函数分派、不构造临时 `std::string`、也不二次拷贝输入：`doc` 持有 `padded_string` 并直接交给 `parser::parse`，与裸内核走同一条路。
+| 语料 | minijson `view` | minijson `jv` | simdjson（手写） | nlohmann | view 相对 nlohmann |
+|---|---:|---:|---:|---:|---:|
+| twitter | 0.600 | 0.806 | 0.960 | **0.312** | 慢 1.9× |
+| tw_indent | 0.516 | 0.811 | 0.934 | **0.314** | 慢 1.6× |
+| nums | 4.49 | 6.79 | 6.93 | **2.64** | 慢 1.7× |
+| s32 | 0.640 | 0.791 | 1.49 | **0.279** | 慢 2.3× |
+| esc | 5.82 | 6.18 | 7.09 | **5.22** | 慢 1.1× |
 
-## 相对 nlohmann/json 的性能
+**序列化是本库输给 nlohmann 的地方**，慢 1.0–2.6×。如实说：dump 走的是经 `error_code` 检查的 DOM 访问器，而 nlohmann 写的是已经为输出塑好形的树。但相对同一 DOM 上的手写遍历，本库快 1.2–2.1×——差距在 DOM，不在接口。
 
-同进程、同编译参数、同语料（`dev/bench.cpp` 可复跑）。
+仅作参考：`simdjson::minify()` 只去空白、产不出缩进输出，在同样语料上是 0.016 / 0.072 / 0.151 / 0.039 / 0.225 ms。它不是序列化器，不可直接比较。
 
-### 解析
+### 建可变树
 
-| 语料 | view | nlohmann | 倍数 |
-|---|---:|---:|---:|
-| twitter | 0.196 | 2.07 | 10.6× |
-| tw_indent | 0.355 | 2.20 | 6.2× |
-| nums | 1.84 | 21.4 | 11.6× |
-| s32 | 0.227 | 1.64 | 7.2× |
-| esc | 3.24 | 8.34 | 2.6× |
+`jv` 解析会建一棵自持树，所以要付建树的钱：同样语料上 2.37 / 3.20 / 25.9 / 3.04 / 9.03 ms——是内核解析的 9–14×，比 nlohmann 慢 1.1–1.8×。先解析成 `view`，只把真正要改的子树实体化。
 
-解析 + 迭代 + 抽字段的倍数一致，因为成本由解析主导。
-
-### 序列化
-
-| 语料 | view | jv | nlohmann | view 相对 nlohmann |
-|---|---:|---:|---:|---:|
-| twitter | 0.425 | 0.520 | 0.271 | 慢 1.57× |
-| tw_indent | 0.566 | 0.524 | 0.263 | 慢 2.15× |
-| nums | 3.39 | 4.48 | 2.29 | 慢 1.48× |
-| s32 | 0.495 | 0.619 | 0.207 | 慢 2.39× |
-| esc | 5.32 | 7.34 | 5.45 | 快 1.02× |
-
-**序列化是本库唯一比对方慢的地方**，在普通文档上慢 1.5–2.4×。这一点如实写出来：dump 走的是 simdjson DOM，每次取值都过一遍 `error_code` 检查，且严格保持成员的书写顺序；而 nlohmann 是从一棵本来就为输出塑好形的树上写。序列化多于解析时这个差距要紧，反过来就不要紧。
-
-## 相对 nlohmann/json 的易用性
+## 易用性对照 nlohmann/json
 
 | 需求 | nlohmann | minijson |
 |---|---|---|
-| 读嵌套 | `j["a"]["b"]` | `d["a"]["b"]` —— 同样的写法 |
-| 读缺失键 | 抛异常 / const 下未定义 | 返回无效视图，读它得到默认值 |
-| 区分「缺失」与「null」 | `contains` 再手工判 | `contains()`、`opt()`、`get(key, ec)` |
-| 深层路径 | 逐层链式写 | `d.find("a.b[2].c")`，或编译一次成 `mjs::path` 复用 |
-| 键顺序 | 默认按字母序重排（要保序得用 `ordered_json`） | 始终按书写顺序保留 |
-| 迭代对象 | `for (auto& [k, v] : j.items())` | `for (auto [k, v] : o.entries())` |
-| 迭代数组 | `for (auto& v : j)` | `for (auto v : d.items())` |
-| 取类型化值 | `j["n"].get<int>()` | `v.as<int>()`、`v.get<int>("n", def)` |
-| 转 STL 容器 | `get<std::vector<T>>()` | `jv::get<std::vector<T>>()` |
-| 初始化列表构造 | `json j = {{"a", 1}, {"b", 2}}` | `mjs::jv j = {{"a", 1}, {"b", 2}}` —— 同一套推导规则（全是二元组→对象，否则数组） |
-| 就地修改 | `j["k"] = 1` | `to_value()` 之后 `jv["k"] = 1` |
+| 嵌套读取 | `j["a"]["b"]` | `d["a"]["b"]` —— 形状一致 |
+| 读缺失的键 | 抛异常 / const 上未定义 | 无效视图；读它得到默认值 |
+| 区分缺失与 null | `contains` 加手工判断 | `contains()`、`opt()`、`get(key, ec)` |
+| 深层路径 | 每层逐个串 | `d.find("a.b[2].c")`，或编译成 `mjs::path` 复用 |
+| 热循环里判类型 | `is_*` 链 | 每个节点一次 `switch (v.kind_of())` |
+| 键序 | 默认按字母重排 | 始终按写入顺序，从解析到 dump |
+| 遍历对象 | `for (auto& [k, v] : j.items())` | `for (auto [k, v] : o.entries())` |
+| 遍历数组 | `for (auto& v : j)` | `for (auto v : d.items())` |
+| 类型化取值 | `j["n"].get<int>()` | `v.as<int>()`、`v.get<int>("n", def)` |
+| 转成 STL 容器 | `get<std::vector<T>>()` | `jv::get<std::vector<T>>()` |
+| 初始化列表构造 | `json j = {{"a", 1}, {"b", 2}}` | `mjs::jv j = {{"a", 1}, {"b", 2}}` —— 推导规则相同 |
+| 就地修改 | `j["k"] = 1` | 先 `to_value()`，再 `jv["k"] = 1` |
 | 序列化 | `j.dump(2)` | `v.dump(2)` |
-| 流式 IO | `operator<<` / `>>` | 同，作用于 `jv` |
-| 出错抛异常 | 默认抛 | 从不抛；用 `err` 码与默认值 |
-| 零拷贝读 | 不支持（自己持有一棵树） | 支持——`view::sv()` 直接指向源缓冲 |
-| 边解析边遍历 2 GB 文件 | 不能 | 能，完全不用物化 |
-| 头文件体量 | 单个约 1 MB，编译慢 | 约 52 KB 头 + simdjson 合并版 |
+| 流式 IO | `operator<<` / `>>` | 一样，作用在 `jv` 上 |
+| 出错抛异常 | 默认抛 | 从不抛；错误是 `err` 码与默认值 |
+| 零拷贝读取 | 不行，它自持一棵树 | 可以，`view::sv()` 指向源缓冲 |
+| 头文件成本 | 约 1 MB，编译慢 | 约 52 KB，外加 simdjson amalgamation |
 
-### 它刻意不做的事
+## 它刻意不做的事
 
-- **视图不能修改。** 这是零成本的代价。要先调 `to_value()`。
-- **没有 `flatten` / `unflatten` / `merge_patch` / JSON Pointer 字符串接口。** 路径用 `a.b[2].c`，可一次编译成 `mjs::path`。
+- **视图不能就地改。** 这是零开销的价格：先调 `to_value()`。
+- **没有 `flatten` / `unflatten` / `merge_patch` / JSON Pointer 字符串接口。** 路径用 `a.b[2].c`，编译成 `mjs::path`。
 - **没有 CBOR / UBJSON / MessagePack / SAX 适配器。**
-- **重复键：** 查找时后者生效；迭代时两个都还在（nlohmann 会静默丢掉前一个）。
+- **重复键：** 查找到最后一个生效；迭代时两个都在（nlohmann 会静默丢掉前一个）。
 
 ## 需要知道的语义
 
-- **`doc` 持有缓冲。** 由它取得的 `view`，只在那个 `doc` 存活且未被 reload 期间有效。这与任何零拷贝解析器的契约一致，也正是 `to_value()` 存在的理由。
-- **数字精度。** 整数保持 `int64`/`uint64`（不经 `double` 往返）；浮点输出时一定带小数点或指数，使 `1.0` 往返后仍是浮点、`-0.0` 往返后仍保留符号。
-- **键顺序处处保留**：解析、序列化、迭代。
-- **缺失键不是错误。** `d["missing"]` 是无效视图；`as_int(7)` 返回 7。写 `for (auto v : d["missing"].items())` 是走零次循环，而不是崩溃。
+- **`doc` 持有缓冲。** 视图只在对应 `doc` 存活且未 reload 期间有效——这是所有零拷贝解析器的契约，也是 `to_value()` 存在的原因。
+- **数字保真。** 整数保持 `int64`/`uint64`；浮点总会带小数点或指数，所以 `1.0` 往返后仍是浮点，`-0.0` 保号。
+- **键序全程保留**：解析、dump、迭代。
+- **缺键不是错误。** 无效视图上 `as_int(7)` 返回 7；`for (auto v : d["missing"].items())` 执行零次而不是崩溃。
+
+## 安装
+
+```bash
+g++ -std=c++23 -O3 -march=native -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+```
+
+拷贝 `minijson.h` 与 `third_party/simdjson/{simdjson.h,simdjson.cpp}`。CMake 用户把 amalgamation 编成静态库再链接。
 
 ## 验证
 
 ```bash
-bash dev/gate.sh          # 7 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零警告、
-                          # -fno-exceptions 可编、读层对 5 个语料与裸内核做黄金比对、
-                          # 写层往返、单头体检
-./dev/bench.cpp           # 上表的数字；加 -I<nlohmann 路径> 才有第三列
+bash dev/gate.sh     # 7 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零警告、
+                     # -fno-exceptions 可编译、读层对 5 语料与内核黄金比对、
+                     # 写层往返、单头体检、依赖显式声明
+bash dev/bench.sh    # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
 ```
-
-语料由 `dev/gen_data.py` 生成（13 MB，不入库）。
 
 ## 许可
 
-本头为 MIT。`third_party/simdjson` 为 Apache-2.0，版权归 simdjson 作者，未作修改地内置。
+头文件 MIT；`third_party/simdjson` 为 Apache-2.0，原样内置。

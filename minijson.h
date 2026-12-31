@@ -21,7 +21,7 @@
 #define MINIJSON_H
 
 #define MINIJSON_VERSION_MAJOR 2
-#define MINIJSON_VERSION_MINOR 0
+#define MINIJSON_VERSION_MINOR 1
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
@@ -345,6 +345,42 @@ class path {
 // ============================================================================
 //  只读视图
 // ============================================================================
+// 节点种类。遍历热路径上用它做一次 switch，避免 is_xxx 链反复读 tape。
+enum class kind : unsigned char {
+  invalid = 0,
+  array = '[',
+  object = '{',
+  string = '"',
+  boolean = 't',
+  integer = 'l',
+  uinteger = 'u',
+  real = 'd',
+  null = 'n'
+};
+
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::ARRAY) == static_cast<unsigned char>(kind::array), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::OBJECT) == static_cast<unsigned char>(kind::object), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::STRING) == static_cast<unsigned char>(kind::string), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::BOOL) == static_cast<unsigned char>(kind::boolean), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::INT64) == static_cast<unsigned char>(kind::integer), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::UINT64) == static_cast<unsigned char>(kind::uinteger), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::DOUBLE) == static_cast<unsigned char>(kind::real), "kind out of sync");
+static_assert(static_cast<unsigned char>(simdjson::dom::element_type::NULL_VALUE) == static_cast<unsigned char>(kind::null), "kind out of sync");
+
+inline const char* kind_name(kind k) {
+  switch (k) {
+    case kind::null: return "null";
+    case kind::boolean: return "boolean";
+    case kind::integer: return "integer";
+    case kind::uinteger: return "uinteger";
+    case kind::real: return "real";
+    case kind::string: return "string";
+    case kind::array: return "array";
+    case kind::object: return "object";
+    default: return "invalid";
+  }
+}
+
 class view {
  public:
   view() = default;
@@ -354,6 +390,9 @@ class view {
   explicit operator bool() const { return ok_; }
 
   // ---- 类型 ----
+  kind kind_of() const {
+    return ok_ ? static_cast<kind>(e_.type()) : kind::invalid;
+  }
   simdjson::dom::element_type type() const {
     return ok_ ? e_.type() : simdjson::dom::element_type::NULL_VALUE;
   }
