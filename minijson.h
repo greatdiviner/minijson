@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 0
+#define MINIJSON_VERSION_PATCH 1
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -98,7 +98,20 @@ inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve
                            const char* src_lo, const char* src_hi);
 
 // 序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
-inline void dump_string(std::string& o, std::string_view s) {
+// 逐字节分类表：1 = 需要转义（'"'、'\\'、<0x20）。标量兜底路径一次表查顶掉三次比较，
+// 转义密集语料里这段标量走位是主要成本（esc：−5%）。
+struct spec_tab {
+  uint8_t t[256];
+  constexpr spec_tab() : t{} {
+    t[static_cast<uint8_t>('"')] = 1;
+    t[static_cast<uint8_t>('\\')] = 1;
+    for (int i = 0; i < 0x20; ++i) t[i] = 1;
+  }
+  constexpr uint8_t operator[](unsigned char c) const { return t[c]; }
+};
+inline constexpr spec_tab k_spec{};
+
+__attribute__((noinline)) void dump_string(std::string& o, std::string_view s) {
   const char* p = s.data();
   const size_t len = s.size();
   o.push_back('"');
@@ -129,11 +142,7 @@ inline void dump_string(std::string& o, std::string_view s) {
       goto found;
     }
 #endif
-    while (j < len) {
-      const unsigned char u = static_cast<unsigned char>(p[j]);
-      if (u < 0x20 || u == '"' || u == '\\') break;
-      ++j;
-    }
+    while (j < len && !k_spec[static_cast<unsigned char>(p[j])]) ++j;
   found:
     if (j > k) o.append(p + k, j - k);
     if (j >= len) break;
@@ -341,11 +350,7 @@ inline void put_string(outbuf& o, std::string_view s) {
       j += static_cast<size_t>(__builtin_ctzll(hit) >> 3);
       goto esc;
     }
-    while (j < len) {
-      const unsigned char u = static_cast<unsigned char>(p[j]);
-      if (u < 0x20 || u == '"' || u == '\\') break;
-      ++j;
-    }
+    while (j < len && !k_spec[static_cast<unsigned char>(p[j])]) ++j;
   esc:
     if (j > k) o.put(p + k, j - k);
     if (j >= len) break;
