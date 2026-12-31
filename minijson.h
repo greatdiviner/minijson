@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 1
+#define MINIJSON_VERSION_PATCH 2
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -663,6 +664,7 @@ class view {
     return pp.valid() ? find_path(pp) : view{};
   }
   view find_path(const path& p) const {
+    if (!p.valid()) return view{};          // 写错的路径当"查不到"，与 string_view 重载一致
     view cur = *this;
     for (size_t i = 0; i < p.size() && cur.valid(); ++i) {
       const path::token& t = p[i];
@@ -679,6 +681,7 @@ class view {
     return get_path(pp, ec);
   }
   view get_path(const path& p, err& ec) const {
+    if (!p.valid()) { ec = err::bad_path; return view{}; }
     view cur = *this;
     for (size_t i = 0; i < p.size(); ++i) {
       const path::token& t = p[i];
@@ -776,8 +779,25 @@ class view {
 class doc {
  public:
   doc() = default;
-  doc(doc&&) noexcept = default;
-  doc& operator=(doc&&) noexcept = default;
+  // 移动 = 搬缓冲 + 重新解析一次。不能只搬 parser：内核把 tape 放在 parser 对象自身
+  // 的存储里（实测 element 的 tape 指针指向 parser 所在栈帧），parser 一换地址，
+  // 之前拿到的所有 element / view 立即悬垂（裸 simdjson 上同样 SEGV）。
+  // 于是这里保留"搬缓冲"的零拷贝，代价是一次 parse —— 换来移动后的 doc 完全可用。
+  doc(doc&& o) noexcept : buf_(std::move(o.buf_)), no_esc_(o.no_esc_) {
+    ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
+    o.ok_ = false;
+    o.no_esc_ = -1;
+  }
+  doc& operator=(doc&& o) noexcept {
+    if (this != &o) {
+      buf_ = std::move(o.buf_);
+      no_esc_ = o.no_esc_;
+      ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
+      o.ok_ = false;
+      o.no_esc_ = -1;
+    }
+    return *this;
+  }
   doc(const doc&) = delete;
   doc& operator=(const doc&) = delete;
 
@@ -1153,6 +1173,7 @@ class value {
     return const_cast<value*>(static_cast<const value&>(*this).find_path(p));
   }
   const value* find_path(const path& p) const {
+    if (!p.valid()) return nullptr;
     const value* cur = this;
     for (size_t i = 0; i < p.size() && cur; ++i) {
       const path::token& t = p[i];
@@ -1185,6 +1206,7 @@ class value {
     return get_path(pp, ec);
   }
   const value* get_path(const path& p, err& ec) const {
+    if (!p.valid()) { ec = err::bad_path; return nullptr; }
     const value* cur = this;
     for (size_t i = 0; i < p.size(); ++i) {
       if (!cur) { ec = err::no_such_key; return nullptr; }
@@ -1214,7 +1236,6 @@ class value {
     if (k_ != kind::array) return;
     v_.push_back(std::move(x));
   }
-  template <class... A>
   bool erase(std::string_view key) {
     if (k_ != kind::object) return false;
     for (size_t i = 0; i < v_.size(); i += 2) {
@@ -1573,11 +1594,19 @@ struct rp {
               cp = cp * 16 + unsigned(h);
             }
             p += 4;
-            if (cp >= 0xD800 && cp <= 0xDBFF && e - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+            // 代理对必须成对且合法：孤立代理、高代理后面跟非低代理，一律拒绝
+            // （内核是 STRING_ERROR，值层必须同样给 bad_syntax，不能吐 WTF-8 出去）。
+            if (cp >= 0xD800 && cp <= 0xDFFF) {
+              if (cp > 0xDBFF || e - p < 6 || p[0] != '\\' || p[1] != 'u') { fail(); return false; }
               unsigned lo = 0;
-              bool lok = true;
-              for (int k = 0; k < 4; ++k) { const int h = hex(p[2 + k]); if (h < 0) { lok = false; break; } lo = lo * 16 + unsigned(h); }
-              if (lok) { p += 6; cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); }
+              for (int k = 0; k < 4; ++k) {
+                const int h = hex(p[2 + k]);
+                if (h < 0) { fail(); return false; }
+                lo = lo * 16 + unsigned(h);
+              }
+              if (lo < 0xDC00 || lo > 0xDFFF) { fail(); return false; }
+              p += 6;
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
             }
             put_utf8(o, cp);
             break;
@@ -1617,18 +1646,31 @@ struct rp {
       while (p < e && *p >= '0' && *p <= '9') ++p;
     }
     if (!frac) {
+      // 整数溢出必须直接拒绝，不能退化成 real —— 与内核（doc 侧）保持同一判定：
+      // 同一个字面量换掉接收者（doc / value）不能给出不同答案。
       if (neg) {
         long long v = 0;
         const auto r = std::from_chars(s0, p, v);
         if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
+        if (r.ec == std::errc::result_out_of_range) { fail(); return false; }
       } else {
         unsigned long long v = 0;
         const auto r = std::from_chars(ip0, p, v);
         if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
+        if (r.ec == std::errc::result_out_of_range) { fail(); return false; }
       }
     }
     double d = 0;
     const auto r = std::from_chars(s0, p, d);
+    if (r.ec == std::errc::result_out_of_range) {
+      // from_chars 不区分上溢与下溢：1e400 必须拒绝，1e-400 内核是 0（RFC 8259 无下溢概念）。
+      // 仅在失败路径退到 strtod 判一次，热路径不受影响。
+      const std::string tmp(s0, static_cast<size_t>(p - s0));
+      const double sd = std::strtod(tmp.c_str(), nullptr);
+      if (std::isinf(sd)) { fail(); return false; }
+      out = value(sd);
+      return true;
+    }
     if (r.ec != std::errc() || r.ptr != p) { fail(); return false; }
     out = value(d);
     return true;
@@ -1724,6 +1766,12 @@ inline value view::to_value() const {
 inline value doc::to_value() const { return root().to_value(); }
 
 inline bool value::parse_impl(std::string_view s, value& out, comments c) {
+  // 开头的 UTF-8 BOM 跳过：内核（doc 侧）接受它，RFC 8259 也允许忽略，
+  // 值层不能因为同一个输入换掉接收者就判失败。
+  if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+      static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
+    s.remove_prefix(3);
+  }
   detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow, false};
   R.ws();
   if (!R.ok) return false;

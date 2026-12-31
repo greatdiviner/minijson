@@ -77,6 +77,15 @@ else
   tail -15 "$OUT/cmake.log"
 fi
 
+# 10. conformance：A–S 十九组正向正确性（解析接受/拒绝、取值、序列化黄金值、
+#     与裸 simdjson 及 nlohmann 的差分、随机树往返、深度规模、数值字节保真、修改与互转）
+#     设置 NLOHMANN_INC=<含 nlohmann/json.hpp 的目录> 时额外跑一遍与 nlohmann 的差分
+step "10 conformance（全面正确性）"
+nl_inc=""
+[ -n "${NLOHMANN_INC:-}" ] && nl_inc="-I$NLOHMANN_INC"
+if $CXX $COMMON -O2 $nl_inc -o "$OUT/conformance" "$R/dev/conformance.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/cf.log" &&
+   ( cd "$R" && "$OUT/conformance" > "$OUT/cf.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/cf.out" 2>/dev/null; sed -n '1,10p' "$OUT/cf.log"; fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"

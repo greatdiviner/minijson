@@ -85,13 +85,17 @@ if(MINIJSON_BUILD_TESTS)
   add_executable(mj_api_gate dev/api_gate.cpp)
   add_executable(mj_value_gate dev/value_gate.cpp)
   add_executable(mj_view_gate dev/view_gate.cpp)
-  foreach(_t mj_api_gate mj_value_gate mj_view_gate)
+  add_executable(mj_conformance dev/conformance.cpp)
+  foreach(_t mj_api_gate mj_value_gate mj_view_gate mj_conformance)
     target_link_libraries(${_t} PRIVATE minijson::minijson)
     target_compile_options(${_t} PRIVATE ${MJ_TEST_FLAGS})
     target_compile_features(${_t} PRIVATE cxx_std_17)
   endforeach()
 
   add_test(NAME api_gate   COMMAND mj_api_gate)
+  # conformance 在仓库根跑：语料走相对路径 data/，缺失则相关分组自报「跳过」
+  add_test(NAME conformance COMMAND mj_conformance
+           WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
   # 两个门禁都按相对路径读 data/，工作目录必须是仓库根
   add_test(NAME value_gate COMMAND mj_value_gate
            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -102,6 +106,11 @@ if(MINIJSON_BUILD_TESTS)
              WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data")
   else()
     message(STATUS "minijson: data/ 语料缺失，跳过 view_gate（先跑 python3 dev/gen_data.py）")
+  endif()
+
+  # 有 nlohmann 单头时，conformance 额外跑一遍与它的差分（不影响库本身依赖）
+  if(NLOHMANN_INC)
+    target_include_directories(mj_conformance PRIVATE "${NLOHMANN_INC}")
   endif()
 
   # 基准必须和 dev/bench.sh 用同一套优化开关，否则 CMake 路径跑出来的数字不可比

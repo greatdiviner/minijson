@@ -224,7 +224,7 @@ Ten of eleven are a tie or a win for this library on usage alone. The one extra 
 - **No CBOR / UBJSON / MessagePack / SAX adapters.**
 - **No second spellings.** There is no `as_int` / `as_double` / `str` (that is `as<T>(def)`), no `FILE*` sink or `operator<<` / `>>` (that is `dump_to(os)`), no `parse_into` (that is `reload`), no `emplace_back` (that is `push_back`), no `key(i)` (there is no value-by-index to pair it with), no `clear()` (one word, three meanings, depending on the kind), and no `path::size` / `path::empty` / `path::operator[]` (a `path` answers exactly one question: does it compile). `dev/api_gate.cpp` asserts each removal at compile time.
 - **No `at()` / `count()`.** `operator[]` and `find()` read without creating, `contains()` asks; nothing throws, so `at()` has no meaning here.
-- **Duplicate keys:** the last one wins on lookup; both stay in iteration order (nlohmann silently drops the earlier one).
+- **Duplicate keys:** the first one wins on lookup (`d["a"]` on `{"a":1,"a":2}` gives 1); every copy stays in iteration order and in `dump()` (nlohmann silently drops the earlier one).
 
 ## Semantics worth knowing
 
@@ -232,6 +232,10 @@ Ten of eleven are a tie or a win for this library on usage alone. The one extra 
 - **Number fidelity.** Integers stay `int64`/`uint64`; floats always serialize with a decimal point or exponent, so `1.0` stays a float and `-0.0` keeps its sign after a round trip.
 - **Key order is preserved** everywhere: parse, dump, iterate.
 - **Missing keys are not errors.** `as<int64_t>(7)` on an invalid view returns 7; `for (auto v : d["missing"].elements())` runs zero times instead of crashing.
+- **One input, one verdict.** The two parsers in this library — the kernel used by `doc`, the hand-written one used by `value` (it is the only way to get comments and exact 64-bit text) — are held to the same answers on the edges: both reject out-of-range integers and lone surrogates, both drop a leading UTF-8 BOM and accept an exponent underflow as `0`/`-0`. `dev/conformance.cpp` asserts this pairwise on every such input.
+- **`doc::reload` failure leaves an empty document.** Reusing the parser means the old buffer is already gone, so a failed reload sets `valid()` to false rather than restoring the previous content; `value::reload` (which parses into a temporary first) does keep the old content. Both contracts are asserted side by side.
+- **Moving a `doc` re-parses it.** The kernel keeps its tape inside the parser object, so a plain `std::move` would leave every previously issued `view` dangling. Moving therefore takes the buffer (no copy) and parses once more: the moved-to `doc` is fully usable, the moved-from one reports `valid() == false`.
+- **`as<T>` on `view` covers scalars only.** Container conversions (`std::vector`, `std::map`) exist on `value`, where a tree already exists; on a `view` they would mean allocating a subtree per call. Scalars answer identically on both.
 
 ## Install
 
@@ -257,11 +261,17 @@ g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdj
 ## Verify
 
 ```bash
-bash dev/gate.sh                  # 9 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
+bash dev/gate.sh                  # 10 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
                                   # -fno-exceptions build, read-layer golden match over 5 corpora,
                                   # write-layer round trip, single-header check, explicit dependency,
-                                  # naming contract, CMake configure with the version read from the header
+                                  # naming contract, CMake configure with the version read from the header,
+                                  # conformance (A-S, 3845 assertions: accept/reject, values, serialization
+                                  # golden bytes, differential vs bare simdjson, random trees, depth and
+                                  # scale, number fidelity, mutation, conversions)
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # the same, plus the differential against nlohmann (3979)
 MJ_GATE_CMAKE=1 bash dev/gate.sh  # the same plus a full CMake build and ctest (about 30s more)
+g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
+    third_party/simdjson/simdjson.cpp -o conformance && ./conformance   # run the suite alone
 bash dev/bench.sh                 # optional: the tables above; set NLOHMANN_INC for the third column
 ```
 

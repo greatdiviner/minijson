@@ -224,7 +224,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **不做 CBOR / UBJSON / MessagePack / SAX 适配器。**
 - **不留第二拼写。** 没有 `as_int` / `as_double` / `str`（那是 `as<T>(def)`）、没有 `FILE*` sink 与 `operator<<` / `>>`（那是 `dump_to(os)`）、没有 `parse_into`（那是 `reload`）、没有 `emplace_back`（那是 `push_back`）、没有 `key(i)`（不存在按下标取值，它只能配一半）、没有 `clear()`（一个词在三种 kind 上是三种意思）、也没有 `path::size` / `path::empty` / `path::operator[]`（`path` 只回答一个问题：编译成功了吗）。每一条删除都由 `dev/api_gate.cpp` 在编译期断言。
 - **不做 `at()` / `count()`。** `operator[]` 与 `find()` 读但不创建，`contains()` 问在不在；这里什么都不抛，`at()` 没有意义。
-- **重复键：** 查找时后者胜出；两者都保留在遍历顺序里（nlohmann 会静默丢掉前一个）。
+- **重复键：** 查找时第一个胜出（`{"a":1,"a":2}` 上 `d["a"]` 得 1）；每一份都留在遍历顺序与 `dump()` 里（nlohmann 会静默丢掉前一个）。
 
 ## 值得知道的语义
 
@@ -232,6 +232,10 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **数字保真。** 整数保持 `int64`/`uint64`；浮点总是带小数点或指数序列化，所以 `1.0` 往返之后仍是浮点，`-0.0` 仍保留符号。
 - **键序处处保留**：解析、dump、遍历。
 - **缺失键不是错误。** 对无效视图调 `as<int64_t>(7)` 返回 7；`for (auto v : d["missing"].elements())` 跑零次而不是崩溃。
+- **同一份输入，同一个判定。** 库里两个解析器——`doc` 用的内核、`value` 用的手写解析器（注释与精确 64 位文本只有它能给）——在边角上必须同判：都拒绝越界整数与孤立代理，都放过开头的 UTF-8 BOM、都把指数下溢认作 `0`/`-0`。`dev/conformance.cpp` 对这类输入逐条成对断言。
+- **`doc::reload` 失败会留下空文档。** 复用 parser 意味着旧缓冲已经没了，失败后 `valid()` 变 false，而不是把旧内容还回来；`value::reload`（先解析进临时值再覆盖）则保持原内容。两条契约在测试里并排断言。
+- **移动 `doc` 会重新解析一次。** 内核把 tape 放在 parser 对象自身的存储里，直接 `std::move` 会让此前发出的每个 `view` 立即悬垂。于是移动只搬缓冲（不拷贝）并再解析一次：移动后的 `doc` 完全可用，被移动的那个 `valid() == false`。
+- **`view` 上的 `as<T>` 只覆盖标量。** 容器转换（`std::vector`、`std::map`）只存在于 `value` —— 那里本来就已经有一棵树；在 `view` 上它意味着每次调用都分配一棵子树。标量在两侧答案完全一致。
 
 ## 安装
 
@@ -257,11 +261,17 @@ g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdj
 ## 验证
 
 ```bash
-bash dev/gate.sh                  # 9 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
+bash dev/gate.sh                  # 10 项门禁：头文件自包含、-Wall -Wextra -Wpedantic 零告警、
                                   # -fno-exceptions 可编、5 个语料的读层黄金对拍、
                                   # 写层往返、单头文件检查、显式依赖检查、
-                                  # 命名契约、CMake 配置且版本来自头文件
+                                  # 命名契约、CMake 配置且版本来自头文件、
+                                  # conformance（A–S 十九组 3845 条断言：接受/拒绝、取值、
+                                  # 序列化黄金字节、与裸 simdjson 差分、随机树、深度与
+                                  # 规模、数值保真、修改、互转）
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # 同上，外加与 nlohmann 的差分（3979 条）
 MJ_GATE_CMAKE=1 bash dev/gate.sh  # 同上，外加 CMake 全量构建与 ctest（多约 30 秒）
+g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
+    third_party/simdjson/simdjson.cpp -o conformance && ./conformance   # 单独跑这套用例
 bash dev/bench.sh                 # 可选：上面那些表；设置 NLOHMANN_INC 才有第三列
 ```
 
