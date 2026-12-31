@@ -23,7 +23,7 @@
 #define MINIJSON_H
 
 #define MINIJSON_VERSION_MAJOR 1
-#define MINIJSON_VERSION_MINOR 2
+#define MINIJSON_VERSION_MINOR 3
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
@@ -300,25 +300,20 @@ inline void put_double(outbuf& o, double v) {
 //  路径：a.b[2].c 编译成 token 序列，重复查询不再切分
 // ============================================================================
 class path {
- public:
-  // 一个 token：要么是对象键，要么是数组下标。键自带（短键走 SSO，不额外分配），
-  // 因此读键不再需要回头问 path —— 没有 path::key_at(tok) 这种东西。
+ private:
+  // 一个 token：要么是对象键，要么是数组下标。整个结构内部化 —— 公开面只有
+  // "构造 + valid()"，没有 size()/operator[]/token 这些只为内部遍历而存在的名字，
+  // 也就没有"is_index 时 index 才有意义"这种要读注释才知道的条件有效性。
   struct token {
     std::string key;            // is_index 时为空
     size_t index = 0;           // 仅 is_index 时有效
     bool is_index = false;
   };
+  friend class view;
+  friend class value;
 
-  path() = default;
-  explicit path(std::string_view text) { ok_ = compile(text); }
-
-  bool valid() const { return ok_; }
-  explicit operator bool() const { return ok_; }
-  bool empty() const { return toks_.empty(); }
   size_t size() const { return toks_.size(); }
   const token& operator[](size_t i) const { return toks_[i]; }
-
- private:
   // 只认 a.b[2].c 这一种写法：'$' 与紧随的首个 '.' 可省，不支持 $['a'][0] 引号形式。
   // 唯一入口是构造函数 —— 不存在"构造完再调 compile 改一遍"的第二条路。
   bool compile(std::string_view text) {
@@ -357,7 +352,16 @@ class path {
   }
 
   std::vector<token> toks_;
-  bool ok_ = false;
+  bool ok_ = true;   // 默认构造 = 空路径 = 根；只有从写错的源码编译出来才会 false
+
+ public:
+  path() = default;
+  explicit path(std::string_view text) { ok_ = compile(text); }
+
+  // 唯一的问题："这份源码编译成 token 了吗"。没有 empty()：无效与空是两件事，
+  // 空路径合法且表示根（默认构造的就是它），再给一个 empty() 只会让人把它当 valid() 用。
+  bool valid() const { return ok_; }
+  explicit operator bool() const { return ok_; }
 };
 
 // ============================================================================
@@ -400,6 +404,56 @@ inline const char* kind_name(kind k) {
 }
 
 class view {
+ private:
+  // 遍历范围的四个类型一律内部化：外部只需要 range-for，用 auto 接住即可，
+  // 没有理由让调用方命名它们。名字与 value 侧同名（elements_t / items_t），
+  // 但两侧互不共享 —— 一个是零拷贝内核迭代器，一个是连续容器指针。
+  struct elements_t {
+    class iter_t {
+     public:
+      iter_t() = default;   // 空哨兵：无效范围上 begin()==end()，不触碰 a_
+      explicit iter_t(simdjson::dom::array::iterator it) : it_(it), live_(true) {}
+      view operator*() const { return view(*it_); }
+      iter_t& operator++() { ++it_; return *this; }
+      bool operator!=(const iter_t& o) const {
+        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
+      }
+     private:
+      simdjson::dom::array::iterator it_{};
+      bool live_ = false;
+    };
+    iter_t begin() const { return ok_ ? iter_t(a_.begin()) : iter_t{}; }
+    iter_t end() const { return ok_ ? iter_t(a_.end()) : iter_t{}; }
+    bool valid() const { return ok_; }
+    size_t size() const { return ok_ ? a_.size() : 0; }
+    simdjson::dom::array a_{};
+    bool ok_ = false;
+  };
+  struct items_t {
+    class iter_t {
+     public:
+      iter_t() = default;
+      explicit iter_t(simdjson::dom::object::iterator it) : it_(it), live_(true) {}
+      std::pair<std::string_view, view> operator*() const {
+        const auto kv = *it_;
+        return {kv.key, view(kv.value)};
+      }
+      iter_t& operator++() { ++it_; return *this; }
+      bool operator!=(const iter_t& o) const {
+        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
+      }
+     private:
+      simdjson::dom::object::iterator it_{};
+      bool live_ = false;
+    };
+    iter_t begin() const { return ok_ ? iter_t(o_.begin()) : iter_t{}; }
+    iter_t end() const { return ok_ ? iter_t(o_.end()) : iter_t{}; }
+    bool valid() const { return ok_; }
+    size_t size() const { return ok_ ? o_.size() : 0; }
+    simdjson::dom::object o_{};
+    bool ok_ = false;
+  };
+
  public:
   view() = default;
   explicit view(simdjson::dom::element e) : e_(e), ok_(true) {}
@@ -489,6 +543,9 @@ class view {
     else if constexpr (std::is_same_v<T, std::string_view>) {
       static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
     }
+    else if constexpr (std::is_same_v<T, const char*>) {
+      static_assert(!sizeof(T), "const char* 请用 sv() 或 as<std::string>()：生命周期无法由一个指针表达");
+    }
     else if constexpr (std::is_same_v<T, bool>) return bl(def);
     else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
     else if constexpr (std::is_integral_v<T>) {
@@ -542,28 +599,7 @@ class view {
   }
 
   // ---- 迭代 ----
-  struct elements_t {
-    class iter_t {
-     public:
-      iter_t() = default;   // 空哨兵：无效范围上 begin()==end()，不触碰 a_
-      explicit iter_t(simdjson::dom::array::iterator it) : it_(it), live_(true) {}
-      view operator*() const { return view(*it_); }
-      iter_t& operator++() { ++it_; return *this; }
-      bool operator!=(const iter_t& o) const {
-        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
-      }
-     private:
-      simdjson::dom::array::iterator it_{};
-      bool live_ = false;
-    };
-    iter_t begin() const { return ok_ ? iter_t(a_.begin()) : iter_t{}; }
-    iter_t end() const { return ok_ ? iter_t(a_.end()) : iter_t{}; }
-    bool valid() const { return ok_; }
-    size_t size() const { return ok_ ? a_.size() : 0; }
-    simdjson::dom::array a_{};
-    bool ok_ = false;
-  };
-  elements_t elements() const {
+  auto elements() const {
     elements_t r;
     if (!ok_ || !is_array()) return r;
     simdjson::dom::array a;
@@ -574,31 +610,7 @@ class view {
   }
 
   // 对象遍历：for (auto [k, v] : o.items())
-  struct items_t {
-    class iter_t {
-     public:
-      iter_t() = default;
-      explicit iter_t(simdjson::dom::object::iterator it) : it_(it), live_(true) {}
-      std::pair<std::string_view, view> operator*() const {
-        const auto kv = *it_;
-        return {kv.key, view(kv.value)};
-      }
-      iter_t& operator++() { ++it_; return *this; }
-      bool operator!=(const iter_t& o) const {
-        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
-      }
-     private:
-      simdjson::dom::object::iterator it_{};
-      bool live_ = false;
-    };
-    iter_t begin() const { return ok_ ? iter_t(o_.begin()) : iter_t{}; }
-    iter_t end() const { return ok_ ? iter_t(o_.end()) : iter_t{}; }
-    bool valid() const { return ok_; }
-    size_t size() const { return ok_ ? o_.size() : 0; }
-    simdjson::dom::object o_{};
-    bool ok_ = false;
-  };
-  items_t items() const {
+  auto items() const {
     items_t r;
     if (!ok_ || !is_object()) return r;
     simdjson::dom::object o;
@@ -617,6 +629,10 @@ class view {
   // 与内核的唯一接口：热扫描时拿到底层 element 自己递归。
   // 名字就叫 raw —— 它是逃逸口，不与 elements()（数组遍历）混。
   simdjson::dom::element raw() const { return e_; }
+
+  // 视图 -> 可写值：整棵树物化一次（唯一一条"付出分配"的路）。
+  // 作为成员而不是自由函数，是因为调用方手上只有句柄，成员能被补全提示看到。
+  value to_value() const;
 
  private:
   // reserve 是给 doc 用的内部旋钮（doc 知道输入大小，一次分配到位），不进公开签名
@@ -746,8 +762,8 @@ class doc {
   template <class T>
   T as(T def = T{}) const { return root().as<T>(def); }
 
-  view::elements_t elements() const { return root().elements(); }
-  view::items_t items() const { return root().items(); }
+  auto elements() const { return root().elements(); }
+  auto items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
     return root().dump_reserve(indent, buf_.size() + 32);
@@ -759,6 +775,8 @@ class doc {
   std::string_view source() const {
     return std::string_view(buf_.data(), buf_.size());
   }
+  // 根视图物化（等价于 root().to_value()）
+  value to_value() const;
 
  private:
   simdjson::padded_string buf_;   // 必须与 elem_ 同生共死
@@ -882,6 +900,50 @@ template <class K, class T, class C, class A> struct is_map<std::map<K, T, C, A>
 }  // namespace detail
 
 class value {
+ private:
+  // 四个遍历范围类型内部化（与 view 侧同一决定）：range-for 用 auto 接住，
+  // 调用方不必命名 citems_t / celements_t 这种"const 版加个 c 前缀"的名字。
+  struct items_t {
+    explicit items_t(value& j) : j_(j) {}
+    struct it {
+      value* b; size_t i;
+      std::pair<std::string_view, value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
+      it& operator++() { i += 2; return *this; }
+      bool operator!=(const it& o) const { return i != o.i; }
+    };
+    it begin() const { return {&j_, 0}; }
+    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
+   private:
+    value& j_;
+  };
+  struct citems_t {
+    explicit citems_t(const value& j) : j_(j) {}
+    struct it {
+      const value* b; size_t i;
+      std::pair<std::string_view, const value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
+      it& operator++() { i += 2; return *this; }
+      bool operator!=(const it& o) const { return i != o.i; }
+    };
+    it begin() const { return {&j_, 0}; }
+    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
+   private:
+    const value& j_;
+  };
+  struct elements_t {
+    explicit elements_t(value& j) : j_(j) {}
+    value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
+    value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
+   private:
+    value& j_;
+  };
+  struct celements_t {
+    explicit celements_t(const value& j) : j_(j) {}
+    const value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
+    const value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
+   private:
+    const value& j_;
+  };
+
  public:
   // ---- 构造 ----
   value() = default;
@@ -948,7 +1010,6 @@ class value {
     obj_index_add(size_t(v_.size() / 2 - 1));
     return v_.back();
   }
-  value& operator[](const char* key) { return (*this)[std::string_view(key)]; }
   value& operator[](size_t i) {
     if (k_ == kind::null) k_ = kind::array;
     if (k_ != kind::array) return sink();
@@ -1035,12 +1096,6 @@ class value {
     ec = err::ok;
     return cur;
   }
-  // 对象第 i 个键。名字就叫 key —— 和 path::token::key 是同一件事，不再有 key_at 这种说法。
-  std::string_view key(size_t i) const {
-    if (k_ != kind::object || i * 2 >= v_.size()) return {};
-    return v_[i * 2].s_;
-  }
-
   // ---- 工厂 ----
   // 造空容器。带 empty_ 是为了和谓词 is_array()/is_object() 分开：
   // 一个答"造一个空的"，一个答"是不是"。读作 value::empty_array()，不会被误认成转换。
@@ -1064,10 +1119,6 @@ class value {
       }
     }
     return false;
-  }
-  void clear() {
-    if (k_ == kind::object || k_ == kind::array) { v_.clear(); ht_.clear(); }
-    else if (k_ == kind::string) s_.clear();
   }
 
   // ---- 取值：与 view 同一套两条路（借 / 造） ----
@@ -1179,52 +1230,12 @@ class value {
   }
 
   // 对象成员遍历：for (auto [k, v] : o.items())，kv.first / kv.second（与 std 容器一致）
-  struct items_t {
-    explicit items_t(value& j) : j_(j) {}
-    struct it {
-      value* b; size_t i;
-      std::pair<std::string_view, value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
-      it& operator++() { i += 2; return *this; }
-      bool operator!=(const it& o) const { return i != o.i; }
-    };
-    it begin() const { return {&j_, 0}; }
-    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
-   private:
-    value& j_;
-  };
-  struct citems_t {
-    explicit citems_t(const value& j) : j_(j) {}
-    struct it {
-      const value* b; size_t i;
-      std::pair<std::string_view, const value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
-      it& operator++() { i += 2; return *this; }
-      bool operator!=(const it& o) const { return i != o.i; }
-    };
-    it begin() const { return {&j_, 0}; }
-    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
-   private:
-    const value& j_;
-  };
-  items_t items() { return items_t(*this); }
-  citems_t items() const { return citems_t(*this); }
+  auto items() { return items_t(*this); }
+  auto items() const { return citems_t(*this); }
 
   // 数组元素遍历：for (auto& x : o.elements())
-  struct elements_t {
-    explicit elements_t(value& j) : j_(j) {}
-    value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
-    value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
-   private:
-    value& j_;
-  };
-  elements_t elements() { return elements_t(*this); }
-  struct celements_t {
-    explicit celements_t(const value& j) : j_(j) {}
-    const value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
-    const value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
-   private:
-    const value& j_;
-  };
-  celements_t elements() const { return celements_t(*this); }
+  auto elements() { return elements_t(*this); }
+  auto elements() const { return celements_t(*this); }
 
  private:
   // 解析实现：先解析进临时值，成功才覆盖目标 —— 失败时内容不变
@@ -1563,27 +1574,29 @@ struct rp {
 // ============================================================================
 //  视图 -> 可写值：只读查询用 doc（零拷贝、零损耗），确需修改时才付这一次转换
 // ============================================================================
-inline value to_value(const view& v) {
-  if (!v.valid()) return value();
-  switch (v.type()) {
+inline value view::to_value() const {
+  if (!ok_) return value();
+  switch (type()) {
     case kind::object: {
       value o = value::empty_object();
-      for (auto kv : v.items()) o[kv.first] = to_value(kv.second);
+      for (auto kv : items()) o[kv.first] = kv.second.to_value();
       return o;
     }
     case kind::array: {
       value a = value::empty_array();
-      for (auto el : v.elements()) a.push_back(to_value(el));
+      for (auto el : elements()) a.push_back(el.to_value());
       return a;
     }
-    case kind::boolean: return value(v.as<bool>());
-    case kind::integer: return value(v.as<int64_t>());
-    case kind::uinteger: return value(v.as<uint64_t>());
-    case kind::real: return value(v.as<double>());
-    case kind::string: return value(v.sv());
+    case kind::boolean: return value(as<bool>());
+    case kind::integer: return value(as<int64_t>());
+    case kind::uinteger: return value(as<uint64_t>());
+    case kind::real: return value(as<double>());
+    case kind::string: return value(sv());
     default: return value();
   }
 }
+
+inline value doc::to_value() const { return root().to_value(); }
 
 inline bool value::parse_impl(std::string_view s, value& out, comments c) {
   detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow};

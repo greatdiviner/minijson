@@ -13,7 +13,7 @@
 - **`mjs::doc`** 拥有字节。它持有解析结果和输入缓冲，任何东西都不往外拷贝，它是唯一的持有者。
 - **`mjs::view`** 是那份文档上的零拷贝句柄——16 字节，不分配内存，字符串是指向缓冲的 `string_view`。读的时候不物化任何东西。
 - **`mjs::value`** 是一个值：自带所有权的可变树，有 `operator[]`、`push_back`、`erase`、`dump`。它可以从空构造、被修改、被拷贝、被独立释放。
-- **`mjs::to_value()`** 是两者之间唯一的桥，显式且单向。
+- **`to_value()`**（`view` 与 `doc` 的成员）是两者之间唯一的桥：显式且单向。
 
 所以“我该持有哪个类型”由结构决定，不由口味决定：用 `view` 读，用 `value` 改，只在确实决定要改的时候跨过去。
 
@@ -26,7 +26,7 @@ d["user"]["name"].sv();               // "ada" —— 指向 d，零拷贝
 d.find_path("user.tags[1]").sv();     // "y" —— 路径走 find_path，绝不靠嗅探的 find
 d["user"]["missing"].as<int64_t>(7);   // 7 —— 不抛异常，不插 null
 
-mjs::value v = mjs::to_value(d.root());   // 只在必须修改时才物化
+mjs::value v = d.to_value();   // 只在必须修改时才物化
 v["user"]["age"] = 36;                    // 像 map 一样改
 v.dump(2);                                // 序列化
 ```
@@ -83,12 +83,11 @@ v.dump(2);                                // 序列化
 | 存在性+原因 | `get(key, ec)` / `get_path(p, ec)`——`no_such_key`、`no_such_index`、`type_mismatch`、`bad_path` 分开 | `d.get("k", ec)`、`d.get_path("a.b", ec)` |
 | 大小 | `size()` = 元素个数；字符串恒为 0，长度走 `sv().size()` | |
 | 序列化 | `dump(indent)` / `dump_to(sink, indent)`——两种 sink（现成的 `std::string`，或任意 `ostream`），三个类型上都有 | `dump_to(s)`、`dump_to(os)` |
-| 物化 | 只有一个入口：`to_value(view)` → `value` | |
+| 物化 | 只有一个入口，而且是成员（补全能看见）：`view::to_value()` / `doc::to_value()` | `d.to_value()` |
 | 造空容器 | `empty_array()` / `empty_object()`——`empty_` 让它不会被读成谓词 | |
-| 对象第 i 个键 | `key(i)`，与 `path::token::key` 同一个词 | |
 | 解析 | 两个意图两个名字，`doc` 与 `value` 完全一致：`parse(s)` / `parse(s, ec)` 造新值，`reload(s)` / `reload(s, ec)` 覆盖自身；`doc::adopt(padded)` 接管已有缓冲 | `doc::adopt(std::move(pad))`、`v.reload(s)` |
 | 允许注释 | `mjs::comments::allow`，绝不用裸 `true` | `parse(s, comments::allow)` |
-| 有效性 | `valid()` + `explicit operator bool`，`view`、`doc`、`path` 一致；`path::empty()` 表示“什么都没编译出来” | `if (!p.valid())` |
+| 有效性 | `valid()` + `explicit operator bool`，`view`、`doc`、`path` 一致。`path` 没有 `empty()`：空路径合法且表示根 | `if (!p.valid())` |
 
 有三条后果值得单独写成段，因为命名真正起作用的就是这些地方：
 
@@ -98,7 +97,7 @@ v.dump(2);                                // 序列化
 
 错误码只有三种形状、没有同义形容词：缺失用 `no_such_key` / `no_such_index`，语法错用 `bad_path` / `bad_syntax`，类型不符用 `type_mismatch`。每一个都能被真实调用产出（api_gate 逐个断言），`err_name()` 逐字拼出每一个。这两个在 `view`/`doc` 上还句柄，在 `value` 上还指针（`nullptr` 即缺失）——这是刻意留下的唯一不对称：为了藏住它去造一个 `value_ref`，付出的理解成本比省下的更多。实现细节（`outbuf`、`put_string`、`dump_double`、递归 dumper、手写解析器）全部收进 `mjs::detail`，所以在 `mjs::` 上补全，看到的只有公开面。
 
-类型名走的是 `string_view` / `string` 那个对偶：`doc` 拥有字节，`view` 借用字节，`value` 自己拥有整棵树——这也正是 `to_value()` 返回 `value` 的原因。对象遍历与数组遍历在两个类型上拼写完全相同：`items()` 产出 `(key, value)` 对，`elements()` 产出数组元素。`doc` 把根上的整套读法都转发出来——`type`、`is_*`、`as_*`、`get`、`items`、`elements`、`dump_to`——想读根不必先写 `.root()`。
+类型名走的是 `string_view` / `string` 那个对偶：`doc` 拥有字节，`view` 借用字节，`value` 自己拥有整棵树——这也正是 `to_value()` 返回 `value` 的原因。对象遍历与数组遍历在两个类型上拼写完全相同：`items()` 产出 `(key, value)` 对，`elements()` 产出数组元素。`doc` 把根上的整套读法都转发出来——`type`、`is_*`、`sv`、`as<T>`、`get`、`items`、`elements`、`dump_to`——想读根不必先写 `.root()`。这两个遍历调用返回的范围类型是私有的：`for (auto [k, v] : …)` 自己推导，没有名字要查。
 
 ## 性能：三个库，同一个进程
 
@@ -191,14 +190,14 @@ mjs::path p("user.tags[1]");               // S3  深层路径，只编译一次
 auto t = d.find_path(p).sv();
 bool has = d["user"].contains("age");      // S4  区分缺失与 null，一次调用；另有 get(k, ec) 与 get_path
 switch (d["v"].type()) { case mjs::kind::integer: ... }   // S5  每节点一次 switch
-for (auto [k, v] : d.root().items()) { ... }     // S6  遍历对象
+for (auto [k, v] : d.items()) { ... }            // S6  遍历对象
 for (auto v : d["xs"].elements()) { ... }        //     遍历数组
 int n = d["n"].as<int>();                  // S7  带类型取值
-auto vec = mjs::to_value(d.root())["xs"].get<std::vector<int>>();
+auto vec = d.to_value()["xs"].get<std::vector<int>>();
 mjs::value k = {{"a", 1}, {"b", 2}};       // S8  从空构造，同一套定型规则
-mjs::value j = mjs::to_value(d.root());    // S9  修改：先显式物化一次
+mjs::value j = d.to_value();    // S9  修改：先显式物化一次
 j["user"]["age"] = 36;
-std::string s = mjs::to_value(d.root()).dump(2);   // S10 序列化 —— 比 nlohmann 慢 1.0–2.7×
+std::string s = d.to_value().dump(2);   // S10 序列化 —— 比 nlohmann 慢 1.0–2.7×
 mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常：错误码 + 默认值
 ```
 
@@ -223,7 +222,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **视图不可修改。** 这是零代价的价格；先调 `to_value()`。
 - **不做 `flatten` / `unflatten` / `merge_patch` / JSON Pointer 字符串 API。** 路径是 `a.b[2].c`，编译成 `mjs::path`。
 - **不做 CBOR / UBJSON / MessagePack / SAX 适配器。**
-- **不留第二拼写。** 没有 `as_int` / `as_double` / `str`（那是 `as<T>(def)`）、没有 `FILE*` sink 与 `operator<<` / `>>`（那是 `dump_to(os)`）、没有 `parse_into`（那是 `reload`）、没有 `emplace_back`（那是 `push_back`）。每一条删除都由 `dev/api_gate.cpp` 在编译期断言。
+- **不留第二拼写。** 没有 `as_int` / `as_double` / `str`（那是 `as<T>(def)`）、没有 `FILE*` sink 与 `operator<<` / `>>`（那是 `dump_to(os)`）、没有 `parse_into`（那是 `reload`）、没有 `emplace_back`（那是 `push_back`）、没有 `key(i)`（不存在按下标取值，它只能配一半）、没有 `clear()`（一个词在三种 kind 上是三种意思）、也没有 `path::size` / `path::empty` / `path::operator[]`（`path` 只回答一个问题：编译成功了吗）。每一条删除都由 `dev/api_gate.cpp` 在编译期断言。
 - **不做 `at()` / `count()`。** `operator[]` 与 `find()` 读但不创建，`contains()` 问在不在；这里什么都不抛，`at()` 没有意义。
 - **重复键：** 查找时后者胜出；两者都保留在遍历顺序里（nlohmann 会静默丢掉前一个）。
 

@@ -13,7 +13,7 @@ Three types, one header, no overlap between them:
 - **`mjs::doc`** owns the bytes. It holds the parse result and the input buffer; nothing is copied out of it. It is the only owner.
 - **`mjs::view`** is a zero-copy handle onto that document — 16 bytes, no allocation, strings are `string_view`s into the buffer. Reading never materializes anything.
 - **`mjs::value`** is a value: an owning mutable tree with `operator[]`, `push_back`, `erase`, `dump`. It can be built from nothing, mutated, copied, freed independently.
-- **`mjs::to_value()`** is the only bridge between them, explicit and one-directional.
+- **`to_value()`**, a member of `view` and `doc`, is the only bridge between them: explicit and one-directional.
 
 So "which type do I hold" is answered by structure, not taste: read with `view`, edit with `value`, cross over only when you have decided to edit.
 
@@ -26,7 +26,7 @@ d["user"]["name"].sv();               // "ada" — into d, zero copy
 d.find_path("user.tags[1]").sv();     // "y" — a path goes through find_path, never a sniffing find
 d["user"]["missing"].as<int64_t>(7);   // 7 — no throw, no null inserted
 
-mjs::value v = mjs::to_value(d.root());   // materialize only when you must edit
+mjs::value v = d.to_value();   // materialize only when you must edit
 v["user"]["age"] = 36;                    // mutate like a map
 v.dump(2);                                // serialize
 ```
@@ -83,12 +83,11 @@ One intent, one spelling. No aliases kept for compatibility, no `[[deprecated]]`
 | Presence with a reason | `get(key, ec)` / `get_path(p, ec)` — `no_such_key`, `no_such_index`, `type_mismatch`, `bad_path` | `d.get("k", ec)`, `d.get_path("a.b", ec)` |
 | Size | `size()` = element count; a string is 0, its length is `sv().size()` | |
 | Serialize | `dump(indent)` / `dump_to(sink, indent)` — two sinks (an existing `std::string`, or any `ostream`), on all three types | `dump_to(s)`, `dump_to(os)` |
-| Materialize | one single entry: `to_value(view)` → `value` | |
+| Materialize | one single entry, and it is a member so completion finds it: `view::to_value()` / `doc::to_value()` | `d.to_value()` |
 | Build an empty container | `empty_array()` / `empty_object()` — the `empty_` keeps it from reading as a predicate | |
-| Object key by index | `key(i)`, the same word as `path::token::key` | |
 | Parse | two intents, two names, the same on `doc` and `value`: `parse(s)` / `parse(s, ec)` make a new one, `reload(s)` / `reload(s, ec)` overwrite itself; `doc::adopt(padded)` takes over an existing buffer | `doc::adopt(std::move(pad))`, `v.reload(s)` |
 | Allow comments | `mjs::comments::allow`, never a bare `true` | `parse(s, comments::allow)` |
-| Validity | `valid()` + `explicit operator bool` on `view`, `doc`, `path`; `path::empty()` says "compiles to nothing" | `if (!p.valid())` |
+| Validity | `valid()` + `explicit operator bool` on `view`, `doc`, `path`. A `path` has no `empty()`: an empty path is legal and means the root | `if (!p.valid())` |
 
 Three consequences earn their lines, because this is where naming does real work:
 
@@ -98,7 +97,7 @@ Three consequences earn their lines, because this is where naming does real work
 
 Error codes follow three shapes and admit no synonyms: `no_such_key` / `no_such_index` for missing, `bad_path` / `bad_syntax` for malformed, `type_mismatch` for the wrong kind. Each is produced by a real call (api_gate asserts all six) and `err_name()` spells it exactly. On `view` and `doc` these two hand back a handle; on `value`, which has no handle type, they hand back a pointer and `nullptr` means missing — the one asymmetry left on purpose, because inventing a `value_ref` to hide it would cost more than it explains. Implementation helpers (`outbuf`, `put_string`, `dump_double`, the recursive dumper, the hand-written parser) live in `mjs::detail`, so completion on `mjs::` shows the public surface and nothing else.
 
-The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `view` borrows them, `value` owns a tree of its own — which is why `to_value()` returns a `value`. Both object iteration and array iteration spell the same thing on both types: `items()` yields `(key, value)` pairs, `elements()` yields array members. `doc` forwards the whole root surface — `type`, `is_*`, `as_*`, `get`, `items`, `elements`, `dump_to` — so the root is reachable without writing `.root()` first.
+The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `view` borrows them, `value` owns a tree of its own — which is why `to_value()` returns a `value`. Both object iteration and array iteration spell the same thing on both types: `items()` yields `(key, value)` pairs, `elements()` yields array members. `doc` forwards the whole root surface — `type`, `is_*`, `sv`, `as<T>`, `get`, `items`, `elements`, `dump_to` — so the root is reachable without writing `.root()` first. The two range types those last calls return are private: `for (auto [k, v] : ...)` deduces them, so there is no name to look up.
 
 ## Performance: three libraries, one process
 
@@ -194,11 +193,11 @@ switch (d["v"].type()) { case mjs::kind::integer: ... }   // S5  one switch per 
 for (auto [k, v] : d.items()) { ... }      // S6  iterate object — the root is forwarded
 for (auto v : d["xs"].elements()) { ... }  //     iterate array
 int n = d["n"].as<int>();                  // S7  typed extraction
-auto vec = mjs::to_value(d.root())["xs"].as<std::vector<int>>();
+auto vec = d.to_value()["xs"].as<std::vector<int>>();
 mjs::value k = {{"a", 1}, {"b", 2}};       // S8  build from nothing, same deduction rule
-mjs::value j = mjs::to_value(d.root());    // S9  mutate: one explicit materialization first
+mjs::value j = d.to_value();    // S9  mutate: one explicit materialization first
 j["user"]["age"] = 36;
-std::string s = mjs::to_value(d.root()).dump(2);   // S10 serialize — 1.0–2.7× slower than nlohmann
+std::string s = d.to_value().dump(2);   // S10 serialize — 1.0–2.7× slower than nlohmann
 mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions: err codes + defaults
 ```
 
@@ -223,7 +222,7 @@ Nine of eleven are a tie or a win for this library on usage alone. The one extra
 - **A view cannot be modified.** That is the price of zero cost; call `to_value()` first.
 - **No `flatten` / `unflatten` / `merge_patch` / JSON Pointer string API.** Paths are `a.b[2].c`, compiled into `mjs::path`.
 - **No CBOR / UBJSON / MessagePack / SAX adapters.**
-- **No second spellings.** There is no `as_int` / `as_double` / `str` (that is `as<T>(def)`), no `FILE*` sink or `operator<<` / `>>` (that is `dump_to(os)`), no `parse_into` (that is `reload`), and no `emplace_back` (that is `push_back`). `dev/api_gate.cpp` asserts each removal at compile time.
+- **No second spellings.** There is no `as_int` / `as_double` / `str` (that is `as<T>(def)`), no `FILE*` sink or `operator<<` / `>>` (that is `dump_to(os)`), no `parse_into` (that is `reload`), no `emplace_back` (that is `push_back`), no `key(i)` (there is no value-by-index to pair it with), no `clear()` (one word, three meanings, depending on the kind), and no `path::size` / `path::empty` / `path::operator[]` (a `path` answers exactly one question: does it compile). `dev/api_gate.cpp` asserts each removal at compile time.
 - **No `at()` / `count()`.** `operator[]` and `find()` read without creating, `contains()` asks; nothing throws, so `at()` has no meaning here.
 - **Duplicate keys:** the last one wins on lookup; both stay in iteration order (nlohmann silently drops the earlier one).
 

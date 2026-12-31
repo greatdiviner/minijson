@@ -45,7 +45,29 @@ MJS_HAS(has_ostream_sink, std::declval<const T&>().dump_to(std::declval<std::ost
 MJS_HAS(has_emplace_back, std::declval<T&>().emplace_back(1));
 MJS_HAS(has_shl, std::declval<std::ostream&>() << std::declval<const T&>());
 MJS_HAS(has_shr, std::declval<std::istream&>() >> std::declval<T&>());
+MJS_HAS(has_key_index, std::declval<const T&>().key(size_t(0)));
+MJS_HAS(has_clear, std::declval<T&>().clear());
+MJS_HAS(has_to_value, std::declval<const T&>().to_value());
 #undef MJS_HAS
+
+// path 只回答"编译成功了吗"：size/operator[]/token 都是内部遍历用的名字
+template <class T, class = void> struct has_path_size : std::false_type {};
+template <class T> struct has_path_size<T, std::void_t<decltype(std::declval<const T&>().size())>> : std::true_type {};
+template <class T, class = void> struct has_path_empty : std::false_type {};
+template <class T> struct has_path_empty<T, std::void_t<decltype(std::declval<const T&>().empty())>> : std::true_type {};
+template <class T, class = void> struct has_path_index : std::false_type {};
+template <class T> struct has_path_index<T, std::void_t<decltype(std::declval<const T&>()[size_t(0)])>> : std::true_type {};
+template <class T, class = void> struct has_path_token : std::false_type {};
+template <class T> struct has_path_token<T, std::void_t<typename T::token>> : std::true_type {};
+// 遍历范围类型不该被调用方命名（私有嵌套 + auto 返回值）
+template <class T, class = void> struct has_elements_t : std::false_type {};
+template <class T> struct has_elements_t<T, std::void_t<typename T::elements_t>> : std::true_type {};
+template <class T, class = void> struct has_items_t : std::false_type {};
+template <class T> struct has_items_t<T, std::void_t<typename T::items_t>> : std::true_type {};
+template <class T, class = void> struct has_citems_t : std::false_type {};
+template <class T> struct has_citems_t<T, std::void_t<typename T::citems_t>> : std::true_type {};
+template <class T, class = void> struct has_celements_t : std::false_type {};
+template <class T> struct has_celements_t<T, std::void_t<typename T::celements_t>> : std::true_type {};
 
 template <class T, class = void> struct has_parse_into : std::false_type {};
 template <class T>
@@ -81,6 +103,22 @@ static_assert(!has_shr<mjs::value>::value, "value 不该有 operator>>（reload 
 // 解析入口在 doc 与 value 上完全对称：造新值 parse，覆盖自身 reload；不带 out 形参
 static_assert(!has_parse_into<mjs::value>::value, "value::parse_into 已并入 reload");
 static_assert(!has_emplace_back<mjs::value>::value, "value::emplace_back 已并入 push_back");
+// 物化只有一个入口，而且是成员：调用方手上只有句柄，成员能被补全提示看到
+static_assert(has_to_value<mjs::view>::value && has_to_value<mjs::doc>::value, "view/doc 都要有 to_value()");
+static_assert(!has_to_value<mjs::value>::value, "value 本身就是树，不该有 to_value()");
+// key(i) 没有配对的"按下标取值"，是半个 API；clear() 在三种 kind 上是三种意思 —— 都删
+static_assert(!has_key_index<mjs::value>::value, "value::key(i) 已删");
+static_assert(!has_clear<mjs::value>::value, "value::clear() 已删");
+// path 的公开面只剩构造 + valid()/operator bool
+static_assert(!has_path_size<mjs::path>::value, "path::size() 已删");
+static_assert(!has_path_empty<mjs::path>::value, "path::empty() 已删");
+static_assert(!has_path_index<mjs::path>::value, "path::operator[] 已删");
+static_assert(!has_path_token<mjs::path>::value, "path::token 已内部化");
+// 六个遍历范围类型都不该被命名
+static_assert(!has_elements_t<mjs::view>::value && !has_items_t<mjs::view>::value, "view 的范围类型已内部化");
+static_assert(!has_elements_t<mjs::value>::value && !has_items_t<mjs::value>::value &&
+              !has_citems_t<mjs::value>::value && !has_celements_t<mjs::value>::value,
+              "value 的范围类型已内部化");
 
 int main() {
   std::printf("api_gate：命名契约\n");
@@ -126,7 +164,7 @@ int main() {
   }
 
   // ---- 5. size()/empty() 跨类型同答案 ---------------------------------
-  const mjs::value v = mjs::to_value(d.root());
+  const mjs::value v = d.root().to_value();
   ck(d["s"].size() == 0 && v["s"].size() == 0, "字符串 size 在两侧都是 0");
   ck(d["s"].empty() == v["s"].empty(), "字符串 empty 在两侧同答案");
   ck(d["s"].sv().size() == 5, "字符串长度走 sv().size()");
@@ -177,13 +215,14 @@ int main() {
   ck(v.find_path("a.zz") == nullptr, "value::find_path 死路给 nullptr");
   ck(v.find("zz") == nullptr, "value::find 缺键给 nullptr");
 
-  // ---- 10. key(i)、path::token、path::empty ---------------------------
-  ck(v.key(0) == "a.b", "value::key(0)");
-  ck(p[0].key == "a" && !p[0].is_index, "path token 自带键");
-  ck(mjs::path("a[2]")[1].is_index && mjs::path("a[2]")[1].index == 2, "path token 下标");
-  ck(mjs::path().empty(), "默认 path 为空");
-  // 写错的 path 会留下已解析的前缀 token，所以 empty() 不能当 valid() 用
-  ck(!mjs::path("a..b").valid() && !mjs::path("a..b").empty(), "无效 path 的 empty 不可当 valid 用");
+  // ---- 10. 物化只有一条路：成员 to_value() ----------------------------
+  ck(d.to_value() == v, "doc::to_value() 与 root().to_value() 同答案");
+  ck(!d.find_path("a.zz").to_value().is_object() && d.find_path("a.zz").to_value().is_null(),
+     "无效视图物化成 null");
+  ck(d["t"].to_value().size() == 2 && d["t"].to_value()[1].as<int64_t>() == 2, "数组物化逐元素拷贝");
+  // path 只回答一个问题：编译成功了吗。空源码合法（表示根），无效源码才 valid()==false
+  ck(mjs::path().valid() && mjs::path("$").valid() && mjs::path("a.b[2]").valid(), "合法 path 都 valid");
+  ck(!mjs::path("a..b").valid() && !mjs::path("a[2").valid() && !mjs::path("a[x]").valid(), "写错的 path 一律 invalid");
 
   // ---- 11. 工厂 / 构造 / 比较：不留第二拼写 ---------------------------
   ck(mjs::value::empty_array().is_array() && mjs::value::empty_array().empty(), "empty_array");
@@ -216,7 +255,7 @@ int main() {
   ck(reused.reload(R"({"k":2})", ec) && ec == mjs::err::ok, "doc::reload(s,ec) 给 ok");
 
   // ---- 13. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.2.0") == 0, "版本 1.2.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.3.0") == 0, "版本 1.3.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

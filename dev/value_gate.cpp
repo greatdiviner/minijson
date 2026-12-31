@@ -138,7 +138,7 @@ int main() {
       // 与只读视图（simdjson 内核）转出来的值一致
       mjs::doc D = mjs::doc::parse(s);
       ck(static_cast<bool>(D), f);
-      value c = mjs::to_value(D.root());
+      value c = D.root().to_value();
       ck(a == c, f);
     }
   }
