@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# minijson 门禁：所有断言都必须通过，末行打印「全部门禁通过」
+set -u
+R="$(cd "$(dirname "$0")/.." && pwd)"
+SIMD="$R/third_party/simdjson"
+CXX="${CXX:-g++}"
+COMMON="-std=c++23 -march=native -I$R -I$SIMD -Wno-unused-result"
+OUT="${TMPDIR:-/tmp}/mjgate"
+mkdir -p "$OUT"
+fail=0
+step() { printf '%-46s' "$1"; }
+ok()   { echo "通过"; }
+bad()  { echo "失败"; fail=1; }
+
+echo "== minijson 门禁（$(date +%H:%M:%S)）=="
+
+# 0. 语料：缺失则按脚本生成（语料不入库，13MB）
+if [ ! -f "$R/data/twitter.json" ] || [ ! -d "$R/data/fuzz" ]; then
+  echo "    语料缺失，生成中…"
+  python3 "$R/dev/gen_data.py" > "$OUT/gen.log" 2>&1 || { echo "    语料生成失败"; tail -5 "$OUT/gen.log"; exit 1; }
+fi
+
+# 1. 单头自包含：一个 TU 只 include 本头
+step "1  头文件自包含"
+printf '#include "minijson.h"\nint main(){return 0;}\n' > "$OUT/self.cpp"
+if $CXX $COMMON -fsyntax-only "$OUT/self.cpp" 2> "$OUT/self.log"; then ok; else bad; sed -n '1,8p' "$OUT/self.log"; fi
+
+# 2. 严格警告
+step "2  -Wall -Wextra -Wpedantic 零警告"
+if $CXX $COMMON -Wall -Wextra -Wpedantic -fsyntax-only "$OUT/self.cpp" 2> "$OUT/warn.log" &&
+   [ ! -s "$OUT/warn.log" ]; then ok; else bad; sed -n '1,10p' "$OUT/warn.log"; fi
+
+# 3. 关异常、关 RTTI 仍可编译（库本身不抛）
+step "3  -fno-exceptions -fno-rtti 可编译"
+if $CXX $COMMON -fno-exceptions -fno-rtti -fsyntax-only "$OUT/self.cpp" 2> "$OUT/noexc.log"; then ok; else bad; sed -n '1,8p' "$OUT/noexc.log"; fi
+
+# 4. 只读层：整树 dump 与裸 simdjson 逐字节比对 + 语义断言
+step "4  view_gate（只读层）"
+if $CXX $COMMON -O2 -o "$OUT/view_gate" "$R/dev/view_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/vg.log" &&
+   ( cd "$R" && "$OUT/view_gate" data/twitter.json data/esc.json data/s32.json data/tw_indent.json data/nums.json > "$OUT/vg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/vg.out" 2>/dev/null; sed -n '1,10p' "$OUT/vg.log"; fi
+
+# 5. 可写层：往返、修改、转换、边界
+step "5  jv_gate（可写层）"
+if $CXX $COMMON -O2 -o "$OUT/jv_gate" "$R/dev/jv_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/jg.log" &&
+   ( cd "$R" && "$OUT/jv_gate" > "$OUT/jg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/jg.out" 2>/dev/null; sed -n '1,10p' "$OUT/jg.log"; fi
+
+# 6. 单头体检：本项目只暴露一个头
+step "6  只有一个公开头文件"
+n=$(find "$R" -maxdepth 1 -name '*.h' | wc -l)
+if [ "$n" -eq 1 ] && [ -f "$R/minijson.h" ]; then ok; else bad; echo "    $R 下发现 $n 个头文件"; fi
+
+# 7. 依赖声明：头里对 simdjson 的依赖是显式的
+step "7  显式依赖 simdjson"
+if grep -q '#include "simdjson.h"' "$R/minijson.h"; then ok; else bad; fi
+
+echo
+if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
+exit "$fail"

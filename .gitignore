@@ -1,0 +1,6 @@
+# 语料由 dev/gen_data.py 生成，不入库（约 13MB）
+data/
+# 本地构建产物
+build/
+*.o
+*.a
