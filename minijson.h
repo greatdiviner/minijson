@@ -23,8 +23,8 @@
 #define MINIJSON_H
 
 #define MINIJSON_VERSION_MAJOR 1
-#define MINIJSON_VERSION_MINOR 4
-#define MINIJSON_VERSION_PATCH 2
+#define MINIJSON_VERSION_MINOR 5
+#define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -548,19 +548,21 @@ class view {
 
  public:
   view() = default;
-  explicit view(simdjson::dom::element e) : e_(e), ok_(true) {}
+  explicit view(simdjson::dom::element e) : e_(e) {}
 
-  bool valid() const { return ok_; }
-  explicit operator bool() const { return ok_; }
+  // 16 字节句柄：只用 element 表达，无效 == 默认构造（tape 索引 0；真实元素从 1 开始），
+  // 于是 view 变成两个寄存器就能传的值，递归遍历不必往栈上写 24 字节。
+  bool valid() const { return !(e_ == simdjson::dom::element{}); }
+  explicit operator bool() const { return valid(); }
 
   // ---- 类型 ----
   kind type() const {
-    return ok_ ? static_cast<kind>(e_.type()) : kind::invalid;
+    return valid() ? static_cast<kind>(e_.type()) : kind::invalid;
   }
-  bool is_null() const { return ok_ && type() == kind::null; }
-  bool is_bool() const { return ok_ && type() == kind::boolean; }
+  bool is_null() const { return valid() && type() == kind::null; }
+  bool is_bool() const { return valid() && type() == kind::boolean; }
   bool is_number() const {
-    if (!ok_) return false;
+    if (!valid()) return false;
     const auto t = type();
     return t == kind::integer || t == kind::uinteger ||
            t == kind::real;
@@ -568,23 +570,23 @@ class view {
   // 判定跟着存储种类走：is_int / is_uint / is_double 各自只对应一个 kind 枚举值，
   // 与 kind::integer / kind::uinteger / kind::real 一一对得上（value 侧同义）。
   // "是不是数值" 由 is_number() 回答；取值时 as<T> 跨这三种转换（判定从严、取值放宽）。
-  bool is_int() const { return ok_ && type() == kind::integer; }
-  bool is_uint() const { return ok_ && type() == kind::uinteger; }
-  bool is_double() const { return ok_ && type() == kind::real; }
-  bool is_string() const { return ok_ && type() == kind::string; }
-  bool is_array() const { return ok_ && type() == kind::array; }
-  bool is_object() const { return ok_ && type() == kind::object; }
+  bool is_int() const { return valid() && type() == kind::integer; }
+  bool is_uint() const { return valid() && type() == kind::uinteger; }
+  bool is_double() const { return valid() && type() == kind::real; }
+  bool is_string() const { return valid() && type() == kind::string; }
+  bool is_array() const { return valid() && type() == kind::array; }
+  bool is_object() const { return valid() && type() == kind::object; }
   bool is_structured() const { return is_array() || is_object(); }
 
   // ---- 访问（缺失 -> 无效视图，不抛、不创建） ----
   view operator[](std::string_view key) const {
-    if (!ok_) return view{};
+    if (!valid()) return view{};
     simdjson::dom::element r;
     if (e_.at_key(key).get(r) != simdjson::SUCCESS) return view{};
     return view(r);
   }
   view operator[](size_t i) const {
-    if (!ok_) return view{};
+    if (!valid()) return view{};
     simdjson::dom::element r;
     if (e_.at(i).get(r) != simdjson::SUCCESS) return view{};
     return view(r);
@@ -599,7 +601,7 @@ class view {
   // size() 只对 array/object 有意义，字符串一律 0（长度走 sv().size()）。
   // 同一个表达式换掉接收者（view -> value）不能给出不同答案。
   size_t size() const {
-    if (!ok_) return 0;
+    if (!valid()) return 0;
     switch (type()) {
       case kind::array: {
         simdjson::dom::array a;
@@ -614,7 +616,7 @@ class view {
   }
   bool empty() const { return size() == 0; }
   bool contains(std::string_view key) const {
-    if (!ok_) return false;
+    if (!valid()) return false;
     simdjson::dom::element r;
     return e_.at_key(key).get(r) == simdjson::SUCCESS;
   }
@@ -624,9 +626,8 @@ class view {
   //   as<T>(def) 造一个值 —— 标量、std::string、vector / map，缺省给 T{}。
   // 没有 as_int / as_double / str 这些按类型的第二拼写：类型就是模板参数。
   std::string_view sv(std::string_view def = {}) const {
-    if (!ok_) return def;
-    std::string_view s;
-    return e_.get_string().get(s) == simdjson::SUCCESS ? s : def;
+    if (type() != kind::string) return def;
+    return e_.get_string().value_unsafe();
   }
   template <class T>
   T as(T def = T{}) const {
@@ -652,7 +653,7 @@ class view {
   // 路径读法：缺了给无效视图 -> find_path；缺了要给原因 -> get_path(p, ec)。
   // find_path 绝不嗅探："看见 . 或 [ 就改当路径"会让 {"a.b":1} 静默取到别的值。
   view find_path(std::string_view p) const {
-    if (!ok_) return view{};
+    if (!valid()) return view{};
     const path pp(p);
     return pp.valid() ? find_path(pp) : view{};
   }
@@ -667,7 +668,7 @@ class view {
   // 带原因版：路径写错 -> bad_path；中途撞上标量 -> type_mismatch；
   // 键不存在 -> no_such_key；下标越界 -> no_such_index。
   view get_path(std::string_view p, err& ec) const {
-    if (!ok_) { ec = err::type_mismatch; return view{}; }
+    if (!valid()) { ec = err::type_mismatch; return view{}; }
     const path pp(p);
     if (!pp.valid()) { ec = err::bad_path; return view{}; }
     return get_path(pp, ec);
@@ -693,7 +694,7 @@ class view {
   // ---- 迭代 ----
   auto elements() const {
     elements_t r;
-    if (!ok_ || !is_array()) return r;
+    if (!valid() || !is_array()) return r;
     simdjson::dom::array a;
     if (e_.get_array().get(a) != simdjson::SUCCESS) return r;
     r.a_ = a;
@@ -704,7 +705,7 @@ class view {
   // 对象遍历：for (auto [k, v] : o.items())
   auto items() const {
     items_t r;
-    if (!ok_ || !is_object()) return r;
+    if (!valid() || !is_object()) return r;
     simdjson::dom::object o;
     if (e_.get_object().get(o) != simdjson::SUCCESS) return r;
     r.o_ = o;
@@ -733,42 +734,35 @@ class view {
   friend class doc;
 
   // as<T> 的取值原语：三种数值存储互相兜底（跨类型转换放宽），判定仍由 is_* 从严
+  // 取值原语：先看 kind 再取，一次分派到底（旧写法是三次 error_code 往返）
   int64_t i64(int64_t def) const {
-    if (!ok_) return def;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return v;
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<int64_t>(u);
-    double d;
-    if (e_.get_double().get(d) == simdjson::SUCCESS) return static_cast<int64_t>(d);
-    return def;
+    switch (type()) {
+      case kind::integer: return e_.get_int64().value_unsafe();
+      case kind::uinteger: return static_cast<int64_t>(e_.get_uint64().value_unsafe());
+      case kind::real: return static_cast<int64_t>(e_.get_double().value_unsafe());
+      default: return def;
+    }
   }
   uint64_t u64(uint64_t def) const {
-    if (!ok_) return def;
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return u;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<uint64_t>(v);
-    return def;
+    switch (type()) {
+      case kind::uinteger: return e_.get_uint64().value_unsafe();
+      case kind::integer: return static_cast<uint64_t>(e_.get_int64().value_unsafe());
+      default: return def;
+    }
   }
   double dbl(double def) const {
-    if (!ok_) return def;
-    double d;
-    if (e_.get_double().get(d) == simdjson::SUCCESS) return d;
-    int64_t v;
-    if (e_.get_int64().get(v) == simdjson::SUCCESS) return static_cast<double>(v);
-    uint64_t u;
-    if (e_.get_uint64().get(u) == simdjson::SUCCESS) return static_cast<double>(u);
-    return def;
+    switch (type()) {
+      case kind::real: return e_.get_double().value_unsafe();
+      case kind::integer: return static_cast<double>(e_.get_int64().value_unsafe());
+      case kind::uinteger: return static_cast<double>(e_.get_uint64().value_unsafe());
+      default: return def;
+    }
   }
   bool bl(bool def) const {
-    if (!ok_) return def;
-    bool b;
-    return e_.get_bool().get(b) == simdjson::SUCCESS ? b : def;
+    return type() == kind::boolean ? e_.get_bool().value_unsafe() : def;
   }
 
   simdjson::dom::element e_{};
-  bool ok_ = false;
 };
 
 // ============================================================================
@@ -860,7 +854,7 @@ class doc {
   auto items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
-    if (!ok_) { std::string out = "null"; return out; }
+    if (!valid()) { std::string out = "null"; return out; }
     return detail::dump_dom(elem_, indent, buf_.size() + 32, no_esc(), buf_.data(),
                             buf_.data() + buf_.size());
   }
@@ -994,7 +988,7 @@ inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve
 }  // namespace detail
 
 inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) const {
-  if (!ok_) { std::string out = "null"; return out; }
+  if (!valid()) { std::string out = "null"; return out; }
   return detail::dump_dom(e_, indent, reserve, no_esc, nullptr, nullptr);
 }
 
@@ -1701,7 +1695,7 @@ struct rp {
 //  视图 -> 可写值：只读查询用 doc（零拷贝、零损耗），确需修改时才付这一次转换
 // ============================================================================
 inline value view::to_value() const {
-  if (!ok_) return value();
+  if (!valid()) return value();
   switch (type()) {
     case kind::object: {
       value o = value::empty_object();
