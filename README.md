@@ -107,11 +107,11 @@ Same binary, same translation unit, same corpora, one pinned core, best of 60 ru
 
 | Corpus | Size | minijson `view` | bare simdjson | nlohmann | view GB/s | nlohmann GB/s | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.193** | 0.194 | 1.649 | 2.23 | 0.26 | **8.5× faster** | 1.00× (tie) |
-| tw_indent | 1.40 MB | **0.348** | 0.347 | 1.942 | 4.02 | 0.72 | **5.6× faster** | 1.00× (tie) |
-| nums | 2.31 MB | **1.856** | 1.812 | 20.16 | 1.24 | 0.11 | **10.9× faster** | 1.02× slower |
-| s32 | 0.96 MB | **0.232** | 0.231 | 1.712 | 4.14 | 0.56 | **7.4× faster** | 1.00× (tie) |
-| esc | 3.19 MB | **3.135** | 3.140 | 8.499 | 1.02 | 0.38 | **2.7× faster** | 1.00× (tie) |
+| twitter | 0.43 MB | **0.196** | 0.196 | 1.734 | 2.19 | 0.25 | **8.8× faster** | 1.00× (tie) |
+| tw_indent | 1.40 MB | **0.351** | 0.350 | 1.905 | 3.99 | 0.73 | **5.4× faster** | 1.00× (tie) |
+| nums | 2.31 MB | **1.847** | 1.839 | 20.542 | 1.25 | 0.11 | **11.1× faster** | 1.00× (tie) |
+| s32 | 0.96 MB | **0.232** | 0.230 | 1.724 | 4.13 | 0.56 | **7.4× faster** | 1.00× (tie) |
+| esc | 3.19 MB | **3.128** | 3.140 | 8.242 | 1.02 | 0.39 | **2.6× faster** | 1.00× (tie) |
 
 Parsing here is not "almost free" — it is the same call. The `view` column is the kernel's column, and the work the wrapper adds on the read path is a handle and a validity flag.
 
@@ -121,13 +121,13 @@ The traversal walks every node and accumulates all numbers and all string length
 
 | Corpus | Size | minijson `view` | bare simdjson | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | 0.333 | 0.287 | 1.836 | **5.5× faster** | 1.16× slower |
-| tw_indent | 1.40 MB | 0.490 | 0.445 | 2.044 | **4.2× faster** | 1.10× slower |
-| nums | 2.31 MB | 2.927 | 2.635 | 21.63 | **7.4× faster** | 1.11× slower |
-| s32 | 0.96 MB | 0.333 | 0.307 | 1.824 | **5.5× faster** | 1.09× slower |
-| esc | 3.19 MB | 3.320 | 3.274 | 8.636 | **2.6× faster** | 1.01× slower |
+| twitter | 0.43 MB | 0.335 | 0.291 | 1.891 | **5.6× faster** | 1.15× slower |
+| tw_indent | 1.40 MB | 0.496 | 0.451 | 2.018 | **4.1× faster** | 1.10× slower |
+| nums | 2.31 MB | 2.946 | 2.623 | 21.857 | **7.4× faster** | 1.12× slower |
+| s32 | 0.96 MB | 0.338 | 0.310 | 1.834 | **5.4× faster** | 1.09× slower |
+| esc | 3.19 MB | 3.320 | 3.271 | 8.568 | **2.6× faster** | 1.01× slower |
 
-This is the one place the convenience layer costs something: roughly +10% over hand-written recursion on the DOM, paid for the validity guards and range wrappers that make `for (auto [k, v] : o.items())` safe on a missing key. Switching once per node on `view::type()` keeps it near the floor; when a scan is hotter than that, `view::raw()` hands you the underlying element.
+This is the one place the convenience layer costs something: roughly +9–15% over hand-written recursion on the DOM, paid for the validity guards and range wrappers that make `for (auto [k, v] : o.items())` safe on a missing key. Switching once per node on `view::type()` keeps it near the floor; when a scan is hotter than that, `view::raw()` hands you the underlying element.
 
 ### Serialize, compact (ms)
 
@@ -135,23 +135,23 @@ simdjson ships no serializer, so its column is a hand-written recursive dump ove
 
 | Corpus | minijson `view` | minijson `value` | bare simdjson (hand-written) | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.411 | 0.497 | 0.641 | **0.241** | 1.7× slower | **1.6× faster** |
-| tw_indent | 0.444 | 0.500 | 0.646 | **0.232** | 1.9× slower | **1.5× faster** |
-| nums | 3.600 | 4.261 | 4.480 | **1.917** | 1.9× slower | **1.2× faster** |
-| s32 | 0.490 | 0.604 | 1.062 | **0.183** | 2.7× slower | **2.2× faster** |
-| esc | 5.339 | 6.938 | 6.486 | **5.206** | 1.0× slower | **1.2× faster** |
+| twitter | 0.412 | 0.450 | 0.705 | **0.249** | 1.7× slower | **1.7× faster** |
+| tw_indent | 0.448 | 0.461 | 0.701 | **0.251** | 1.8× slower | **1.6× faster** |
+| nums | 3.203 | 4.016 | 4.397 | **2.102** | 1.5× slower | **1.4× faster** |
+| s32 | 0.206 | 0.345 | 1.353 | **0.195** | 1.1× slower | **6.6× faster** |
+| esc | 5.343 | 6.102 | 6.562 | **5.266** | 1.0× slower | **1.2× faster** |
 
 ### Serialize, indent 2 (ms)
 
 | Corpus | minijson `view` | minijson `value` | bare simdjson (hand-written) | nlohmann | vs nlohmann | vs bare simdjson |
 |---|---:|---:|---:|---:|---:|---:|
-| twitter | 0.597 | 0.778 | 0.971 | **0.305** | 2.0× slower | **1.6× faster** |
-| tw_indent | 0.520 | 0.807 | 0.902 | **0.304** | 1.7× slower | **1.7× faster** |
-| nums | 4.570 | 6.572 | 6.735 | **2.821** | 1.6× slower | **1.5× faster** |
-| s32 | 0.635 | 0.782 | 1.495 | **0.277** | 2.3× slower | **2.3× faster** |
-| esc | 5.797 | 7.196 | 7.035 | **5.238** | 1.1× slower | **1.2× faster** |
+| twitter | 0.639 | 0.588 | 1.025 | **0.318** | 2.0× slower | **1.6× faster** |
+| tw_indent | 0.559 | 0.592 | 1.000 | **0.315** | 1.8× slower | **1.8× faster** |
+| nums | 4.670 | 5.157 | 6.881 | **2.816** | 1.7× slower | **1.5× faster** |
+| s32 | 0.366 | 0.452 | 1.509 | **0.280** | 1.3× slower | **4.1× faster** |
+| esc | 5.851 | 6.219 | 6.735 | **5.324** | 1.1× slower | **1.2× faster** |
 
-**Serialization is where this library loses to nlohmann**, by 1.0–2.7×, and the table says so. The dump walks the DOM through `error_code`-checked accessors, while nlohmann writes from a tree already shaped for output. Against a hand-written walk over the same DOM this library is 1.2–2.3× faster — so the remaining gap belongs to the DOM, not to the API.
+**Serialization is where this library still loses to nlohmann**, by 1.0–2.0×, and the table says so. The dump walks the DOM through `error_code`-checked accessors, while nlohmann writes from a tree already shaped for output. Against a hand-written walk over the same DOM this library is 1.2–6.6× faster — so the remaining gap belongs to the DOM, not to the API. Three dump-side wins are already in: a document-wide "no backslash anywhere" flag skips escape scanning entirely, short strings go through an 8-byte SWAR scan instead of a per-byte one, and the compact dump is a separate template instantiation with no indent branches left.
 
 For reference only: `simdjson::minify()` — which strips whitespace and cannot indent — takes 0.016 / 0.069 / 0.153 / 0.040 / 0.223 ms on the same corpora. It is not a serializer and is not comparable.
 
@@ -197,7 +197,7 @@ auto vec = d.to_value()["xs"].as<std::vector<int>>();
 mjs::value k = {{"a", 1}, {"b", 2}};       // S8  build from nothing, same deduction rule
 mjs::value j = d.to_value();    // S9  mutate: one explicit materialization first
 j["user"]["age"] = 36;
-std::string s = d.to_value().dump(2);   // S10 serialize — 1.0–2.7× slower than nlohmann
+std::string s = d.to_value().dump(2);   // S10 serialize — 1.0–2.0× slower than nlohmann
 mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions: err codes + defaults
 ```
 
@@ -212,7 +212,7 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions
 | S7 | Typed extraction / STL | Identical: one spelling, `as<T>()`, on both sides — `as<std::vector<T>>()` included |
 | S8 | Build from scratch | Identical: same initializer-list syntax, same object/array deduction rule |
 | S9 | In-place mutation | **nlohmann is one step shorter**: it is already a tree; here `to_value()` comes first |
-| S10 | Serialize | Identical API (`dump(2)`), but nlohmann is 1.0–2.7× faster — its one clear win |
+| S10 | Serialize | Identical API (`dump(2)`), but nlohmann is 1.0–2.0× faster — its one clear win |
 | S11 | Error handling | **minijson wins**: no exceptions to catch, `-fno-exceptions` build works |
 
 Nine of eleven are a tie or a win for this library on usage alone. The one extra step (S9) is the price of S1–S8 costing nothing, and the one loss (S10) is a speed loss, not an ergonomics loss.

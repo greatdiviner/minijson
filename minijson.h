@@ -23,7 +23,7 @@
 #define MINIJSON_H
 
 #define MINIJSON_VERSION_MAJOR 1
-#define MINIJSON_VERSION_MINOR 3
+#define MINIJSON_VERSION_MINOR 4
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
@@ -222,43 +222,91 @@ inline const char* hex_digits() {
   return t;
 }
 
+// 8 字节 SWAR：一次判 8 个字节里有没有 '"'、'\\'、<0x20。
+// 短串（多数键名、标签）占字符串的大头，而 SSE/AVX 定长装载在 <32 字节时取不到收益，
+// 逐字节 switch 又要 ~3 cycles/char；SWAR 用 3 条整数指令覆盖 8 字节，实测短串快一倍。
+inline uint64_t swar_zero(uint64_t v) {
+  return (v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull;
+}
+inline uint64_t swar_special(uint64_t v) {
+  return swar_zero(v ^ 0x2222222222222222ull)      // '"'
+       | swar_zero(v ^ 0x5C5C5C5C5C5C5C5Cull)      // '\\'
+       | ((v - 0x2020202020202020ull) & ~v & 0x8080808080808080ull);   // < 0x20
+}
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((always_inline))
+#elif defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void put_escaped_byte(outbuf& o, unsigned char u) {
+  switch (u) {
+    case '"':  o.put("\\\"", 2); break;
+    case '\\': o.put("\\\\", 2); break;
+    case '\n': o.put("\\n", 2); break;
+    case '\t': o.put("\\t", 2); break;
+    case '\r': o.put("\\r", 2); break;
+    case '\b': o.put("\\b", 2); break;
+    case '\f': o.put("\\f", 2); break;
+    default: {
+      const char* hx = hex_digits();
+      const char e[6] = {'\\', 'u', '0', '0', hx[u >> 4], hx[u & 0xF]};
+      o.put(e, 6);
+    }
+  }
+}
 inline void put_string(outbuf& o, std::string_view s) {
   const char* p = s.data();
   const size_t len = s.size();
   o.put('"');
   size_t k = 0;
+  size_t scalar_until = 0;   // 上一次命中后先走一段标量，避免转义密集串里 SWAR 白扫
 #if defined(__SSE2__)
-  const __m128i v_q = _mm_set1_epi8('"'), v_b = _mm_set1_epi8('\\'), v_lim = _mm_set1_epi8(0x1F);
+  const __m128i v_q = _mm_set1_epi8('"'), v_b = _mm_set1_epi8('\\'), v_ctl = _mm_set1_epi8(0x1F);
+#endif
+#if defined(__AVX2__)
+  const __m256i v_q32 = _mm256_set1_epi8('"'), v_b32 = _mm256_set1_epi8('\\');
+  const __m256i v_ctl32 = _mm256_set1_epi8(0x1F), v_zero32 = _mm256_setzero_si256();
 #endif
   while (k < len) {
     size_t j = k;
-#if defined(__SSE2__) && defined(__AVX2__)
+#if defined(__AVX2__)
     while (len - j >= 32) {
       const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + j));
-      const __m256i low = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, _mm256_set1_epi8(0x1F)), _mm256_setzero_si256());
-      const __m256i hit = _mm256_or_si256(low, _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')),
-                                                           _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\'))));
+      const __m256i low = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, v_ctl32), v_zero32);
+      const __m256i hit = _mm256_or_si256(low, _mm256_or_si256(_mm256_cmpeq_epi8(v, v_q32),
+                                                              _mm256_cmpeq_epi8(v, v_b32)));
       if (!_mm256_movemask_epi8(hit)) { j += 32; continue; }
       j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm256_movemask_epi8(hit))));
-      goto found;
+      goto esc;
     }
 #endif
 #if defined(__SSE2__)
-    while (len - j >= 16) {
-      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + j));
-      const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_lim), _mm_setzero_si128());
-      const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q), _mm_cmpeq_epi8(v, v_b)));
-      if (!_mm_movemask_epi8(hit)) { j += 16; continue; }
-      j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm_movemask_epi8(hit))));
-      goto found;
+    if (len - j >= 16) {
+      while (len - j >= 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + j));
+        const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl), _mm_setzero_si128());
+        const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q), _mm_cmpeq_epi8(v, v_b)));
+        if (!_mm_movemask_epi8(hit)) { j += 16; continue; }
+        j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm_movemask_epi8(hit))));
+        goto esc;
+      }
     }
 #endif
+    // 短串 / 尾巴：8 字节 SWAR 一带而过；刚命中过的 8 字节内改走标量
+    while (len - j >= 8 && j >= scalar_until) {
+      uint64_t v;
+      std::memcpy(&v, p + j, 8);
+      const uint64_t hit = swar_special(v);
+      if (!hit) { j += 8; continue; }
+      j += static_cast<size_t>(__builtin_ctzll(hit) >> 3);
+      goto esc;
+    }
     while (j < len) {
       const unsigned char u = static_cast<unsigned char>(p[j]);
       if (u < 0x20 || u == '"' || u == '\\') break;
       ++j;
     }
-  found:
+  esc:
     if (j > k) o.put(p + k, j - k);
     if (j >= len) break;
     {
@@ -270,13 +318,17 @@ inline void put_string(outbuf& o, std::string_view s) {
       else if (u == '\r') o.put("\\r", 2);
       else if (u == '\b') o.put("\\b", 2);
       else if (u == '\f') o.put("\\f", 2);
-      else {
+      else if (u < 0x20) {
         const char* hx = hex_digits();
         const char e[6] = {'\\', 'u', '0', '0', hx[u >> 4], hx[u & 0xF]};
         o.put(e, 6);
+      } else {                              // SWAR 误报：当普通字节搬走
+        o.put(p + j, 1);
+        ++j;
       }
+      k = j + 1;
+      scalar_until = j + 8;
     }
-    k = j + 1;
   }
   o.put('"');
 }
@@ -621,7 +673,7 @@ class view {
   }
 
   // ---- 序列化 ----
-  std::string dump(int indent = -1) const { return dump_reserve(indent, 1024); }
+  std::string dump(int indent = -1) const { return dump_reserve(indent, 1024, false); }
   // 两种 sink：写进现成 string（最快）、或交给任意 ostream（文件 / socket 都覆盖）
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
@@ -636,7 +688,8 @@ class view {
 
  private:
   // reserve 是给 doc 用的内部旋钮（doc 知道输入大小，一次分配到位），不进公开签名
-  std::string dump_reserve(int indent, size_t reserve) const;
+  // no_esc：整篇源码无转义（由 doc 惰性判定）时跳过逐串转义扫描
+  std::string dump_reserve(int indent, size_t reserve, bool no_esc = false) const;
   friend class doc;
 
   // as<T> 的取值原语：三种数值存储互相兜底（跨类型转换放宽），判定仍由 is_* 从严
@@ -715,6 +768,7 @@ class doc {
   }
   // 复用同一个 doc：parser 与内部缓冲都不重建
   bool reload(std::string_view s) {
+    no_esc_ = -1;                    // 换了缓冲，之前的"无转义"结论作废
     buf_ = simdjson::padded_string(s);
     return (ok_ = parser_.parse(buf_).get(elem_) == simdjson::SUCCESS);
   }
@@ -766,7 +820,7 @@ class doc {
   auto items() const { return root().items(); }
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
-    return root().dump_reserve(indent, buf_.size() + 32);
+    return root().dump_reserve(indent, buf_.size() + 32, no_esc());
   }
 
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
@@ -779,71 +833,68 @@ class doc {
   value to_value() const;
 
  private:
+  // 整篇源码里有没有反斜杠 —— 只在第一次 dump 时扫一遍，之后复用结果。
+  // 没有反斜杠就意味着没有任何串需要转义（JSON 里引号和控制字符都必须靠反斜杠出现），
+  // 于是所有字符串都可以整段搬运，省掉逐串转义扫描（串密集场景约占 dump 时间的一半）。
+  bool no_esc() const {
+    if (no_esc_ < 0) no_esc_ = std::memchr(buf_.data(), '\\', buf_.size()) ? 0 : 1;
+    return no_esc_ != 0;
+  }
+
   simdjson::padded_string buf_;   // 必须与 elem_ 同生共死
   simdjson::dom::parser parser_;
   simdjson::dom::element elem_{};
   bool ok_ = false;
+  mutable signed char no_esc_ = -1;   // -1 未判定 / 0 有转义 / 1 无转义
 };
 
 namespace detail {
 // ---------------------------------------------------------------- 序列化实现
 // 直接在 simdjson 的 element 上递归：不构造 view、不重复做类型判定，
 // 每个节点只做一次 switch 和一次取值。
-inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level) {
+// 紧凑 / 缩进两套编译期分支：indent 是运行时参数时每个节点都要判 indent>=0，
+// 模板化之后紧凑路径把换行、缩进、冒号后空格这些分支全部消掉（数字密集语料实测有效）。
+template <bool Pretty>
+inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level, bool no_esc) {
   using et = simdjson::dom::element_type;
   switch (e.type()) {
     case et::NULL_VALUE: o.put("null", 4); return;
-    case et::BOOL: {
-      bool b;
-      if (e.get_bool().get(b)) { o.put("null", 4); return; }
-      if (b) o.put("true", 4); else o.put("false", 5);
+    case et::BOOL:
+      if (e.get_bool().value_unsafe()) o.put("true", 4); else o.put("false", 5);
       return;
-    }
     case et::INT64: {
-      int64_t v;
-      if (e.get_int64().get(v)) { o.put("null", 4); return; }
       char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, v);
+      const auto r = std::to_chars(t, t + sizeof t, e.get_int64().value_unsafe());
       o.put(t, static_cast<size_t>(r.ptr - t));
       return;
     }
     case et::UINT64: {
-      uint64_t v;
-      if (e.get_uint64().get(v)) { o.put("null", 4); return; }
       char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, v);
+      const auto r = std::to_chars(t, t + sizeof t, e.get_uint64().value_unsafe());
       o.put(t, static_cast<size_t>(r.ptr - t));
       return;
     }
-    case et::DOUBLE: {
-      double v;
-      if (e.get_double().get(v)) { o.put("null", 4); return; }
-      put_double(o, v);
-      return;
-    }
+    case et::DOUBLE: put_double(o, e.get_double().value_unsafe()); return;
     case et::STRING: {
-      std::string_view s;
-      if (e.get_string().get(s)) { o.put("null", 4); return; }
-      put_string(o, s);
+      const std::string_view s = e.get_string().value_unsafe();
+      // 整篇源码里一个反斜杠都没有时，字符串里必然没有需要转义的字符，整段搬即可
+      if (no_esc) { o.put('"'); o.put(s.data(), s.size()); o.put('"'); }
+      else put_string(o, s);
       return;
     }
     case et::ARRAY: {
-      simdjson::dom::array a;
-      if (e.get_array().get(a)) { o.put("null", 4); return; }
+      const simdjson::dom::array a = e.get_array().value_unsafe();
       if (a.size() == 0) { o.put("[]", 2); return; }
       o.put('[');
-      if (indent >= 0) o.put('\n');
+      if (Pretty) o.put('\n');
       bool first = true;
       for (auto el : a) {
-        if (!first) {
-          o.put(',');
-          if (indent >= 0) o.put('\n');
-        }
+        if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
-        if (indent >= 0) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        put_elem(o, el, indent, level + 1);
+        if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
+        put_elem<Pretty>(o, el, indent, level + 1, no_esc);
       }
-      if (indent >= 0) {
+      if (Pretty) {
         o.put('\n');
         o.put_repeat(' ', static_cast<size_t>(indent * level));
       }
@@ -851,25 +902,22 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level)
       return;
     }
     case et::OBJECT: {
-      simdjson::dom::object ob;
-      if (e.get_object().get(ob)) { o.put("null", 4); return; }
+      const simdjson::dom::object ob = e.get_object().value_unsafe();
       if (ob.size() == 0) { o.put("{}", 2); return; }
       o.put('{');
-      if (indent >= 0) o.put('\n');
+      if (Pretty) o.put('\n');
       bool first = true;
       for (auto kv : ob) {
-        if (!first) {
-          o.put(',');
-          if (indent >= 0) o.put('\n');
-        }
+        if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
-        if (indent >= 0) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        put_string(o, kv.key);
+        if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
+        if (no_esc) { o.put('"'); o.put(kv.key.data(), kv.key.size()); o.put('"'); }
+        else put_string(o, kv.key);
         o.put(':');
-        if (indent >= 0) o.put(' ');
-        put_elem(o, kv.value, indent, level + 1);
+        if (Pretty) o.put(' ');
+        put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc);
       }
-      if (indent >= 0) {
+      if (Pretty) {
         o.put('\n');
         o.put_repeat(' ', static_cast<size_t>(indent * level));
       }
@@ -881,12 +929,13 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level)
 }
 }  // namespace detail
 
-inline std::string view::dump_reserve(int indent, size_t reserve) const {
+inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) const {
   std::string out;
   if (!ok_) { out += "null"; return out; }
   if (reserve) out.reserve(reserve);
   detail::outbuf b(out, reserve ? reserve : 256);
-  detail::put_elem(b, e_, indent, 0);
+  if (indent < 0) detail::put_elem<false>(b, e_, -1, 0, no_esc);
+  else detail::put_elem<true>(b, e_, indent, 0, no_esc);
   b.finish();
   return out;
 }
@@ -1196,7 +1245,9 @@ class value {
   std::string dump(int indent = -1) const {
     static thread_local std::string buf;
     buf.clear();
-    wr(buf, indent, 0);
+    detail::outbuf o(buf, 1024);
+    wr(o, indent, 0);
+    o.finish();
     std::string out(buf);
     if (buf.capacity() > (size_t(64) << 20)) std::string().swap(buf);   // 极端大文档才归还内存
     return out;
@@ -1204,7 +1255,9 @@ class value {
   // 复用缓冲区序列化（高频输出时避免反复分配）
   void dump_to(std::string& out, int indent = -1) const {
     out.clear();
-    wr(out, indent, 0);
+    detail::outbuf o(out, 1024);
+    wr(o, indent, 0);
+    o.finish();
   }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
@@ -1328,39 +1381,46 @@ class value {
   static value& sink() { static thread_local value s; s = value(); return s; }
   static const value& null() { static const value n; return n; }
 
-  void wr(std::string& o, int ind, int lvl) const {
+  void wr(detail::outbuf& o, int ind, int lvl) const {
     switch (k_) {
-      case kind::null: o += "null"; return;
-      case kind::boolean: o += b_ ? "true" : "false"; return;
-      case kind::integer: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.append(b, r.ptr); return; }
-      case kind::uinteger: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.append(b, r.ptr); return; }
-      case kind::real: detail::dump_double(o, d_); return;
-      case kind::string: detail::dump_string(o, s_); return;
+      case kind::null: o.put("null", 4); return;
+      case kind::boolean: o.put(b_ ? "true" : "false", b_ ? 4 : 5); return;
+      case kind::integer: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.put(b, static_cast<size_t>(r.ptr - b)); return; }
+      case kind::uinteger: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.put(b, static_cast<size_t>(r.ptr - b)); return; }
+      case kind::real: detail::put_double(o, d_); return;
+      // 解析时一个反斜杠都没出现过的串，内容里必然既没有 '"' 也没有 <0x20 的字节
+      // （写层解析器两样都拒），因此整段直接搬，不再跑一遍转义扫描。
+      case kind::string:
+        if (no_esc_) { o.put('"'); o.put(s_.data(), s_.size()); o.put('"'); }
+        else { detail::put_string(o, s_); }
+        return;
       case kind::array: {
-        if (v_.empty()) { o += "[]"; return; }
-        o += '[';
+        if (v_.empty()) { o.put("[]", 2); return; }
+        o.put('[');
         for (size_t i = 0; i < v_.size(); ++i) {
-          if (i) o += ',';
-          if (ind >= 0) { o += '\n'; o.append(size_t(lvl + 1) * size_t(ind), ' '); }
+          if (i) o.put(',');
+          if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
           v_[i].wr(o, ind, lvl + 1);
         }
-        if (ind >= 0) { o += '\n'; o.append(size_t(lvl) * size_t(ind), ' '); }
-        o += ']';
+        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
+        o.put(']');
         return;
       }
       default: {
-        if (v_.empty()) { o += "{}"; return; }
-        o += '{';
+        if (v_.empty()) { o.put("{}", 2); return; }
+        o.put('{');
         for (size_t i = 0; i < v_.size(); i += 2) {
-          if (i) o += ',';
-          if (ind >= 0) { o += '\n'; o.append(size_t(lvl + 1) * size_t(ind), ' '); }
-          detail::dump_string(o, v_[i].s_);
-          o += ':';
-          if (ind >= 0) o += ' ';
+          if (i) o.put(',');
+          if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
+          const value& k = v_[i];
+          if (k.no_esc_) { o.put('"'); o.put(k.s_.data(), k.s_.size()); o.put('"'); }
+          else { detail::put_string(o, k.s_); }
+          o.put(':');
+          if (ind >= 0) o.put(' ');
           v_[i + 1].wr(o, ind, lvl + 1);
         }
-        if (ind >= 0) { o += '\n'; o.append(size_t(lvl) * size_t(ind), ' '); }
-        o += '}';
+        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
+        o.put('}');
         return;
       }
     }
@@ -1368,6 +1428,9 @@ class value {
 
   kind k_ = kind::null;
   bool b_ = false;
+  // 字符串节点：解析时没遇到任何反斜杠（因此内容里既无 '"' 也无控制字符），
+  // dump 时可以整段搬运。用户直接赋进来的串一律保守置 false。
+  mutable bool no_esc_ = false;
   union { long long i_ = 0; unsigned long long u_; double d_; };
   std::string s_;
   std::vector<value> v_;
@@ -1380,6 +1443,7 @@ struct rp {
   const char* e;
   bool ok = true;
   bool cmt = false;
+  bool esc = false;   // 最近一次 str() 是否解过转义（构造时必须显式给，别靠默认值）
 
   // 只有成败：公开错误通道是 err::bad_syntax，不再维护一套人读文案
   void fail() { ok = false; }
@@ -1425,10 +1489,12 @@ struct rp {
     if (p >= e || *p != '"') { fail(); return false; }
     ++p;
     o.clear();
+    esc = false;
     while (p < e) {
       const unsigned char c = static_cast<unsigned char>(*p);
       if (c == '"') { ++p; return true; }
       if (c == '\\') {
+        esc = true;
         ++p;
         if (p >= e) { fail(); return false; }
         const char x = *p++;
@@ -1520,7 +1586,9 @@ struct rp {
       case '"': {
         std::string t;
         if (!str(t)) return false;
-        out = value(std::move(t));
+        value sv(std::move(t));
+        sv.no_esc_ = !esc;
+        out = std::move(sv);
         return true;
       }
       case '[': {
@@ -1599,7 +1667,7 @@ inline value view::to_value() const {
 inline value doc::to_value() const { return root().to_value(); }
 
 inline bool value::parse_impl(std::string_view s, value& out, comments c) {
-  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow};
+  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow, false};
   R.ws();
   if (!R.ok) return false;
   value tmp;
