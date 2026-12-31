@@ -39,7 +39,7 @@ int main() {
     ck(j["tags"].size() == 2 && j["tags"][1] == "b", "size/index/compare");
     ck(j.contains("name") && !j.contains("nope"), "contains");
     ck(j.contains("name") && !j.contains("nope"), "contains 到位");
-    ck(j.get("nope", 42) == 42 && j.get("ver", 0) == 3, "get 带默认值");
+    ck(j["nope"].as_int(42) == 42 && j["ver"].as_int(0) == 3, "as_int 带默认值");
     ck(j.erase("ok") && !j.contains("ok"), "erase");
     ck(j["absent"].is_null(), "missing -> null");
     j["pi"] = 4;                                    // 类型从 double 换成 int
