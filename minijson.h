@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 4
-#define MINIJSON_VERSION_PATCH 1
+#define MINIJSON_VERSION_PATCH 2
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -176,6 +176,11 @@ inline void dump_double(std::string& o, double v) {
 // ---------------------------------------------------------------- 输出缓冲
 // 序列化的真实成本不在转义，而在逐片 append 的容量检查与小段拷贝：
 // 预分配一段缓冲、按指针推进，最后一次性裁剪，可把这项成本压到接近纯拷贝。
+inline const char k2[] =
+    "00010203040506070809""10111213141516171819""20212223242526272829""30313233343536373839"
+    "40414243444546474849""50515253545556575859""60616263646566676869""70717273747576777879"
+    "80818283848586878889""90919293949596979899";
+
 class outbuf {
  public:
   outbuf(std::string& s, size_t extra) : s_(s) {
@@ -201,6 +206,13 @@ class outbuf {
     std::memcpy(p_, d, n);
     p_ += n;
   }
+  // 0..99：一位数单字节、两位数一次两字节写（表按 2*v 取，末字节即个位）
+  void put2(unsigned v) {
+    if (end_ - p_ < 2) reserve_more(2);
+    if (v < 10) { *p_++ = static_cast<char>('0' + v); return; }
+    std::memcpy(p_, k2 + 2 * v, 2);
+    p_ += 2;
+  }
   void put_repeat(char c, size_t n) {
     if (static_cast<size_t>(end_ - p_) < n) reserve_more(n);
     std::memset(p_, c, n);
@@ -220,6 +232,30 @@ class outbuf {
   char* p_;
   char* end_;
 };
+
+
+// 小段拷贝：键名与短串绝大多数在 16 字节以内，走 libc memcpy 要吃调度开销；
+// 定长装载用重叠读写，读只在串内部重叠（安全），写靠 maybe_grow 预留的余量。
+inline void copy_bytes(char* dst, const char* src, size_t n) {
+  if (n >= 32) { std::memcpy(dst, src, n); return; }
+  if (n >= 16) { std::memcpy(dst, src, 16); std::memcpy(dst + n - 16, src + n - 16, 16); return; }
+  if (n >= 8) { std::memcpy(dst, src, 8); std::memcpy(dst + n - 8, src + n - 8, 8); return; }
+  if (n >= 4) { std::memcpy(dst, src, 4); std::memcpy(dst + n - 4, src + n - 4, 4); return; }
+  if (n) {
+    dst[0] = src[0];
+    if (n >= 2) dst[1] = src[1];
+    if (n >= 3) dst[2] = src[2];
+  }
+}
+
+inline void put_verbatim(outbuf& o, const char* d, size_t n) {
+  o.maybe_grow(n + 2);
+  char* p = o.cur();
+  p[0] = '"';
+  copy_bytes(p + 1, d, n);
+  p[n + 1] = '"';
+  o.advance(n + 2);
+}
 
 inline const char* hex_digits() {
   static const char t[] = "0123456789abcdef";
@@ -873,8 +909,10 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
       if (e.get_bool().value_unsafe()) o.put("true", 4); else o.put("false", 5);
       return;
     case et::INT64: {
+      const int64_t v = e.get_int64().value_unsafe();
+      if (static_cast<uint64_t>(v) < 100) { o.put2(static_cast<unsigned>(v)); return; }
       char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, e.get_int64().value_unsafe());
+      const auto r = std::to_chars(t, t + sizeof t, v);
       o.put(t, static_cast<size_t>(r.ptr - t));
       return;
     }
@@ -890,7 +928,7 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
       const char* d = s.data();
       // 整篇无转义，或这个串本身就指着源码（含转义的串会被搬进 string_buf）：整段搬
       if (no_esc || (src_lo != nullptr && d >= src_lo && d < src_hi)) {
-        o.put('"'); o.put(d, s.size()); o.put('"');
+        put_verbatim(o, d, s.size());
       } else put_string(o, s);
       return;
     }
@@ -926,7 +964,7 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
         {
           const char* kd = kv.key.data();
           if (no_esc || (src_lo != nullptr && kd >= src_lo && kd < src_hi)) {
-            o.put('"'); o.put(kd, kv.key.size()); o.put('"');
+            put_verbatim(o, kd, kv.key.size());
           } else put_string(o, kv.key);
         }
         o.put(':');

@@ -255,7 +255,7 @@ int main() {
   ck(reused.reload(R"({"k":2})", ec) && ec == mjs::err::ok, "doc::reload(s,ec) 给 ok");
 
   // ---- 13. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.4.1") == 0, "版本 1.4.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.4.2") == 0, "版本 1.4.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");
