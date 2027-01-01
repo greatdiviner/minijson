@@ -73,8 +73,8 @@ dev/bench_rest.cpp              the per-request benchmark in this README
 Because the alternative shapes were tried and measured, and this one wins on the axes that matter.
 
 - **Writing the parser myself** reached 0.9×–1.1× of the SIMD parser after a long optimization campaign — a respectable result, and still a loss.
-- **Wrapping the SIMD parser** matched it on parsing, but had nothing to serialize *with*: that parser ships no writer, so serialization had to stay hand-written, and hand-written C++ serialization is 6×–16× slower than a tuned C writer.
-- **Wrapping the fastest C kernel** (this version) matches parsing and inherits the writer, which is where the 2.1×–22.0× serialization win comes from.
+- **Wrapping the SIMD parser** matched it on parsing, but had nothing to serialize *with*: that parser ships no writer, so serialization had to stay hand-written, and hand-written C++ serialization is 1.4×–11.4× slower than a tuned C writer.
+- **Wrapping the fastest C kernel** (this version) matches parsing and inherits the writer, which is where the 2.4×–24.8× serialization win comes from.
 
 The interface layer used to pay a visible tax: the kernel copies the input, and `doc` kept a second copy for `source()`. That second copy is now optional (`source_policy`), and the output side no longer round-trips through a growing `std::string`. Both taxes are gone; what is left is the kernel's own work.
 
@@ -283,7 +283,7 @@ Where a row is blank, the operation does not exist rather than existing and fail
 
 ## Stability and support
 
-- Version 2.0.0. The kernel swap is a major version because the dependency changed, not because the API did.
+- The version lives in one place: `MINIJSON_VERSION_MAJOR/MINOR/PATCH` in the header, which `CMakeLists.txt` reads back, so the header and the CMake package cannot disagree. The kernel swap was a major bump because the dependency changed, not because the API did.
 - C++20, GCC 11+ / Clang 14+ / MSVC 19.30+, tested on GCC and Clang, `-Wall -Wextra -Wpedantic` clean.
 - The public API is still settling. Breaking changes are allowed, and they are listed in the release notes.
 
