@@ -66,6 +66,27 @@ jobs:
               dev/fuzz_diff.cpp yyjson32.o -o fuzz32
           ./fuzz32 200 600
 
+  # 覆盖引导模糊：随机字节丢给 libFuzzer，由覆盖率反馈自己找结构，比 dev/fuzz_diff.cpp
+  # 的固定生成器更会往"没走过的分支"钻。守的不变量写在 dev/fuzz_target.cpp 顶部。
+  fuzz:
+    name: fuzz (libFuzzer + ASan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          clang -O1 -g -fsanitize=fuzzer-no-link,address -c third_party/yyjson/yyjson.c -o yyjson_fz.o
+          clang++ -std=c++20 -O1 -g -fsanitize=fuzzer,address -I. -Ithird_party/yyjson \
+              -Wno-unused-result dev/fuzz_target.cpp yyjson_fz.o -o fuzz_target
+      - name: Fuzz 120s
+        run: ./fuzz_target -max_total_time=120 -max_len=4096 -rss_limit_mb=2048 -print_final_stats=1
+      - name: Keep artifacts on crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-inputs
+          path: crash-*
+
   sanitizers:
     name: asan + ubsan
     runs-on: ubuntu-latest

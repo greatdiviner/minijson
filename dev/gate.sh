@@ -123,6 +123,18 @@ if $CXX $COMMON -O2 -o "$OUT/fuzz" "$R/dev/fuzz_diff.cpp" "$OUT/yyjson.o" 2> "$O
    ( cd "$R" && "$OUT/fuzz" 150 400 > "$OUT/fuzz.out" 2>&1 ); then ok; else
   bad; tail -12 "$OUT/fuzz.out" 2>/dev/null; sed -n '1,8p' "$OUT/fuzzbuild.log"; fi
 
+# 15. 覆盖引导模糊（libFuzzer）。本机没 clang 就跳过；CI 有独立的 fuzz job 常设跑 120 秒。
+step "15 覆盖引导模糊（libFuzzer，需 clang）"
+if command -v clang++ > /dev/null 2>&1 && command -v clang > /dev/null 2>&1; then
+  if clang -O1 -g -fsanitize=fuzzer-no-link,address -c "$YY/yyjson.c" -o "$OUT/yyjson_fz.o" 2> "$OUT/fzbuild.log" &&
+     clang++ -std=c++20 -O1 -g -fsanitize=fuzzer,address -I"$R" -I"$YY" -Wno-unused-result \
+       -o "$OUT/fuzz_target" "$R/dev/fuzz_target.cpp" "$OUT/yyjson_fz.o" 2>> "$OUT/fzbuild.log" &&
+     ( cd "$R" && "$OUT/fuzz_target" -max_total_time=20 -max_len=4096 -rss_limit_mb=2048 > "$OUT/fz.out" 2>&1 ); then ok; else
+    bad; tail -15 "$OUT/fz.out" 2>/dev/null; tail -5 "$OUT/fzbuild.log"; fi
+else
+  echo "跳过（本机无 clang，CI 的 fuzz job 覆盖）"; ok
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"
