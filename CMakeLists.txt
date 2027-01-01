@@ -20,13 +20,15 @@ foreach(_part MAJOR MINOR PATCH)
     endif()
   endforeach()
 endforeach()
-if(NOT MINIJSON_VERSION_MAJOR OR NOT MINIJSON_VERSION_MINOR OR NOT MINIJSON_VERSION_PATCH)
+# 用 "" 判空而不是 NOT：版本号可能是 0，而 CMake 把 "0" 当假值
+if(MINIJSON_VERSION_MAJOR STREQUAL "" OR MINIJSON_VERSION_MINOR STREQUAL ""
+   OR MINIJSON_VERSION_PATCH STREQUAL "")
   message(FATAL_ERROR "无法从 minijson.h 解析出 MINIJSON_VERSION_* 宏")
 endif()
 
 project(minijson
         VERSION ${MINIJSON_VERSION_MAJOR}.${MINIJSON_VERSION_MINOR}.${MINIJSON_VERSION_PATCH}
-        DESCRIPTION "Single-header JSON: simdjson-speed parse, nlohmann-style API"
+        DESCRIPTION "Single-header JSON: yyjson-speed parse and write, nlohmann-style API"
         HOMEPAGE_URL "https://github.com/greatdiviner/minijson"
         LANGUAGES CXX)
 

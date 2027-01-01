@@ -1,4 +1,4 @@
-// view 门禁：mjs_view 的读取结果与裸 simdjson 逐项一致
+// view 门禁：mjs::view 的读取结果与裸 yyjson 逐项一致
 // 覆盖：dump 往返、路径查找、缺失键语义、类型分派、数组/对象遍历、UTF-8 与转义
 #include "../minijson.h"
 
@@ -7,7 +7,6 @@
 #include <string>
 #include <vector>
 
-using namespace simdjson;
 
 static std::string slurp(const char* p) {
   FILE* f = fopen(p, "rb");
@@ -23,7 +22,7 @@ static void expect(bool cond, const char* what, const char* file) {
   if (!cond) { printf("  FAIL %s: %s\n", file, what); ++fails; }
 }
 
-static void bare_serialize(dom::element e, std::string& o);
+static void bare_serialize(yyjson_val* v, std::string& o);
 
 static void bare_ser_str(std::string& o, std::string_view s) {
   o.push_back('"');
@@ -42,29 +41,47 @@ static void bare_ser_str(std::string& o, std::string_view s) {
   o.push_back('"');
 }
 
-static void bare_serialize(dom::element e, std::string& o) {
-  switch (e.type()) {
-    case dom::element_type::NULL_VALUE: o += "null"; return;
-    case dom::element_type::BOOL: { bool b; e.get_bool().get(b); o += b ? "true" : "false"; return; }
-    case dom::element_type::INT64: { int64_t v; e.get_int64().get(v); o += std::to_string(v); return; }
-    case dom::element_type::UINT64: { uint64_t v; e.get_uint64().get(v); o += std::to_string(v); return; }
-    case dom::element_type::DOUBLE: { double v; e.get_double().get(v); o += std::to_string(v); return; }
-    case dom::element_type::STRING: { std::string_view s; e.get_string().get(s); bare_ser_str(o, s); return; }
-    case dom::element_type::ARRAY: {
-      dom::array a; e.get_array().get(a);
-      o.push_back('['); bool first = true;
-      for (auto x : a) { if (!first) o.push_back(','); first = false; bare_serialize(x, o); }
-      o.push_back(']'); return;
-    }
-    case dom::element_type::OBJECT: {
-      dom::object ob; e.get_object().get(ob);
-      o.push_back('{'); bool first = true;
-      for (auto kv : ob) {
-        if (!first) o.push_back(','); first = false;
-        bare_ser_str(o, kv.key); o.push_back(':');
-        bare_serialize(kv.value, o);
+// 金标准：直接在裸内核的值上递归，不经过本库任何代码
+static void bare_serialize(yyjson_val* v, std::string& o) {
+  if (!v) { o += "null"; return; }
+  switch (yyjson_get_type(v)) {
+    case YYJSON_TYPE_NULL: o += "null"; return;
+    case YYJSON_TYPE_BOOL: o += yyjson_get_bool(v) ? "true" : "false"; return;
+    case YYJSON_TYPE_NUM:
+      switch (yyjson_get_subtype(v)) {
+        case YYJSON_SUBTYPE_UINT: o += std::to_string(yyjson_get_uint(v)); return;
+        case YYJSON_SUBTYPE_SINT: o += std::to_string(yyjson_get_sint(v)); return;
+        default: o += std::to_string(yyjson_get_real(v)); return;
       }
-      o.push_back('}'); return;
+    case YYJSON_TYPE_STR:
+      bare_ser_str(o, std::string_view(yyjson_get_str(v), yyjson_get_len(v)));
+      return;
+    case YYJSON_TYPE_ARR: {
+      o.push_back('[');
+      bool first = true;
+      const size_t n = yyjson_arr_size(v);
+      for (size_t i = 0; i < n; ++i) {
+        if (!first) o.push_back(',');
+        first = false;
+        bare_serialize(yyjson_arr_get(v, i), o);
+      }
+      o.push_back(']');
+      return;
+    }
+    case YYJSON_TYPE_OBJ: {
+      o.push_back('{');
+      bool first = true;
+      yyjson_obj_iter it = yyjson_obj_iter_with(v);
+      yyjson_val* k = nullptr;
+      while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
+        if (!first) o.push_back(',');
+        first = false;
+        bare_ser_str(o, std::string_view(yyjson_get_str(k), yyjson_get_len(k)));
+        o.push_back(':');
+        bare_serialize(yyjson_obj_iter_get_val(k), o);
+      }
+      o.push_back('}');
+      return;
     }
     default: o += "null"; return;
   }
@@ -110,17 +127,15 @@ static void check_file(const char* path) {
   std::string s = slurp(path);
   if (s.empty()) return;
   // 裸版
-  padded_string pad(s);
-  dom::parser parser;
-  dom::element be;
-  if (parser.parse(pad).get(be) != SUCCESS) {
+  yyjson_doc* raw = yyjson_read(s.data(), s.size(), 0);
+  if (!raw) {
     // 非法 JSON：只要求 view 侧同样拒绝
     auto d = mjs::doc::parse(s);
     expect(!d.valid(), "invalid json must be rejected", path);
     return;
   }
   std::string gold;
-  bare_serialize(be, gold);
+  bare_serialize(yyjson_doc_get_root(raw), gold);
 
   // view 版
   auto d = mjs::doc::parse(s);
@@ -128,7 +143,7 @@ static void check_file(const char* path) {
   if (!d.valid()) return;
   std::string got;
   canon(d.root(), got);
-  expect(gold == got, "full-tree dump must match bare simdjson", path);
+  expect(gold == got, "full-tree dump must match bare yyjson", path);
   if (gold != got) {
     printf("    gold size=%zu got size=%zu\n", gold.size(), got.size());
     for (size_t i = 0; i < gold.size() && i < got.size(); ++i) {
@@ -141,13 +156,13 @@ static void check_file(const char* path) {
   }
 
   // size 一致性
-  if (be.type() == dom::element_type::OBJECT) {
-    dom::object ob; be.get_object().get(ob);
-    expect(d.size() == ob.size(), "object size matches", path);
-  } else if (be.type() == dom::element_type::ARRAY) {
-    dom::array ar; be.get_array().get(ar);
-    expect(d.size() == ar.size(), "array size matches", path);
+  yyjson_val* be = yyjson_doc_get_root(raw);
+  if (yyjson_is_obj(be)) {
+    expect(d.size() == yyjson_obj_size(be), "object size matches", path);
+  } else if (yyjson_is_arr(be)) {
+    expect(d.size() == yyjson_arr_size(be), "array size matches", path);
   }
+  yyjson_doc_free(raw);
 
   // 缺失键：不抛、返回默认、contains 为假
   expect(!d["__definitely_missing__"].valid(), "missing key -> invalid view", path);

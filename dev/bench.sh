@@ -21,19 +21,20 @@ if [ ! -f "$R/data/twitter.json" ]; then
   python3 "$R/dev/gen_data.py" > "$OUT/gen.log" 2>&1 || { tail -5 "$OUT/gen.log"; exit 1; }
 fi
 
-INC="-I$R -I$SIMD"
+INC="-I$R -I$SIMD -I$R/third_party/yyjson"
 EXTRA=""
 if [ -n "${NLOHMANN_INC:-}" ]; then
   INC="$INC -I$NLOHMANN_INC"
 else
   echo "    提示：未设置 NLOHMANN_INC，nlohmann 列将为空"
 fi
+YYJSON_INC="${YYJSON_INC:-$R/third_party/yyjson}"   # 内核随仓库自带
 if [ -n "${YYJSON_INC:-}" ]; then
   INC="$INC -I$YYJSON_INC"
   $CC -O3 $NATIVE -c "$YYJSON_INC/yyjson.c" -o "$OUT/yyjson.o" || exit 1
   EXTRA="$OUT/yyjson.o"
 else
-  echo "    提示：未设置 YYJSON_INC，yyjson 列将为空"
+  echo "    提示：third_party/yyjson 缺失，yyjson 列将为空"
 fi
 if [ -n "${RAPIDJSON_INC:-}" ]; then
   INC="$INC -I$RAPIDJSON_INC"

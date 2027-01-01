@@ -307,7 +307,7 @@ int main() {
   ec = mjs::err::ok;
   ck(!reuse.reload("{oops", ec) && ec == mjs::err::bad_syntax && reuse["k"].as<int64_t>() == 1, "value::reload 失败时内容不变");
 
-  mjs::doc adopted = mjs::doc::adopt(simdjson::padded_string(std::string_view(R"({"k":7})")));
+  mjs::doc adopted = mjs::doc::adopt(std::string(R"({"k":7})"));
   ck(adopted.valid() && adopted["k"].as<int64_t>() == 7 && adopted.source().size() == 7, "doc::adopt 接管缓冲（doc 独有：只有它持有缓冲）");
   mjs::doc reused;
   ck(reused.reload(R"({"k":1})") && reused["k"].as<int64_t>() == 1, "doc::reload 复用 parser");
@@ -346,7 +346,7 @@ int main() {
   }
 
   // ---- 13. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.5.5") == 0, "版本 1.5.5");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

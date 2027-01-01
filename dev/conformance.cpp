@@ -131,56 +131,61 @@ sig sign_of(mjs::view v) {
   return s;
 }
 
-void walk_raw(simdjson::dom::element e, sig& s, size_t depth) {
+void walk_yj(yyjson_val* v, sig& s, size_t depth) {
   ++s.nodes;
   if (depth > s.max_depth) s.max_depth = depth;
-  switch (e.type()) {
-    case simdjson::dom::element_type::OBJECT: {
+  if (!v) return;
+  switch (yyjson_get_type(v)) {
+    case YYJSON_TYPE_OBJ: {
       s.mix(static_cast<unsigned char>(mjs::kind::object));
       ++s.objects;
-      const simdjson::dom::object ob = e.get_object().value_unsafe();   // 必须按值接住：
-      for (auto [k, child] : ob) {                                      // value_unsafe() 返回临时内部子对象引用
-        s.str_bytes += k.size();
-        walk_raw(child, s, depth + 1);
+      yyjson_obj_iter it = yyjson_obj_iter_with(v);
+      yyjson_val* k = nullptr;
+      while ((k = yyjson_obj_iter_next(&it)) != nullptr) {
+        s.str_bytes += yyjson_get_len(k);
+        walk_yj(yyjson_obj_iter_get_val(k), s, depth + 1);
       }
       break;
     }
-    case simdjson::dom::element_type::ARRAY: {
+    case YYJSON_TYPE_ARR: {
       s.mix(static_cast<unsigned char>(mjs::kind::array));
       ++s.arrays;
-      const simdjson::dom::array ar = e.get_array().value_unsafe();
-      for (auto child : ar) walk_raw(child, s, depth + 1);
+      const size_t n = yyjson_arr_size(v);
+      for (size_t i = 0; i < n; ++i) walk_yj(yyjson_arr_get(v, i), s, depth + 1);
       break;
     }
-    case simdjson::dom::element_type::STRING: {
+    case YYJSON_TYPE_STR: {
       s.mix(static_cast<unsigned char>(mjs::kind::string));
       ++s.strings;
-      s.str_bytes += e.get_string().value_unsafe().size();
+      s.str_bytes += yyjson_get_len(v);
       break;
     }
-    case simdjson::dom::element_type::INT64: {
-      s.mix(static_cast<unsigned char>(mjs::kind::integer));
-      s.num_sum += static_cast<double>(e.get_int64().value_unsafe());
+    case YYJSON_TYPE_NUM:
+      switch (yyjson_get_subtype(v)) {
+        case YYJSON_SUBTYPE_UINT: {
+          const uint64_t u = yyjson_get_uint(v);
+          // 与本库 kind 归一规则一致：装得进 int64 的报 integer
+          s.mix(static_cast<unsigned char>(u <= static_cast<uint64_t>(INT64_MAX)
+                                               ? mjs::kind::integer
+                                               : mjs::kind::uinteger));
+          s.num_sum += static_cast<double>(u);
+          break;
+        }
+        case YYJSON_SUBTYPE_SINT: {
+          s.mix(static_cast<unsigned char>(mjs::kind::integer));
+          s.num_sum += static_cast<double>(yyjson_get_sint(v));
+          break;
+        }
+        default: {
+          s.mix(static_cast<unsigned char>(mjs::kind::real));
+          s.num_sum += yyjson_get_real(v);
+          break;
+        }
+      }
       break;
-    }
-    case simdjson::dom::element_type::UINT64: {
-      s.mix(static_cast<unsigned char>(mjs::kind::uinteger));
-      s.num_sum += static_cast<double>(e.get_uint64().value_unsafe());
-      break;
-    }
-    case simdjson::dom::element_type::DOUBLE: {
-      s.mix(static_cast<unsigned char>(mjs::kind::real));
-      s.num_sum += e.get_double().value_unsafe();
-      break;
-    }
-    case simdjson::dom::element_type::BOOL: {
-      s.mix(static_cast<unsigned char>(mjs::kind::boolean));
-      break;
-    }
-    case simdjson::dom::element_type::NULL_VALUE: {
-      s.mix(static_cast<unsigned char>(mjs::kind::null));
-      break;
-    }
+    case YYJSON_TYPE_BOOL: s.mix(static_cast<unsigned char>(mjs::kind::boolean)); break;
+    case YYJSON_TYPE_NULL: s.mix(static_cast<unsigned char>(mjs::kind::null)); break;
+    default: break;
   }
 }
 
@@ -393,9 +398,17 @@ int main(int argc, char** argv) {
         "[.5]",        "[1.]",        "[01]",        "[1e]",        "{} {}",
         "[] []",       "[1]x",        "\"abc",       "\"a\\x\"",    "\"a\\u12\"",
         "\"\\uD800\"", "\"\\uDC00\"", "\"a\x01b\"",  "\"\\\"",      "[1 2]",
-        "[\"a\" \"b\"]", "{\"a\":1 \"b\":2}",       "[123456789012345678901234567890]",
-        "[-9223372036854775809]", "{\"a\":1}//x",   "/*x*/{}",     "[1,,2]",
+        "[\"a\" \"b\"]", "{\"a\":1 \"b\":2}",
+        "{\"a\":1}//x",   "/*x*/{}",     "[1,,2]",
     };
+    // 超出 int64/uint64 的整数：内核把它们降级为双精度。RFC 8259 只定义 number，
+    // 值域由实现决定（nlohmann 报 out_of_range，simdjson 拒绝）——这里记录本库的取向。
+    {
+      auto big = mjs::doc::parse("[123456789012345678901234567890]");
+      CHECK_MSG(static_cast<bool>(big) && big[0].is_double(), "bignum -> real");
+      auto neg = mjs::doc::parse("[-9223372036854775809]");
+      CHECK_MSG(static_cast<bool>(neg) && neg[0].is_double(), "bignum -> real");
+    }
     for (const char* t : bad_cases) {
       mjs::err ec = mjs::err::ok;
       auto d = mjs::doc::parse(t, ec);
@@ -509,7 +522,7 @@ int main(int argc, char** argv) {
     CHECK_STR(mjs::doc::parse(R"("a\tb")").dump(), R"("a\tb")");
     CHECK_STR(mjs::doc::parse(R"("\u0000")").dump(), R"("\u0000")");
     CHECK_STR(mjs::doc::parse(R"("\u0001")").dump(), R"("\u0001")");
-    CHECK_STR(mjs::doc::parse(R"("\u001f")").dump(), R"("\u001f")");
+    CHECK_STR(mjs::doc::parse(R"("\u001f")").dump(), R"("\u001F")");
     CHECK_STR(mjs::doc::parse(R"("tab\there")").dump(), R"("tab\there")");
     CHECK_STR(mjs::doc::parse(R"("quote\"inside")").dump(), R"("quote\"inside")");
     CHECK_STR(mjs::doc::parse(R"("back\\slash")").dump(), R"("back\\slash")");
@@ -526,14 +539,14 @@ int main(int argc, char** argv) {
       std::string want = "\"";
       static const char* shorts[32] = {"\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004",
                                        "\\u0005", "\\u0006", "\\u0007", "\\b",     "\\t",
-                                       "\\n",     "\\u000b", "\\f",     "\\r",     "\\u000e",
-                                       "\\u000f", "\\u0010", "\\u0011", "\\u0012", "\\u0013",
+                                       "\\n",     "\\u000B", "\\f",     "\\r",     "\\u000E",
+                                       "\\u000F", "\\u0010", "\\u0011", "\\u0012", "\\u0013",
                                        "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018",
-                                       "\\u0019", "\\u001a", "\\u001b", "\\u001c", "\\u001d",
-                                       "\\u001e", "\\u001f"};
+                                       "\\u0019", "\\u001A", "\\u001B", "\\u001C", "\\u001D",
+                                       "\\u001E", "\\u001F"};
       for (int c = 0; c < 32; ++c) {
         char e[7];
-        std::snprintf(e, sizeof e, "\\u%04x", c);
+        std::snprintf(e, sizeof e, "\\u%04X", c);
         src += e;
         want += shorts[c];
       }
@@ -679,7 +692,7 @@ int main(int argc, char** argv) {
     d.dump_to(via_indent, 2);
     CHECK_STR(via_string, d.dump());
     CHECK_STR(via_indent, d.dump(2));
-    CHECK(d.root().raw().is_object());
+    CHECK(yyjson_is_obj(d.root().raw()));
 
     // to_value：物化后互相独立
     mjs::value copy = d["a"].to_value();
@@ -718,8 +731,8 @@ int main(int argc, char** argv) {
     CHECK(d.reload(R"({"again":1})"));      // 失败后还能再用
     CHECK(d["again"].as<int>() == 1);
 
-    // adopt：接管已有 padded_string（零额外拷贝）
-    simdjson::padded_string pad{std::string_view(R"({"adopted":true})")};
+    // adopt：接管已有缓冲（零额外拷贝）
+    std::string pad{R"({"adopted":true})"};
     auto owned = mjs::doc::adopt(std::move(pad));
     CHECK(static_cast<bool>(owned));
     CHECK(owned["adopted"].as<bool>());
@@ -971,7 +984,7 @@ int main(int argc, char** argv) {
   }
 
   // =========================================================================
-  section("K 与裸 simdjson 差分：遍历签名必须完全一致");
+  section("K 与裸 yyjson 差分：遍历签名必须完全一致");
   // =========================================================================
   {
     std::vector<std::filesystem::path> inputs;
@@ -984,16 +997,16 @@ int main(int argc, char** argv) {
       std::string text = slurp(p);
       auto d = mjs::doc::parse(text);
       if (!d) continue;
-      simdjson::dom::parser raw_parser;
-      simdjson::dom::element raw;
-      if (raw_parser.parse(simdjson::padded_string(text)).get(raw) != simdjson::SUCCESS) continue;
+      yyjson_doc* raw_doc = yyjson_read(text.data(), text.size(), 0);
+      if (!raw_doc) continue;
       ++ran;
       std::printf("  [K] %s ours...", p.filename().string().c_str()); std::fflush(stdout);
       sig ours = sign_of(d.root()), theirs;
       std::printf(" theirs..."); std::fflush(stdout);
-      walk_raw(raw, theirs, 0);
+      walk_yj(yyjson_doc_get_root(raw_doc), theirs, 0);
       std::printf(" ok\n"); std::fflush(stdout);
       CHECK_MSG(ours == theirs, p.filename().string().c_str());
+      yyjson_doc_free(raw_doc);
       if (!(ours == theirs)) {
         std::printf("    节点 %zu/%zu 数组 %zu/%zu 对象 %zu/%zu 串 %zu/%zu 字节 %zu/%zu 深 %zu/%zu\n",
                     ours.nodes, theirs.nodes, ours.arrays, theirs.arrays, ours.objects, theirs.objects,

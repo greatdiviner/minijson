@@ -2,15 +2,18 @@
 # minijson 门禁：所有断言都必须通过，末行打印「全部门禁通过」
 set -u
 R="$(cd "$(dirname "$0")/.." && pwd)"
-SIMD="$R/third_party/simdjson"
+YY="$R/third_party/yyjson"
+CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
 # 架构相关优化开关：x86 用 -march=native，arm64 用 -mcpu=native（clang/gcc 都不接受前者的 arm 形式）
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then NATIVE="-mcpu=native"; else NATIVE="-march=native"; fi
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
-COMMON="-std=c++20 $NATIVE -I$R -I$SIMD -Wno-unused-result"
+COMMON="-std=c++20 $NATIVE -I$R -I$YY -Wno-unused-result"
 OUT="${TMPDIR:-/tmp}/mjgate"
 mkdir -p "$OUT"
+# 内核（C 源码）先编成 .o，C++ 侧只吃头：yyjson.c 用 C 编译器编，不能用 g++
+$CC -O2 $NATIVE -c "$YY/yyjson.c" -o "$OUT/yyjson.o" || { echo "    内核编译失败"; exit 1; }
 fail=0
 step() { printf '%-46s' "$1"; }
 ok()   { echo "通过"; }
@@ -38,14 +41,14 @@ if $CXX $COMMON -Wall -Wextra -Wpedantic -fsyntax-only "$OUT/self.cpp" 2> "$OUT/
 step "3  -fno-exceptions -fno-rtti 可编译"
 if $CXX $COMMON -fno-exceptions -fno-rtti -fsyntax-only "$OUT/self.cpp" 2> "$OUT/noexc.log"; then ok; else bad; sed -n '1,8p' "$OUT/noexc.log"; fi
 
-# 4. 只读层：整树 dump 与裸 simdjson 逐字节比对 + 语义断言
+# 4. 只读层：整树 dump 与裸 yyjson 逐字节比对 + 语义断言
 step "4  view_gate（只读层）"
-if $CXX $COMMON -O2 -o "$OUT/view_gate" "$R/dev/view_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/vg.log" &&
+if $CXX $COMMON -O2 -o "$OUT/view_gate" "$R/dev/view_gate.cpp" "$OUT/yyjson.o" 2> "$OUT/vg.log" &&
    ( cd "$R" && "$OUT/view_gate" data/twitter.json data/esc.json data/s32.json data/tw_indent.json data/nums.json > "$OUT/vg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/vg.out" 2>/dev/null; sed -n '1,10p' "$OUT/vg.log"; fi
 
 # 5. 可写层：往返、修改、转换、边界
 step "5  value_gate（可写层）"
-if $CXX $COMMON -O2 -o "$OUT/value_gate" "$R/dev/value_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/jg.log" &&
+if $CXX $COMMON -O2 -o "$OUT/value_gate" "$R/dev/value_gate.cpp" "$OUT/yyjson.o" 2> "$OUT/jg.log" &&
    ( cd "$R" && "$OUT/value_gate" > "$OUT/jg.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/jg.out" 2>/dev/null; sed -n '1,10p' "$OUT/jg.log"; fi
 
 # 6. 单头体检：本项目只暴露一个头
@@ -53,13 +56,13 @@ step "6  只有一个公开头文件"
 n=$(find "$R" -maxdepth 1 -name '*.h' | wc -l)
 if [ "$n" -eq 1 ] && [ -f "$R/minijson.h" ]; then ok; else bad; echo "    $R 下发现 $n 个头文件"; fi
 
-# 7. 依赖声明：头里对 simdjson 的依赖是显式的
-step "7  显式依赖 simdjson"
-if grep -q '#include "simdjson.h"' "$R/minijson.h"; then ok; else bad; fi
+# 7. 依赖声明：头里对内核的依赖是显式的
+step "7  显式依赖 yyjson"
+if grep -q '#include "yyjson.h"' "$R/minijson.h"; then ok; else bad; fi
 
 # 8. 命名契约：同名同义、一个意图一种拼写（find/find_path、size、is_*、as<T>、get(key,ec)…）
 step "8  api_gate（命名契约）"
-if $CXX $COMMON -O1 -o "$OUT/api_gate" "$R/dev/api_gate.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/ag.log" &&
+if $CXX $COMMON -O1 -o "$OUT/api_gate" "$R/dev/api_gate.cpp" "$OUT/yyjson.o" 2> "$OUT/ag.log" &&
    "$OUT/api_gate" > "$OUT/ag.out" 2>&1; then ok; else bad; tail -20 "$OUT/ag.out" 2>/dev/null; sed -n '1,10p' "$OUT/ag.log"; fi
 
 # 9. CMake 入口：配置必须成功，解析出的版本必须与头里的版本一致
@@ -87,12 +90,12 @@ fi
 step "10 conformance（全面正确性）"
 nl_inc=""
 [ -n "${NLOHMANN_INC:-}" ] && nl_inc="-I$NLOHMANN_INC"
-if $CXX $COMMON -O2 $nl_inc -o "$OUT/conformance" "$R/dev/conformance.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/cf.log" &&
+if $CXX $COMMON -O2 $nl_inc -o "$OUT/conformance" "$R/dev/conformance.cpp" "$OUT/yyjson.o" 2> "$OUT/cf.log" &&
    ( cd "$R" && "$OUT/conformance" > "$OUT/cf.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/cf.out" 2>/dev/null; sed -n '1,10p' "$OUT/cf.log"; fi
 
 # 11. 并发契约：同一个 doc 跨线程并发 dump 不得有 data race（TSan），且结果与单线程一致
 step "11 并发契约（TSan）"
-if $CXX $COMMON -O1 -g -fno-omit-frame-pointer -fsanitize=thread -o "$OUT/tsan" "$R/dev/tsan.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/tsanbuild.log" &&
+if $CXX $COMMON -O1 -g -fno-omit-frame-pointer -fsanitize=thread -o "$OUT/tsan" "$R/dev/tsan.cpp" "$OUT/yyjson.o" 2> "$OUT/tsanbuild.log" &&
    ( TSAN_OPTIONS=halt_on_error=1 "$OUT/tsan" > "$OUT/tsan.out" 2>&1 ); then ok; else bad; tail -15 "$OUT/tsan.out" 2>/dev/null; sed -n '1,8p' "$OUT/tsanbuild.log"; fi
 
 echo

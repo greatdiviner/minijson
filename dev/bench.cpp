@@ -11,6 +11,7 @@
 //   用来隔离「封装层自身开销」——它不是库能力，只是把 minijson 的实现砍到最朴素样子。
 //   库自带的相关能力只有 minify()（仅去空白、只能产紧凑输出），单独作为参考值打印。
 #include "minijson.h"
+#include "simdjson.h"   // 只为本文件的对比列（minijson 本身不再依赖 simdjson）
 #if __has_include(<nlohmann/json.hpp>)
 #include <nlohmann/json.hpp>
 #define MJ_HAVE_NLOHMANN 1

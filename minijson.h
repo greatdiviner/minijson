@@ -1,9 +1,9 @@
 // minijson.h —— 单头 JSON 库
 //
 // 两层能力，一个头文件：
-//   1) 只读视图 doc/view/path —— 解析与遍历全部交给内置的 simdjson 内核，
+//   1) 只读视图 doc/view/path —— 解析与遍历全部交给内置的 yyjson 内核，
 //      本层只做接口转换：所有转发 inline、无虚函数、不抛异常、不额外构造
-//      std::string，输入缓冲只拷贝一次并由 doc 持有，因此与裸 simdjson 等价。
+//      std::string；根序列化直接调内核写器，因此与裸 yyjson 等价。
 //   2) 可写值 value —— 内置可变 JSON 树，构造、修改、序列化、流式 IO。
 //      只在需要改动时才把视图转成 value（to_value()），读多写少时不必付费。
 //
@@ -18,13 +18,13 @@
 //   - 路径 a.b[2].c 可编译成 path 复用，一律走 find_path() / get_path(p, ec)，绝不嗅探：
 //     键名里带点（"a.b"、"example.com"）太常见，靠嗅探决定语义会静默取到别的值。
 //
-// 依赖 third_party/simdjson（Apache-2.0）。simdjson.cpp 必须与本头一起编译。
+// 依赖 yyjson（MIT）。yyjson.c 必须与本头一起编译。
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-#define MINIJSON_VERSION_MAJOR 1
-#define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 5
+#define MINIJSON_VERSION_MAJOR 2
+#define MINIJSON_VERSION_MINOR 0
+#define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -52,7 +52,7 @@
 #include <immintrin.h>
 #endif
 
-#include "simdjson.h"
+#include "yyjson.h"
 
 // ---- 编译器适配：只在这里出现编译器名字，其余代码不认编译器 ----
 // MSVC 没有 __attribute__ / __builtin_ctz，这两处是它唯一编不过的原因。
@@ -119,9 +119,8 @@ class value;
 namespace detail {
 
 // 序列化统一入口（实现见文件后半段）：源码区间用于判定"这个串需不需要转义"
-inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve, bool no_esc,
-                           const char* src_lo, const char* src_hi);
-
+// 整篇交给内核写器（定义见文件后半段）：内核一次分配出完整输出
+inline std::string write_root(yyjson_doc* d, yyjson_write_flag flags);
 // 序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
 // 逐字节分类表：1 = 需要转义（'"'、'\\'、<0x20）。标量兜底路径一次表查顶掉三次比较，
 // 转义密集语料里这段标量走位是主要成本（esc：−5%）。
@@ -331,7 +330,9 @@ inline void put_verbatim(outbuf& o, const char* d, size_t n) {
   o.advance(n + 2);
 }
 
-inline constexpr char k_hexd[] = "0123456789abcdef";
+// 与内核写器逐字节对齐：它输出大写十六进制（\u001F），本库跟随，
+// 否则同一篇文档经 doc 与 value 两条写路径会得到不同字节。
+inline constexpr char k_hexd[] = "0123456789ABCDEF";
 inline const char* hex_digits() { return k_hexd; }
 
 // 8 字节 SWAR：一次判 8 个字节里有没有 '"'、'\\'、<0x20。
@@ -623,83 +624,113 @@ inline const char* kind_name(kind k) {
   }
 }
 
+
 class view {
  private:
-  // 遍历范围的四个类型一律内部化：外部只需要 range-for，用 auto 接住即可，
-  // 没有理由让调用方命名它们。名字与 value 侧同名（elements_t / items_t），
-  // 但两侧互不共享 —— 一个是零拷贝内核迭代器，一个是连续容器指针。
+  // 遍历范围的四个类型一律内部化：外部只需要 range-for，用 auto 接住即可。
+  // 数组迭代按下标走（yyjson 的元素是指针数组，取第 i 个是 O(1)，不做线性查找）。
+  // 数组遍历必须走内核的迭代器（指针步进），不能按下标反复取：
+  // 内核的 yyjson_arr_get() 是从头走的线性查找，按下标遍历整棵树会退成 O(n²)
+  // ——在 nums 上实测 890ms vs 2.6ms，差三个数量级。下标访问仍留给 operator[](i)。
   struct elements_t {
-    class iter_t {
-     public:
-      iter_t() = default;   // 空哨兵：无效范围上 begin()==end()，不触碰 a_
-      explicit iter_t(simdjson::dom::array::iterator it) : it_(it), live_(true) {}
-      view operator*() const { return view(*it_); }
-      iter_t& operator++() { ++it_; return *this; }
-      bool operator!=(const iter_t& o) const {
-        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
-      }
-     private:
-      simdjson::dom::array::iterator it_{};
-      bool live_ = false;
+    struct it {
+      yyjson_arr_iter iter_{};
+      yyjson_val* cur_ = nullptr;
+      yyjson_doc* d_ = nullptr;
+      view operator*() const { return view(cur_, d_); }
+      it& operator++() { cur_ = yyjson_arr_iter_next(&iter_); return *this; }
+      bool operator!=(const it& o) const { return (cur_ != nullptr) != (o.cur_ != nullptr); }
     };
-    iter_t begin() const { return ok_ ? iter_t(a_.begin()) : iter_t{}; }
-    iter_t end() const { return ok_ ? iter_t(a_.end()) : iter_t{}; }
+    it begin() const {
+      if (!ok_) return it{};
+      it r;
+      r.iter_ = yyjson_arr_iter_with(a_);
+      r.d_ = d_;
+      r.cur_ = yyjson_arr_iter_next(&r.iter_);
+      return r;
+    }
+    it end() const { return it{}; }
     bool valid() const { return ok_; }
-    size_t size() const { return ok_ ? a_.size() : 0; }
-    bool empty() const { return size() == 0; }
-    simdjson::dom::array a_{};
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    yyjson_val* a_ = nullptr;
+    size_t n_ = 0;
+    yyjson_doc* d_ = nullptr;
     bool ok_ = false;
   };
   struct items_t {
-    class iter_t {
-     public:
-      iter_t() = default;
-      explicit iter_t(simdjson::dom::object::iterator it) : it_(it), live_(true) {}
+    // 对象在 yyjson 里是 [key, value, key, value, ...] 连续存放，next() 返回 key，
+    // value 用 yyjson_obj_iter_get_val() 取（不自己做 key+1 的指针算术）。
+    struct it {
+      yyjson_obj_iter iter_{};
+      yyjson_val* key_ = nullptr;
+      yyjson_doc* d_ = nullptr;
       std::pair<std::string_view, view> operator*() const {
-        const auto kv = *it_;
-        return {kv.key, view(kv.value)};
+        return {std::string_view(yyjson_get_str(key_), yyjson_get_len(key_)),
+                view(yyjson_obj_iter_get_val(key_), d_)};
       }
-      iter_t& operator++() { ++it_; return *this; }
-      bool operator!=(const iter_t& o) const {
-        return live_ ? (o.live_ ? it_ != o.it_ : true) : false;
-      }
-     private:
-      simdjson::dom::object::iterator it_{};
-      bool live_ = false;
+      it& operator++() { key_ = yyjson_obj_iter_next(&iter_); return *this; }
+      bool operator!=(const it& o) const { return (key_ != nullptr) != (o.key_ != nullptr); }
     };
-    iter_t begin() const { return ok_ ? iter_t(o_.begin()) : iter_t{}; }
-    iter_t end() const { return ok_ ? iter_t(o_.end()) : iter_t{}; }
+    it begin() const {
+      if (!ok_) return it{};
+      it r;
+      r.iter_ = yyjson_obj_iter_with(o_);
+      r.d_ = d_;
+      r.key_ = yyjson_obj_iter_next(&r.iter_);
+      return r;
+    }
+    it end() const { return it{}; }
     bool valid() const { return ok_; }
-    size_t size() const { return ok_ ? o_.size() : 0; }
-    bool empty() const { return size() == 0; }
-    simdjson::dom::object o_{};
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    yyjson_val* o_ = nullptr;
+    size_t n_ = 0;
+    yyjson_doc* d_ = nullptr;
     bool ok_ = false;
   };
 
  public:
   view() = default;
-  explicit view(simdjson::dom::element e) : e_(e) {}
+  // 两个指针：值本身 + 它所属的文档。文档指针只用于两件事——判断"这是不是根"
+  // （根可以整篇交给内核自己的写器），以及把子视图继续传出去。
+  view(yyjson_val* v, yyjson_doc* d) : v_(v), d_(d) {}
 
-  // 16 字节句柄：只用 element 表达，无效 == 默认构造（tape 索引 0；真实元素从 1 开始），
-  // 于是 view 变成两个寄存器就能传的值，递归遍历不必往栈上写 24 字节。
-  bool valid() const { return !(e_ == simdjson::dom::element{}); }
+  bool valid() const { return v_ != nullptr; }
   explicit operator bool() const { return valid(); }
 
   // ---- 类型 ----
+  // 内核用 tag 的 3 个低位区分 null / bool / num / str / arr / obj，num 再按 subtype
+  // 分有符号 / 无符号 / 浮点 —— 正好对上本库的 kind，一次 switch 到底。
   kind type() const {
-    return valid() ? static_cast<kind>(e_.type()) : kind::invalid;
+    if (!v_) return kind::invalid;
+    switch (yyjson_get_type(v_)) {
+      case YYJSON_TYPE_NULL: return kind::null;
+      case YYJSON_TYPE_BOOL: return kind::boolean;
+      case YYJSON_TYPE_NUM:
+        switch (yyjson_get_subtype(v_)) {
+          // 内核把非负整数一律存成 UINT；本库的 kind 沿用 1.x 的语义——装得进 int64
+          // 的报 integer，装不下的才报 uinteger。否则 3 与 -3 会落到两个不同的 kind 上，
+          // 且 value 层（自有解析器）与 doc/view 层会对同一个数字给出不同答案。
+          case YYJSON_SUBTYPE_UINT:
+            return yyjson_get_uint(v_) <= static_cast<uint64_t>(INT64_MAX) ? kind::integer
+                                                                         : kind::uinteger;
+          case YYJSON_SUBTYPE_SINT: return kind::integer;
+          default: return kind::real;
+        }
+      case YYJSON_TYPE_STR: return kind::string;
+      case YYJSON_TYPE_ARR: return kind::array;
+      case YYJSON_TYPE_OBJ: return kind::object;
+      default: return kind::invalid;   // raw（非标准数字如 NaN）：本库不表示
+    }
   }
   bool is_null() const { return valid() && type() == kind::null; }
   bool is_bool() const { return valid() && type() == kind::boolean; }
   bool is_number() const {
     if (!valid()) return false;
     const auto t = type();
-    return t == kind::integer || t == kind::uinteger ||
-           t == kind::real;
+    return t == kind::integer || t == kind::uinteger || t == kind::real;
   }
-  // 判定跟着存储种类走：is_int / is_uint / is_double 各自只对应一个 kind 枚举值，
-  // 与 kind::integer / kind::uinteger / kind::real 一一对得上（value 侧同义）。
-  // "是不是数值" 由 is_number() 回答；取值时 as<T> 跨这三种转换（判定从严、取值放宽）。
   bool is_int() const { return valid() && type() == kind::integer; }
   bool is_uint() const { return valid() && type() == kind::uinteger; }
   bool is_double() const { return valid() && type() == kind::real; }
@@ -710,59 +741,43 @@ class view {
 
   // ---- 访问（缺失 -> 无效视图，不抛、不创建） ----
   view operator[](std::string_view key) const {
-    if (!valid()) return view{};
-    simdjson::dom::element r;
-    if (e_.at_key(key).get(r) != simdjson::SUCCESS) return view{};
-    return view(r);
+    if (!v_) return view{};
+    return view(yyjson_obj_getn(v_, key.data(), key.size()), d_);
   }
   view operator[](size_t i) const {
-    if (!valid()) return view{};
-    simdjson::dom::element r;
-    if (e_.at(i).get(r) != simdjson::SUCCESS) return view{};
-    return view(r);
+    if (!v_) return view{};
+    return view(yyjson_arr_get(v_, i), d_);
   }
   view get(std::string_view key, err& ec) const {
     if (!is_object()) { ec = err::type_mismatch; return view{}; }
-    simdjson::dom::element r;
-    if (e_.at_key(key).get(r) != simdjson::SUCCESS) { ec = err::no_such_key; return view{}; }
+    yyjson_val* r = yyjson_obj_getn(v_, key.data(), key.size());
+    if (!r) { ec = err::no_such_key; return view{}; }
     ec = err::ok;
-    return view(r);
+    return view(r, d_);
   }
   // size() 只对 array/object 有意义，字符串一律 0（长度走 sv().size()）。
-  // 同一个表达式换掉接收者（view -> value）不能给出不同答案。
   size_t size() const {
-    if (!valid()) return 0;
-    switch (type()) {
-      case kind::array: {
-        simdjson::dom::array a;
-        return e_.get_array().get(a) == simdjson::SUCCESS ? a.size() : 0;
-      }
-      case kind::object: {
-        simdjson::dom::object o;
-        return e_.get_object().get(o) == simdjson::SUCCESS ? o.size() : 0;
-      }
+    if (!v_) return 0;
+    switch (yyjson_get_type(v_)) {
+      case YYJSON_TYPE_ARR: return yyjson_arr_size(v_);
+      case YYJSON_TYPE_OBJ: return yyjson_obj_size(v_);
       default: return 0;
     }
   }
   bool empty() const { return size() == 0; }
   bool contains(std::string_view key) const {
-    if (!valid()) return false;
-    simdjson::dom::element r;
-    return e_.at_key(key).get(r) == simdjson::SUCCESS;
+    if (!v_) return false;
+    return yyjson_obj_getn(v_, key.data(), key.size()) != nullptr;
   }
 
   // ---- 取值：只有两条路，按"借 / 造"分，不按类型分 ----
-  //   sv(def)    借一个 string_view —— 不分配、指进 doc 缓冲，doc 必须活得更久；
-  //   as<T>(def) 造一个值 —— 标量、std::string、vector / map，缺省给 T{}。
-  // 没有 as_int / as_double / str 这些按类型的第二拼写：类型就是模板参数。
   std::string_view sv(std::string_view def = {}) const {
     if (type() != kind::string) return def;
-    return e_.get_string().value_unsafe();
+    return std::string_view(yyjson_get_str(v_), yyjson_get_len(v_));
   }
   template <class T>
   T as(T def = T{}) const {
     if constexpr (std::is_same_v<T, std::string>) return std::string(sv(def));
-    // string_view 一律走 sv()：它是"借"，不是"造"，进模板会让两种意图共用一个名字
     else if constexpr (std::is_same_v<T, std::string_view>) {
       static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
     }
@@ -782,16 +797,13 @@ class view {
   }
 
   // ---- 路径 ----
-  // 视图侧读键只有一条路：operator[]（它本来就不插入，没有"find 与 [] 之分"）。
-  // 路径读法：缺了给无效视图 -> find_path；缺了要给原因 -> get_path(p, ec)。
-  // find_path 绝不嗅探："看见 . 或 [ 就改当路径"会让 {"a.b":1} 静默取到别的值。
   view find_path(std::string_view p) const {
     if (!valid()) return view{};
     const path pp(p);
     return pp.valid() ? find_path(pp) : view{};
   }
   view find_path(const path& p) const {
-    if (!p.valid()) return view{};          // 写错的路径当"查不到"，与 string_view 重载一致
+    if (!p.valid()) return view{};
     view cur = *this;
     for (size_t i = 0; i < p.size() && cur.valid(); ++i) {
       const path::token& t = p[i];
@@ -799,8 +811,6 @@ class view {
     }
     return cur;
   }
-  // 带原因版：路径写错 -> bad_path；中途撞上标量 -> type_mismatch；
-  // 键不存在 -> no_such_key；下标越界 -> no_such_index。
   view get_path(std::string_view p, err& ec) const {
     if (!valid()) { ec = err::type_mismatch; return view{}; }
     const path pp(p);
@@ -829,134 +839,139 @@ class view {
   // ---- 迭代 ----
   auto elements() const {
     elements_t r;
-    if (!valid() || !is_array()) return r;
-    simdjson::dom::array a;
-    if (e_.get_array().get(a) != simdjson::SUCCESS) return r;
-    r.a_ = a;
+    if (!v_ || yyjson_get_type(v_) != YYJSON_TYPE_ARR) return r;
+    r.a_ = v_;
+    r.n_ = yyjson_arr_size(v_);
+    r.d_ = d_;
     r.ok_ = true;
     return r;
   }
-
-  // 对象遍历：for (auto [k, v] : o.items())
   auto items() const {
     items_t r;
-    if (!valid() || !is_object()) return r;
-    simdjson::dom::object o;
-    if (e_.get_object().get(o) != simdjson::SUCCESS) return r;
-    r.o_ = o;
+    if (!v_ || yyjson_get_type(v_) != YYJSON_TYPE_OBJ) return r;
+    r.o_ = v_;
+    r.n_ = yyjson_obj_size(v_);
+    r.d_ = d_;
     r.ok_ = true;
     return r;
   }
 
   // ---- 序列化 ----
   std::string dump(int indent = -1) const { return dump_reserve(indent, 8192, false); }
-  // 两种 sink：写进现成 string（最快）、或交给任意 ostream（文件 / socket 都覆盖）
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
-  // 与内核的唯一接口：热扫描时拿到底层 element 自己递归。
-  // 名字就叫 raw —— 它是逃逸口，不与 elements()（数组遍历）混。
-  simdjson::dom::element raw() const { return e_; }
+  // 与内核的唯一接口：热扫描时拿到底层值自己递归。
+  yyjson_val* raw() const { return v_; }
 
-  // 视图 -> 可写值：整棵树物化一次（唯一一条"付出分配"的路）。
-  // 作为成员而不是自由函数，是因为调用方手上只有句柄，成员能被补全提示看到。
   value to_value() const;
 
  private:
-  // reserve 是给 doc 用的内部旋钮（doc 知道输入大小，一次分配到位），不进公开签名
-  // no_esc：整篇源码无转义（由 doc 惰性判定）时跳过逐串转义扫描
   std::string dump_reserve(int indent, size_t reserve, bool no_esc = false) const;
   friend class doc;
 
-  // as<T> 的取值原语：三种数值存储互相兜底（跨类型转换放宽），判定仍由 is_* 从严
-  // 取值原语：先看 kind 再取，一次分派到底（旧写法是三次 error_code 往返）
   int64_t i64(int64_t def) const {
     switch (type()) {
-      case kind::integer: return e_.get_int64().value_unsafe();
-      case kind::uinteger: return static_cast<int64_t>(e_.get_uint64().value_unsafe());
-      case kind::real: return static_cast<int64_t>(e_.get_double().value_unsafe());
+      case kind::integer: return yyjson_get_sint(v_);
+      case kind::uinteger: return static_cast<int64_t>(yyjson_get_uint(v_));
+      case kind::real: return static_cast<int64_t>(yyjson_get_real(v_));
       default: return def;
     }
   }
   uint64_t u64(uint64_t def) const {
     switch (type()) {
-      case kind::uinteger: return e_.get_uint64().value_unsafe();
-      case kind::integer: return static_cast<uint64_t>(e_.get_int64().value_unsafe());
+      case kind::uinteger: return yyjson_get_uint(v_);
+      case kind::integer: return static_cast<uint64_t>(yyjson_get_sint(v_));
       default: return def;
     }
   }
   double dbl(double def) const {
     switch (type()) {
-      case kind::real: return e_.get_double().value_unsafe();
-      case kind::integer: return static_cast<double>(e_.get_int64().value_unsafe());
-      case kind::uinteger: return static_cast<double>(e_.get_uint64().value_unsafe());
+      case kind::real: return yyjson_get_real(v_);
+      case kind::integer: return static_cast<double>(yyjson_get_sint(v_));
+      case kind::uinteger: return static_cast<double>(yyjson_get_uint(v_));
       default: return def;
     }
   }
   bool bl(bool def) const {
-    return type() == kind::boolean ? e_.get_bool().value_unsafe() : def;
+    return type() == kind::boolean ? yyjson_get_bool(v_) : def;
   }
 
-  simdjson::dom::element e_{};
+  yyjson_val* v_ = nullptr;
+  yyjson_doc* d_ = nullptr;
 };
 
+
+// 跳过开头的 UTF-8 BOM：RFC 8259 允许忽略它，value 层一直是这么做的，
+// doc 层如果交给内核原样拒绝，同一个输入换掉接收者就会判成两种结果。
+inline bool skip_bom(const char*& p, size_t& n) {
+  if (n >= 3 && static_cast<unsigned char>(p[0]) == 0xEF &&
+      static_cast<unsigned char>(p[1]) == 0xBB && static_cast<unsigned char>(p[2]) == 0xBF) {
+    p += 3;
+    n -= 3;
+    return true;
+  }
+  return false;
+}
+
 // ============================================================================
-//  文档：持有输入缓冲与 simdjson parser
+//  文档：持有输入缓冲与解析结果
 // ============================================================================
 class doc {
  public:
   doc() = default;
-  // 移动 = 搬缓冲 + 重新解析一次。不能只搬 parser：内核把 tape 放在 parser 对象自身
-  // 的存储里（实测 element 的 tape 指针指向 parser 所在栈帧），parser 一换地址，
-  // 之前拿到的所有 element / view 立即悬垂（裸 simdjson 上同样 SEGV）。
-  // 于是这里保留"搬缓冲"的零拷贝，代价是一次 parse —— 换来移动后的 doc 完全可用。
-  doc(doc&& o) noexcept : buf_(std::move(o.buf_)), no_esc_(o.no_esc_.load(std::memory_order_relaxed)) {
-    ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
-    o.ok_ = false;
-    o.no_esc_.store(-1, std::memory_order_relaxed);
-  }
+  // 移动 = 搬 doc 指针 + 搬源缓冲。yyjson 的解析结果自带分配、与调用栈无关，
+  // 所以这里可以真正零成本移动（不再需要"搬完再解析一次"）。
+  doc(doc&& o) noexcept : d_(o.d_), src_(std::move(o.src_)) { o.d_ = nullptr; }
   doc& operator=(doc&& o) noexcept {
     if (this != &o) {
-      buf_ = std::move(o.buf_);
-      no_esc_.store(o.no_esc_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-      ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
-      o.ok_ = false;
-      o.no_esc_.store(-1, std::memory_order_relaxed);
+      yyjson_doc_free(d_);
+      d_ = o.d_;
+      src_ = std::move(o.src_);
+      o.d_ = nullptr;
     }
     return *this;
   }
   doc(const doc&) = delete;
   doc& operator=(const doc&) = delete;
+  ~doc() { yyjson_doc_free(d_); }
 
-  // 一次分配、一次拷贝，与裸 simdjson 的 padded_string 路径完全一致。
-  // 注意不要改写成 parser_.parse(ptr, len)：那条重载默认 realloc_if_needed，
-  // 会把整段输入再拷贝一次，实测慢 3.7 倍。
+  // 一次拷贝进自有缓冲，内核在它自己的一次分配里建索引。
+  // 源缓冲必须留着：source() 要能原样回放输入，且字符串在 insitu 之外的模式下
+  // 也是自持的（内核把不带转义的串原地指向它）。
   static doc parse(std::string_view s) {
-    doc d;
-    d.buf_ = simdjson::padded_string(s);
-    d.ok_ = d.parser_.parse(d.buf_).get(d.elem_) == simdjson::SUCCESS;
-    return d;
+    doc dd;
+    dd.src_.assign(s);
+    const char* p = dd.src_.data();
+    size_t n = dd.src_.size();
+    skip_bom(p, n);
+    dd.d_ = yyjson_read(p, n, 0);
+    return dd;
   }
-  // 接管一块已经建好的 padded_string（所有权转移，零额外拷贝）：
-  // 一个词说清"这块缓冲归我了"，比 parse_owned 的 owned 指向明确。
-  // 这是全库唯一在签名里出现内核类型的地方，专供 mmap / 预分配缓冲的调用方。
-  static doc adopt(simdjson::padded_string&& pad) {
-    doc d;
-    d.buf_ = std::move(pad);
-    d.ok_ = d.parser_.parse(d.buf_).get(d.elem_) == simdjson::SUCCESS;
-    return d;
+  // 接管一块已经建好的缓冲（所有权转移，零额外拷贝）
+  static doc adopt(std::string&& s) {
+    doc dd;
+    dd.src_ = std::move(s);
+    const char* p = dd.src_.data();
+    size_t n = dd.src_.size();
+    skip_bom(p, n);
+    dd.d_ = yyjson_read(p, n, 0);
+    return dd;
   }
-  // 带原因版：与 value::parse(s, ec) 同一意图（解析失败是 bad_syntax）
   static doc parse(std::string_view s, err& ec) {
     doc d = parse(s);
-    ec = d.ok_ ? err::ok : err::bad_syntax;
+    ec = d.ok() ? err::ok : err::bad_syntax;
     return d;
   }
-  // 复用同一个 doc：parser 与内部缓冲都不重建
   bool reload(std::string_view s) {
-    no_esc_ = -1;                    // 换了缓冲，之前的"无转义"结论作废
-    buf_ = simdjson::padded_string(s);
-    return (ok_ = parser_.parse(buf_).get(elem_) == simdjson::SUCCESS);
+    yyjson_doc_free(d_);
+    d_ = nullptr;
+    src_.assign(s);
+    const char* p = src_.data();
+    size_t n = src_.size();
+    skip_bom(p, n);
+    d_ = yyjson_read(p, n, 0);
+    return d_ != nullptr;
   }
   bool reload(std::string_view s, err& ec) {
     const bool r = reload(s);
@@ -964,13 +979,12 @@ class doc {
     return r;
   }
 
-  bool valid() const { return ok_; }
-  explicit operator bool() const { return ok_; }
+  bool valid() const { return d_ != nullptr; }
+  bool ok() const { return d_ != nullptr; }
+  explicit operator bool() const { return d_ != nullptr; }
 
   // ---- 根视图转发 ----
-  // doc 是"文档 + 根句柄"：根上的读法一条不少，调用方不必写 d.root().xxx()。
-  // root() 仍然保留，用于把根当作 view 传给别的函数。
-  view root() const { return ok_ ? view(elem_) : view{}; }
+  view root() const { return d_ ? view(yyjson_doc_get_root(d_), d_) : view{}; }
 
   kind type() const { return root().type(); }
   bool is_null() const { return root().is_null(); }
@@ -984,8 +998,6 @@ class doc {
   bool is_object() const { return root().is_object(); }
   bool is_structured() const { return root().is_structured(); }
 
-  // 读键只有 operator[]（视图不插入，也就没有"find 与 [] 之分"）。
-  // 读路径：find_path 给无效视图，get_path(p, ec) 给原因；缺了要给默认值就用 .as_X(def)。
   view operator[](std::string_view key) const { return root()[key]; }
   view operator[](size_t i) const { return root()[i]; }
   view find_path(std::string_view p) const { return root().find_path(p); }
@@ -997,174 +1009,138 @@ class doc {
   size_t size() const { return root().size(); }
   bool empty() const { return size() == 0; }
 
-  // 取值与 view 同两路：sv(def) 借、as<T>(def) 造（doc 是根句柄，读根不必写 root()）
   std::string_view sv(std::string_view def = {}) const { return root().sv(def); }
   template <class T>
   T as(T def = T{}) const { return root().as<T>(def); }
 
   auto elements() const { return root().elements(); }
   auto items() const { return root().items(); }
-  // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
+
+  // 根序列化：整篇交给内核自己的写器。紧凑与缩进 2 的输出与内核逐字节相同
+  // （已在五套语料上做整篇比对），因此这里不需要任何本库自己的字节拼接。
+  // 其它缩进值内核不表达（它只有 0 / 2 / 4 三档），退回本库的递归写器。
   std::string dump(int indent = -1) const {
-    if (!valid()) { std::string out = "null"; return out; }
-    // 紧凑输出常常比输入略大（整值 double 补 ".0"、少量转义扩张），差一点点就要
-    // 整段 realloc + 重拷；多预留 6% 换掉那一次拷贝很划算。缩进输出无法预估，
-    // 给足也没用（每层缩进是 O(深度×节点)），保持与实际输入同量级即可 ——
-    // 预留本身要 memset，预留过量在小文档上是净亏。
-    const size_t rsv = buf_.size() + 32;
-    return detail::dump_dom(elem_, indent, rsv, no_esc(), buf_.data(),
-                            buf_.data() + buf_.size());
+    if (!d_) return std::string("null");
+    if (indent == -1) return detail::write_root(d_, YYJSON_WRITE_NOFLAG);
+    if (indent == 2) return detail::write_root(d_, YYJSON_WRITE_PRETTY_TWO_SPACES);
+    if (indent == 4) return detail::write_root(d_, YYJSON_WRITE_PRETTY);
+    return root().dump_reserve(indent, src_.size() + 32, false);
   }
 
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
-  std::string_view source() const {
-    return std::string_view(buf_.data(), buf_.size());
-  }
-  // 根视图物化（等价于 root().to_value()）
+  std::string_view source() const { return std::string_view(src_); }
+
   value to_value() const;
 
  private:
-  // 整篇源码里有没有反斜杠 —— 只在第一次 dump 时扫一遍，之后复用结果。
-  // 没有反斜杠就意味着没有任何串需要转义（JSON 里引号和控制字符都必须靠反斜杠出现），
-  // 于是所有字符串都可以整段搬运，省掉逐串转义扫描（串密集场景约占 dump 时间的一半）。
-  // 用原子缓存，而不是普通 mutable 字节：dump() 是 const，但两个线程同时 dump
-  // 同一个 doc 时都会写这条缓存 —— 普通字节在 TSan 下就是 data race（已实测复现）。
-  // 读侧一次 acquire load、写侧一次 release store，且只在首次 dump 时算一遍，
-  // 对每篇文档只发生一次，不在每节点热路径上，实测性能不变。
-  bool no_esc() const {
-    signed char c = no_esc_.load(std::memory_order_acquire);
-    if (c < 0) {
-      c = std::memchr(buf_.data(), '\\', buf_.size()) ? 0 : 1;
-      no_esc_.store(c, std::memory_order_release);
-    }
-    return c != 0;
-  }
-
-  simdjson::padded_string buf_;   // 必须与 elem_ 同生共死
-  simdjson::dom::parser parser_;
-  simdjson::dom::element elem_{};
-  bool ok_ = false;
-  mutable std::atomic<signed char> no_esc_{-1};   // -1 未判定 / 0 有转义 / 1 无转义（原子：并发 dump 安全）
+  yyjson_doc* d_ = nullptr;
+  std::string src_;   // 必须与 d_ 同生共死：source() 回放，且内核的串可能指向它
 };
 
 namespace detail {
-// ---------------------------------------------------------------- 序列化实现
-// 直接在 simdjson 的 element 上递归：不构造 view、不重复做类型判定，
-// 每个节点只做一次 switch 和一次取值。
-// 紧凑 / 缩进两套编译期分支：indent 是运行时参数时每个节点都要判 indent>=0，
-// 模板化之后紧凑路径把换行、缩进、冒号后空格这些分支全部消掉（数字密集语料实测有效）。
-// src_lo/src_hi：整个文档的源码缓冲区间。simdjson 只在字符串**含转义**时才把它写进
-// string_buf，不含转义的串仍然指着源缓冲本身——所以"指针落在源码区间内"就等于
-// "这个串不需要转义"，比重新扫一遍快得多（扫一遍约占 dump 时间的一半）。
+// 整篇交给内核写器：它一次分配出完整输出，这里只搬到 std::string。
+inline std::string write_root(yyjson_doc* d, yyjson_write_flag flags) {
+  size_t len = 0;
+  char* o = yyjson_write(d, flags, &len);
+  std::string r(o ? o : "", len);
+  free(o);
+  return r;
+}
+
+// 子视图 / 非标准缩进的递归写器。与 value 的写器共用 outbuf / put_string / put_double。
 template <bool Pretty>
-inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level, bool no_esc,
-                     const char* src_lo, const char* src_hi) {
-  using et = simdjson::dom::element_type;
-  switch (e.type()) {
-    case et::NULL_VALUE: o.put("null", 4); return;
-    case et::BOOL:
-      if (e.get_bool().value_unsafe()) o.put("true", 4); else o.put("false", 5);
+inline void put_yval(outbuf& o, yyjson_val* v, int indent, int level) {
+  if (!v) { o.put("null", 4); return; }
+  switch (yyjson_get_type(v)) {
+    case YYJSON_TYPE_NULL: o.put("null", 4); return;
+    case YYJSON_TYPE_BOOL:
+      if (yyjson_get_bool(v)) o.put("true", 4); else o.put("false", 5);
       return;
-    case et::INT64: {
-      const int64_t v = e.get_int64().value_unsafe();
-      if (static_cast<uint64_t>(v) < 100) { o.put2(static_cast<unsigned>(v)); return; }
-      char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, v);
-      o.put(t, static_cast<size_t>(r.ptr - t));
+    case YYJSON_TYPE_NUM:
+      switch (yyjson_get_subtype(v)) {
+        case YYJSON_SUBTYPE_UINT: {
+          const uint64_t uv = yyjson_get_uint(v);
+          if (uv < 100) { o.put2(static_cast<unsigned>(uv)); return; }
+          char t[24];
+          const auto r = std::to_chars(t, t + sizeof t, uv);
+          o.put(t, static_cast<size_t>(r.ptr - t));
+          return;
+        }
+        case YYJSON_SUBTYPE_SINT: {
+          const int64_t iv = yyjson_get_sint(v);
+          if (static_cast<uint64_t>(iv) < 100) { o.put2(static_cast<unsigned>(iv)); return; }
+          char t[24];
+          const auto r = std::to_chars(t, t + sizeof t, iv);
+          o.put(t, static_cast<size_t>(r.ptr - t));
+          return;
+        }
+        default: put_double(o, yyjson_get_real(v)); return;
+      }
+    case YYJSON_TYPE_STR:
+      put_string(o, std::string_view(yyjson_get_str(v), yyjson_get_len(v)));
       return;
-    }
-    case et::UINT64: {
-      const uint64_t uv = e.get_uint64().value_unsafe();
-      if (uv < 100) { o.put2(static_cast<unsigned>(uv)); return; }
-      char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, uv);
-      o.put(t, static_cast<size_t>(r.ptr - t));
-      return;
-    }
-    case et::DOUBLE: put_double(o, e.get_double().value_unsafe()); return;
-    case et::STRING: {
-      const std::string_view s = e.get_string().value_unsafe();
-      const char* d = s.data();
-      // 整篇无转义，或这个串本身就指着源码（含转义的串会被搬进 string_buf）：整段搬
-      if (no_esc || (src_lo != nullptr && d >= src_lo && d < src_hi)) {
-        put_verbatim(o, d, s.size());
-      } else put_string(o, s);
-      return;
-    }
-    case et::ARRAY: {
-      const simdjson::dom::array a = e.get_array().value_unsafe();
-      if (a.size() == 0) { o.put("[]", 2); return; }
+    case YYJSON_TYPE_ARR: {
+      const size_t n = yyjson_arr_size(v);
+      if (n == 0) { o.put("[]", 2); return; }
       o.put('[');
       if (Pretty) o.put('\n');
+      yyjson_arr_iter ai = yyjson_arr_iter_with(v);
+      yyjson_val* x = nullptr;
       bool first = true;
-      for (auto el : a) {
+      while ((x = yyjson_arr_iter_next(&ai)) != nullptr) {
         if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
         if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        put_elem<Pretty>(o, el, indent, level + 1, no_esc, src_lo, src_hi);
+        put_yval<Pretty>(o, x, indent, level + 1);
       }
-      if (Pretty) {
-        o.put('\n');
-        o.put_repeat(' ', static_cast<size_t>(indent * level));
-      }
+      if (Pretty) { o.put('\n'); o.put_repeat(' ', static_cast<size_t>(indent * level)); }
       o.put(']');
       return;
     }
-    case et::OBJECT: {
-      const simdjson::dom::object ob = e.get_object().value_unsafe();
-      if (ob.size() == 0) { o.put("{}", 2); return; }
+    case YYJSON_TYPE_OBJ: {
+      const size_t n = yyjson_obj_size(v);
+      if (n == 0) { o.put("{}", 2); return; }
       o.put('{');
       if (Pretty) o.put('\n');
+      yyjson_obj_iter it = yyjson_obj_iter_with(v);
+      yyjson_val* key = nullptr;
       bool first = true;
-      for (auto kv : ob) {
+      while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
         if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
         if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        const char* kd = kv.key.data();
-        const bool kverb = no_esc || (src_lo != nullptr && kd >= src_lo && kd < src_hi);
-        bool wrote_value = false;
-        if (!Pretty && kverb && kv.value.is_string()) {
-          // 最常见的一格："key":"value"，两边都可原样搬时一次写出
-          const std::string_view vs = kv.value.get_string().value_unsafe();
-          if (no_esc || (src_lo != nullptr && vs.data() >= src_lo && vs.data() < src_hi)) {
-            put_pair_verbatim(o, kd, kv.key.size(), vs.data(), vs.size());
-            wrote_value = true;
-          }
-        }
-        if (!wrote_value) {
-          if (kverb) put_key_verbatim(o, kd, kv.key.size());
-          else { put_string(o, kv.key); o.put(':'); }
-          if (Pretty) o.put(' ');
-          put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc, src_lo, src_hi);
-        }
+        put_string(o, std::string_view(yyjson_get_str(key), yyjson_get_len(key)));
+        o.put(':');
+        if (Pretty) o.put(' ');
+        put_yval<Pretty>(o, yyjson_obj_iter_get_val(key), indent, level + 1);
       }
-      if (Pretty) {
-        o.put('\n');
-        o.put_repeat(' ', static_cast<size_t>(indent * level));
-      }
+      if (Pretty) { o.put('\n'); o.put_repeat(' ', static_cast<size_t>(indent * level)); }
       o.put('}');
       return;
     }
-    default: o.put("null", 4); return;
+    default: o.put("null", 4); return;   // raw：本库不表示
   }
-}
-inline std::string dump_dom(simdjson::dom::element e, int indent, size_t reserve, bool no_esc,
-                            const char* src_lo, const char* src_hi) {
-  std::string out;
-  if (reserve) out.reserve(reserve);
-  outbuf b(out, reserve ? reserve : 256);
-  if (indent < 0) put_elem<false>(b, e, -1, 0, no_esc, src_lo, src_hi);
-  else put_elem<true>(b, e, indent, 0, no_esc, src_lo, src_hi);
-  b.finish();
-  return out;
 }
 }  // namespace detail
 
 inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) const {
-  if (!valid()) { std::string out = "null"; return out; }
-  return detail::dump_dom(e_, indent, reserve, no_esc, nullptr, nullptr);
+  (void)no_esc;
+  if (!v_) return std::string("null");
+  // 根、且缩进落在内核支持的三档：整篇交给内核写器，这是本库最快的一条路
+  if (d_ && v_ == yyjson_doc_get_root(d_)) {
+    if (indent == -1) return detail::write_root(d_, YYJSON_WRITE_NOFLAG);
+    if (indent == 2) return detail::write_root(d_, YYJSON_WRITE_PRETTY_TWO_SPACES);
+    if (indent == 4) return detail::write_root(d_, YYJSON_WRITE_PRETTY);
+  }
+  std::string out;
+  out.reserve(reserve);
+  detail::outbuf o(out, reserve);
+  if (indent < 0) detail::put_yval<false>(o, v_, -1, 0);
+  else detail::put_yval<true>(o, v_, indent, 0);
+  o.finish();
+  return out;
 }
 
 namespace detail {
