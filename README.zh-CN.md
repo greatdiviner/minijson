@@ -562,7 +562,7 @@ d.dump_to(out);                                       // one kernel write, no al
 
 - 版本只存在一处：头里的 `MINIJSON_VERSION_MAJOR/MINOR/PATCH`，`CMakeLists.txt` 反向读取它，所以头文件与 CMake 包不可能对不上。
 - **C++17 及以上**是这个头文件需要、也是它宣称的标准：每次提交都在 `-std=c++17` 下编译头文件、探针、矩阵和完整 conformance（第 16 道门禁），CI 还会用 `-std=c++17` 在 GCC 与 Clang 上重跑一遍 conformance。基准与 sanitizer 脚本传 `-std=c++20` 只是因为它们的 harness 用了它。本机用 GCC 11.4 测过，CI 里用 GCC / Clang / MSVC 测过，`-Wall -Wextra -Wpedantic` 干净，且可用 `-fno-exceptions -fno-rtti` 构建。
-- **2.0.0 是第一个生产版，公开 API 从这一版起冻结。** 名字、四种受体、动词表、错误枚举在 2.x 内都不变；新增走次版本号，删名或改语义只在 3.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。2.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
+- **1.0.0 是第一个生产版，公开 API 从这一版起冻结。** 名字、四种受体、动词表、错误枚举在 1.x 内都不变；新增走次版本号，删名或改语义只在 2.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。1.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
 - **支持范围：** GCC 9+、Clang 10+、MSVC 19.20+，x86-64 / ARM64 / macOS / Windows（CI 覆盖 GCC、Clang、MSVC、ARM64、macOS、Windows-MSVC 与 `-m32`）；头文件只需要 C++17，别的都不要。问题按门禁回答：能让你把某道门禁跑出 `FAIL` 的反例就是 bug，会在补丁版修掉。
 
 ## 许可

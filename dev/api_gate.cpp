@@ -455,7 +455,7 @@ int main() {
   }
 
   // ---- 15. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.0.0") == 0, "版本 1.0.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

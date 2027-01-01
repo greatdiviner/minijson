@@ -22,10 +22,10 @@
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-// 2.0.0 = 第一个生产版：公开 API 从这一版起冻结，2.x 内只增不改；
-// 删名或改语义只能进 3.0.0，且记在仓库根目录的 CHANGELOG.md 里。
-// 2.0.0 之前是换了两次内核的开发期版本，不提供源码兼容，也没有作为兼容层保留。
-#define MINIJSON_VERSION_MAJOR 2
+// 1.0.0 = 第一个生产版：公开 API 从这一版起冻结，1.x 内只增不改；
+// 删名或改语义只能进 2.0.0，且记在仓库根目录的 CHANGELOG.md 里。
+// 1.0.0 之前是换了两次内核的开发期版本，不提供源码兼容，也没有作为兼容层保留。
+#define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x

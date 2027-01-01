@@ -5,14 +5,14 @@ All notable changes to this project are documented here. The format follows
 adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 中文导读：条目本身用英文写（与代码、提交信息、README 英文版同一套术语），
-版本策略见 README 的 "Stability and support"。**2.0.0 是第一个生产版**：
-公开 API 从这一版起冻结，破坏性变更只能进 3.0.0。
+版本策略见 README 的 "Stability and support"。**1.0.0 是第一个生产版**：
+公开 API 从这一版起冻结，破坏性变更只能进 2.0.0。
 
 ## [Unreleased]
 
-Nothing yet. Anything that changes the public surface waits for 3.0.0.
+Nothing yet. Anything that changes the public surface waits for 2.0.0.
 
-## [2.0.0] — 2027-01-02
+## [1.0.0] — 2027-01-02
 
 First production release. A single header (`minijson.h`, C++17) over the bundled
 yyjson C kernel, with an interface layer whose measured cost against that kernel
@@ -109,9 +109,9 @@ serialize compact, serialize indent 2, and the 656-byte REST case) and
 0.84×–1.27× of simdjson; serialization 2.4×–24.5× of nlohmann and 2.8×–10.4× of
 a hand-written serializer.
 
-## Pre-2.0 history
+## Pre-1.0 history
 
-Versions before 2.0.0 were development iterations with a different engine
+Versions before 1.0.0 were development iterations with a different engine
 (a self-written parser, then a simdjson facade); they are not supported and were
 removed from the repository rather than carried as compatibility layers. The
 version number was reset deliberately: this library does not promise source
