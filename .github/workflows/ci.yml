@@ -27,7 +27,9 @@ jobs:
       # 用 bash 统一三个平台：PowerShell 不认 `> /dev/null`
       - name: Corpora
         shell: bash
-        run: ${{ matrix.py }} dev/gen_data.py > /dev/null
+        run: |
+          ${{ matrix.py }} dev/gen_data.py > /dev/null
+          ${{ matrix.py }} dev/gen_realworld.py > /dev/null
 
       - name: Configure
         run: cmake -S . -B build -DMINIJSON_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
@@ -41,8 +43,17 @@ jobs:
       # 17 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
       # 自包含、零告警、-fno-exceptions、两层黄金对拍、单头检查、命名契约、
       # CMake 版本单一来源、conformance、TSan、ASan、文档契约
+      # nlohmann 只用来自"另一份独立实现"那几项差分（第 10 项的逐节点对比、第 19 项的
+      # 真实报文对拍、文档里 S1–S6 的两侧代码块）。装了它这几项就更硬，没装就自动跳过。
+      - name: nlohmann (differential baseline)
+        if: matrix.gates && matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y nlohmann-json3-dev
+
       - name: Gates
         if: matrix.gates
+        shell: bash
+        env:
+          NLOHMANN_INC: /usr/include
         run: bash dev/gate.sh
 
       # 对外最低标准是 C++17：这里再单独确认一次（gate 16 也查，但只在 linux/gcc 跑）。
@@ -97,6 +108,39 @@ jobs:
         with:
           name: crash-inputs
           path: crash-*
+
+  # 性能门禁：不比绝对 ns（换机器就变），只比**同进程比值**——本库 vs 裸内核的封装税，
+  # 以及 vs nlohmann 的下限。阈值宽松（1.25–1.95），抓的是"热路径上多了分配/拷贝"
+  # 这种 2×–10× 的回归，不是 5% 漂移。理由逐条写在 dev/perf_gate.sh 头部。
+  perf:
+    name: perf gate (REST + write)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Corpora
+        run: |
+          python3 dev/gen_data.py > /dev/null
+          python3 dev/gen_realworld.py > /dev/null
+      - name: nlohmann (optional column)
+        run: sudo apt-get update && sudo apt-get install -y nlohmann-json3-dev
+      - name: Perf gate
+        env:
+          NLOHMANN_INC: /usr/include
+          PERF_REPORT: ${{ runner.temp }}/mjperf/report.txt
+        run: bash dev/perf_gate.sh
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f "${{ runner.temp }}/mjperf/report.txt" ]; then
+            cat "${{ runner.temp }}/mjperf/report.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: ${{ runner.temp }}/mjperf/report.txt
+          if-no-files-found: warn
 
   sanitizers:
     name: asan + ubsan

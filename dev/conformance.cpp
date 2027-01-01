@@ -447,9 +447,17 @@ int main(int argc, char** argv) {
     CHECK(d["i"].is_number() && d["u"].is_number() && d["d"].is_number());
     CHECK(!d["i"].is_number() == false);
 
-    // 跨类型取值（谓词从严、取值放宽）
-    CHECK(d["i"].as<uint64_t>() == 0xFFFFFFFFFFFFFFFFULL);
-    CHECK(d["u"].as<int64_t>() == -1);
+    // 跨类型取值：**表示不出来的就回默认值，绝不回绕**（这是与 nlohmann 的有意差别：
+    // 回绕会让 2^64-1 的 id 变成 -1，是生产事故最常见的形状）
+    CHECK(d["i"].as<uint64_t>() == 0);                       // -1 读 uint64：越界
+    CHECK(d["i"].as<uint64_t>(42) == 42);                    // 越界时给什么默认值就拿什么
+    CHECK(d["u"].as<uint64_t>() == 0xFFFFFFFFFFFFFFFFULL);   // 同宽无符号：原样
+    CHECK(d["u"].as<int64_t>(-5) == -5);                     // 2^64-1 读 int64：越界
+    CHECK(d["d"].as<int>(7) == 1);                           // 1.5 截断是定义良好的
+    CHECK(mjs::doc::parse("[3e9]").root()[0].as<int32_t>(-1) == -1);    // 窄类型越界回默认值
+    CHECK(mjs::doc::parse("[300]").root()[0].as<int32_t>(-1) == 300);
+    CHECK(mjs::doc::parse("[1e300]").root()[0].as<int64_t>(-1) == -1);  // double 越界：不 UB，回默认值
+    CHECK(mjs::doc::parse("[-1e300]").root()[0].as<uint64_t>(9) == 9);
     CHECK(d["i"].as<double>() == -1.0);
     CHECK(d["d"].as<int>() == 1);
     CHECK(d["e"].as<double>() == 1000.0);
@@ -1364,7 +1372,7 @@ int main(int argc, char** argv) {
     CHECK(v["i"].as<long long>() == -5);
     CHECK(v["i"].as<short>() == -5);
     CHECK(v["i"].as<int8_t>() == -5);
-    CHECK(v["i"].as<unsigned>(0u) == static_cast<unsigned>(-5));    // 跨符号放宽
+    CHECK(v["i"].as<unsigned>(0u) == 0u);                           // 负数读无符号：越界回默认值，不回绕
     CHECK(v["u"].as<int>() == 7);
     CHECK(v["u"].as<unsigned long long>() == 7u);
     CHECK(v["u"].as<uint8_t>() == 7);

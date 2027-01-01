@@ -22,6 +22,9 @@
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
+// 2.0.0 = 第一个生产版：公开 API 从这一版起冻结，2.x 内只增不改；
+// 删名或改语义只能进 3.0.0，且记在仓库根目录的 CHANGELOG.md 里。
+// 2.0.0 之前是换了两次内核的开发期版本，不提供源码兼容，也没有作为兼容层保留。
 #define MINIJSON_VERSION_MAJOR 2
 #define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
@@ -34,6 +37,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -962,8 +966,24 @@ class view {
     else if constexpr (std::is_same_v<T, bool>) return bl(def);
     else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
     else if constexpr (std::is_integral_v<T>) {
-      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64(int64_t(def)));
-      else return static_cast<T>(u64(uint64_t(def)));
+      // as<T> 的契约是"给我这个 T，给我不了就把 def 还我"。所以越界一律回 def：
+      // 2^64-1 读 int64 不会变成 -1，-5 读 uint64 不会变成 18446744073709551611，
+      // 3e9 读 int32 也不会回绕成负数。nlohmann 在这几格是 static_cast 静默回绕，
+      // 这是本库有意的差别（回绕是生产事故最常见的形状：一个 id 变成 -1）。
+      if constexpr (std::is_signed_v<T>) {
+        const int64_t x = i64(static_cast<int64_t>(def));
+        if constexpr (sizeof(T) < sizeof(int64_t)) {
+          if (x < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+              x > static_cast<int64_t>(std::numeric_limits<T>::max())) return def;
+        }
+        return static_cast<T>(x);
+      } else {
+        const uint64_t x = u64(static_cast<uint64_t>(def));
+        if constexpr (sizeof(T) < sizeof(uint64_t)) {
+          if (x > static_cast<uint64_t>(std::numeric_limits<T>::max())) return def;
+        }
+        return static_cast<T>(x);
+      }
     }
     // 容器与结构体是"读出来物化一份"，不改变 view 的借用语义：视图本身仍是零拷贝。
     // 这里直接用内核迭代器而不是 elements() / items()：那两个范围类型在 view 之外定义
@@ -1110,18 +1130,36 @@ class view {
 
   // 取值同样按 tag 分支：整数是最常见的一支，所以 sint / uint 放最前，
   // 未命中再落到浮点、最后是默认值（不再为"是不是数字"先跑一遍 switch）。
+  // 越界一律回默认值，绝不做"静默回绕"：2^64-1 读 int64 拿到的是 def 而不是 -1，
+  // -5 读 uint64 拿到的是 def 而不是 18446744073709551611，1.79e308 读 int64 不是
+  // 未定义行为（double -> 整数越界转换在 C++ 里是 UB，实测 UBSan 会当场报）。
+  // 界值本身是可精确表示的 double：2^63 = 9223372036854775808.0、2^64 = 18446744073709551616.0。
   int64_t i64(int64_t def) const {
     if (!v_) return def;
     if (yyjson_is_sint(v_)) return yyjson_get_sint(v_);
-    if (yyjson_is_uint(v_)) return static_cast<int64_t>(yyjson_get_uint(v_));
-    if (yyjson_is_real(v_)) return static_cast<int64_t>(yyjson_get_real(v_));
+    if (yyjson_is_uint(v_)) {
+      const uint64_t u = yyjson_get_uint(v_);
+      return u <= static_cast<uint64_t>(INT64_MAX) ? static_cast<int64_t>(u) : def;
+    }
+    if (yyjson_is_real(v_)) {
+      const double r = yyjson_get_real(v_);
+      if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return def;
+      return static_cast<int64_t>(r);
+    }
     return def;
   }
   uint64_t u64(uint64_t def) const {
     if (!v_) return def;
     if (yyjson_is_uint(v_)) return yyjson_get_uint(v_);
-    if (yyjson_is_sint(v_)) return static_cast<uint64_t>(yyjson_get_sint(v_));
-    if (yyjson_is_real(v_)) return static_cast<uint64_t>(yyjson_get_real(v_));
+    if (yyjson_is_sint(v_)) {
+      const int64_t i = yyjson_get_sint(v_);
+      return i >= 0 ? static_cast<uint64_t>(i) : def;
+    }
+    if (yyjson_is_real(v_)) {
+      const double r = yyjson_get_real(v_);
+      if (!(r >= 0.0 && r < 18446744073709551616.0)) return def;
+      return static_cast<uint64_t>(r);
+    }
     return def;
   }
   double dbl(double def) const {
@@ -2374,19 +2412,34 @@ class value_ref {
     if (!n_ || !yyjson_mut_is_arr(n_)) return {};
     return value_ref(d_, yyjson_mut_arr_get(n_, i));
   }
+  // 与 view::i64/u64 逐条同口径（门禁第 17 项会把两层同一格的结果对起来）
   int64_t i64_(int64_t def) const {
     if (!n_) return def;
     if (yyjson_mut_is_sint(n_)) return yyjson_mut_get_sint(n_);
-    if (yyjson_mut_is_uint(n_)) return static_cast<int64_t>(yyjson_mut_get_uint(n_));
-    if (yyjson_mut_is_real(n_)) return static_cast<int64_t>(yyjson_mut_get_real(n_));
+    if (yyjson_mut_is_uint(n_)) {
+      const uint64_t u = yyjson_mut_get_uint(n_);
+      return u <= static_cast<uint64_t>(INT64_MAX) ? static_cast<int64_t>(u) : def;
+    }
+    if (yyjson_mut_is_real(n_)) {
+      const double r = yyjson_mut_get_real(n_);
+      if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return def;
+      return static_cast<int64_t>(r);
+    }
     if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1 : 0;
     return def;
   }
   uint64_t u64_(uint64_t def) const {
     if (!n_) return def;
     if (yyjson_mut_is_uint(n_)) return yyjson_mut_get_uint(n_);
-    if (yyjson_mut_is_sint(n_)) return static_cast<uint64_t>(yyjson_mut_get_sint(n_));
-    if (yyjson_mut_is_real(n_)) return static_cast<uint64_t>(yyjson_mut_get_real(n_));
+    if (yyjson_mut_is_sint(n_)) {
+      const int64_t i = yyjson_mut_get_sint(n_);
+      return i >= 0 ? static_cast<uint64_t>(i) : def;
+    }
+    if (yyjson_mut_is_real(n_)) {
+      const double r = yyjson_mut_get_real(n_);
+      if (!(r >= 0.0 && r < 18446744073709551616.0)) return def;
+      return static_cast<uint64_t>(r);
+    }
     if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1u : 0u;
     return def;
   }

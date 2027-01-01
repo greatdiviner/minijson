@@ -21,10 +21,13 @@ bad()  { echo "失败"; fail=1; }
 
 echo "== minijson 门禁（$(date +%H:%M:%S)）=="
 
-# 0. 语料：缺失则按脚本生成（语料不入库，13MB）
+# 0. 语料：缺失则按脚本生成（语料不入库，约 13MB 基准 + 300KB 报文）
 if [ ! -f "$R/data/twitter.json" ] || [ ! -d "$R/data/fuzz" ]; then
   echo "    语料缺失，生成中…"
   python3 "$R/dev/gen_data.py" > "$OUT/gen.log" 2>&1 || { echo "    语料生成失败"; tail -5 "$OUT/gen.log"; exit 1; }
+fi
+if [ ! -d "$R/data/realworld" ]; then
+  python3 "$R/dev/gen_realworld.py" >> "$OUT/gen.log" 2>&1 || { echo "    报文语料生成失败"; tail -5 "$OUT/gen.log"; exit 1; }
 fi
 
 # 1. 单头自包含：一个 TU 只 include 本头
@@ -162,6 +165,18 @@ step "18 write_api（写口行为）"
 if $CXX $COMMON -O2 -o "$OUT/write_api" "$R/dev/write_api_test.cpp" "$OUT/yyjson.o" 2> "$OUT/wa.log" &&
    ( cd "$R" && "$OUT/write_api" > "$OUT/wa.out" 2>&1 ); then ok; else
   bad; tail -20 "$OUT/wa.out" 2>/dev/null; sed -n '1,10p' "$OUT/wa.log"; fi
+
+# 19. 真实报文对拍：按真实协议形状的 14 份报文（GitHub / Stripe / K8s / OpenAPI / lockfile /
+#     Prometheus / ES / JWKS / S3 / 订单回执 / 日志批 / 深配置 / 缩进版 / 96KB 长串），
+#     每份都过同一条链：解析 → 三种出口与裸内核逐字节 → 可变文档往返 → 三种输入形态 →
+#     dump_to 契约 → 与 nlohmann 逐节点 → 路径抽样 → 层数口径。
+#     抓来的真实流量可以再叠一层：MJS_CORPUS_DIR=<目录>（目录下 *.json 全跑）。
+step "19 真实报文对拍（14 份 + 可选抓包目录）"
+nl_inc=""
+[ -n "${NLOHMANN_INC:-}" ] && nl_inc="-I$NLOHMANN_INC"
+if $CXX $COMMON -O2 $nl_inc -DMJ_HAVE_NLOHMANN -o "$OUT/realworld" "$R/dev/realworld_gate.cpp" "$OUT/yyjson.o" 2> "$OUT/rwbuild.log" &&
+   ( cd "$R" && "$OUT/realworld" data/realworld/*.json > "$OUT/rw.out" 2>&1 ); then ok; else
+  bad; grep -m6 "^FAIL" "$OUT/rw.out" 2>/dev/null; sed -n '1,8p' "$OUT/rwbuild.log"; fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi

@@ -1,0 +1,118 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project
+adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
+
+中文导读：条目本身用英文写（与代码、提交信息、README 英文版同一套术语），
+版本策略见 README 的 "Stability and support"。**2.0.0 是第一个生产版**：
+公开 API 从这一版起冻结，破坏性变更只能进 3.0.0。
+
+## [Unreleased]
+
+Nothing yet. Anything that changes the public surface waits for 3.0.0.
+
+## [2.0.0] — 2027-01-02
+
+First production release. A single header (`minijson.h`, C++17) over the bundled
+yyjson C kernel, with an interface layer whose measured cost against that kernel
+is zero on the read path and near-zero on the write path.
+
+### Design
+
+- **One header, one C file.** `minijson.h` plus `third_party/yyjson/yyjson.c`.
+  No build system, no generated code, no second header.
+- **The kernel is the engine, not a dependency of convenience.** Parsing,
+  in-place numbers, tree copy, and serialization all run inside yyjson; the
+  layer never re-implements them. Byte output is identical to calling the kernel
+  directly, and every gate asserts that rather than trusting it.
+- **Four receivers, one vocabulary.** `doc` (owns the text and the tree),
+  `view` (read-only node), `value` (owns a mutable tree), `value_ref` (mutable
+  node handle). The same verb means the same thing on all four.
+
+### Added
+
+- **Read path**: `contains`, `size`, `items()`, `elements()`, `is_*` predicates,
+  `as<T>(default)`, `sv(default)`, `type()`, `find`, `find_path`, `get(key, ec)`,
+  `get_path(path, ec)`, `operator bool`, `valid()`.
+- **Paths**: `a.b[2].c`, `$.a.b[0].c`, `$['a b'][0]`, `$.$x.y`; string form is
+  scanned streaming with zero allocation; the precompiled `mjs::path` form for
+  hot loops.
+- **Write path**: in-place scalar assignment through the kernel's own setters
+  (the node keeps its address and no node is allocated per assignment);
+  `push_back` for scalars and containers; `emplace_back()`; `add(key, x)` (O(1)
+  append, does not check for duplicates); `insert`, `erase(index)`,
+  `erase(key)`, `clear`, `update`, `merge_patch` (RFC 7396).
+- **Struct mapping**: `MJS_FIELDS(a, b, …)` (up to 12 fields) yields
+  `mjs::value v(obj)`, `v["k"] = obj` and `obj = v["k"].as<T>()` with defaults
+  for missing fields and unknown fields ignored.
+- **Output**: `dump()`, `dump(indent)`, `dump_view()` (zero-copy, thread-local),
+  `dump_to(char*, cap, indent)` (zero allocation), `dump_to(std::string&)`,
+  and `dump_to(Sink&)` for any sink with `write(const char*, size_t)`; all four
+  receivers expose all five.
+- **Input**: `doc::parse` (string_view, error code, error offset, source policy),
+  `doc::parse_insitu` (in-place over a buffer you own), `doc::parse(Stream&)`,
+  `doc::adopt`, `doc::reload`; `value::parse` mirrors it with a mutable tree.
+- **Diagnostics**: `mjs::err` with `ok / no_such_key / no_such_index /
+  type_mismatch / bad_path / bad_syntax`, `bad_pos` byte offsets,
+  `mjs::nesting_depth(s)` for bounding untrusted input before recursive copies.
+
+### Changed
+
+- Numeric conversion never wraps: `as<T>` returns the default you passed when the
+  stored value is not representable in `T` (including narrower integer types and
+  out-of-range doubles). nlohmann casts and wraps in these cells; this is a
+  deliberate difference, and the reason is in README §Semantics.
+- Integers that fit in `int64` report `kind::integer`; only the values past it
+  report `kind::uinteger`. Both are `is_number()`.
+- `dump(indent)`: `-1` is compact, `0` is newline-separated without indentation,
+  `≥1` is that many spaces.
+
+### Fixed
+
+- A scalar assignment used to allocate a fresh node and copy into it; it now
+  writes in place (the cold-start memory growth that came with the old form is
+  gone).
+- `value`/`value_ref` had no `dump_to(char*, cap)` while `doc`/`view` did; the
+  four receivers are now uniform, and `api_gate` asserts it at compile time.
+- Double-to-integer conversions out of range were undefined behaviour (flagged
+  by UBSan on a 1.79e308 payload); they now return the default.
+- Integer reads wrapped silently: `2^64-1` read as `int64_t` gave `-1`, `-5`
+  read as `uint64_t` gave `18446744073709551611`, and narrow types truncated on
+  the same rule. All of them now return the caller's default when the value does
+  not fit, so a `18446744073709551615` id can no longer come back as `-1`; the
+  conformance assertions that had locked the old wrapping were replaced.
+- Kernel `*_add_str*` and `yyjson_mut_obj_add_*` borrow the key pointer; passing
+  a temporary used to dangle. All key paths now copy or use `strncpy` semantics.
+
+### Testing
+
+- 19 gates (`dev/gate.sh`), all passing on the committed tree: self-contained
+  header, zero warnings under `-Wall -Wextra -Wpedantic`, `-fno-exceptions
+  -fno-rtti`, view/value gates against the kernel byte for byte, single public
+  header, explicit kernel dependency, naming contract, single-source CMake
+  version, conformance (**5 022 751 checks**), TSan, ASan, README-as-compiled-
+  probe, differential fuzz, libFuzzer (CI), C++17 build, the method × handle ×
+  kind matrix (**1 542 cells**), the write-verb behaviour gate, and the
+  real-protocol corpus gate (14 payloads, 7 519 nodes, 1 778 sampled paths).
+- `dev/perf_gate.sh`: same-process ratio thresholds against the bare kernel and
+  against nlohmann, run in CI on every push.
+- CI: 9 jobs — GCC, Clang, ARM64, macOS, MSVC, `-m32`, ASan + UBSan, libFuzzer,
+  and the perf gate.
+
+### Performance
+
+See README §Performance for the six-library tables (parse, parse + traversal,
+serialize compact, serialize indent 2, and the 656-byte REST case) and
+§Writing for the per-verb write costs. Headline numbers on the reference
+2-core machine: read path 1.00×–1.02× of the kernel, 6.3×–25.7× of nlohmann,
+0.84×–1.27× of simdjson; serialization 2.4×–24.5× of nlohmann and 2.8×–10.4× of
+a hand-written serializer.
+
+## Pre-2.0 history
+
+Versions before 2.0.0 were development iterations with a different engine
+(a self-written parser, then a simdjson facade); they are not supported and were
+removed from the repository rather than carried as compatibility layers. The
+version number was reset deliberately: this library does not promise source
+compatibility with any of those iterations.

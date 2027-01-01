@@ -22,7 +22,7 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **665** assertion sites; **5 022 744** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 corpora (12.6 MB) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **18** gates; 8 CI jobs |
+| Evidence | **626** runtime assertion sites + **69** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 751** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
@@ -229,6 +229,7 @@ The benchmark (`dev/bench.sh`, `dev/bench_rest.cpp`) is part of the repository, 
 
 - **All participants are timed in the same round, alternating, and the round alternates direction.** Timing one library at a time lets whichever column runs first heat the allocator into a state that suits it, and then the same code measured next runs cold: on `nums` that produced "the C++ wrapper parses 29% faster than the kernel it wraps", which is impossible. Alternating both orders removes it. Verified independently: a two-participant head-to-head (`view` vs the kernel call it wraps, 40 alternating rounds, min of each) gives **1.004×–1.019×** on all five corpora.
 - **Each cell is the median of five full runs**, because single runs on this machine move by up to 20% per cell. The `vs kernel` column is therefore the honest resolution limit: read 1.00×–1.02× as "identical", and read the 0.76× and 0.92× cells as noise-floor artifacts of a column that cannot resolve better than ±20% on a 2-core box.
+- **The write side is measured separately** (`dev/bench_write.cpp`, also driven by `dev/bench.sh`): it answers "what does one assignment, one `push_back`, one new key cost" rather than "how many MB/s", because those two questions have different denominators. `dev/perf_gate.sh` turns the resulting ratios into a pass/fail gate that runs in CI.
 
 ## Where this library is not the fastest
 
@@ -446,7 +447,8 @@ Where a row is blank the operation does not exist, rather than existing and fail
 - **`valid()` means "do I hold a document", not "is the value null".** On `value`, `parse("null")` is valid and `parse("not json")` is not — without `valid()` the two were indistinguishable, since both reported `is_null()` and both dumped `null`.
 - **`reload()` replaces the whole document; every `view` and `value_ref` obtained before it is dangling.** Handles are borrows, not owners: re-acquire after `reload`, and do not hold one across it. This is the same rule as a `vector` iterator across `clear()`.
 - **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
-- **Number typing:** non-negative integers are stored as unsigned by the kernel; `kind::uinteger` is reported when they do not fit in `int64_t`, `kind::integer` when they do. `as<int64_t>()` and `as<uint64_t>()` both work on either.
+- **Number typing:** the kernel stores every non-negative integer as unsigned, but this layer reports `kind::integer` whenever the value fits `int64_t` and `kind::uinteger` only past that — so `3` and `-3` are both `integer`, and `is_int()` is true for both. `as<int64_t>()` and `as<uint64_t>()` read either storage. (nlohmann calls every non-negative number unsigned, so `is_number_unsigned()` differs between the two libraries; `is_int()` and `as<T>()` agree.)
+- **`as<T>` never wraps.** If the stored value cannot be represented in `T` — `2^64-1` read as `int64_t`, `-5` read as `uint64_t`, `3e9` read as `int32_t`, `1e300` read as anything integral — you get the default you passed, not a truncated or two's-complement value. nlohmann casts and wraps in exactly these cells; that difference is deliberate: an id of `18446744073709551615` silently becoming `-1` is the shape of most JSON-related production incidents. Out-of-range doubles also stopped being undefined behaviour here (UBSan used to flag it).
 - **NaN and infinity serialize as `null`.** JSON has no such values, and emitting `nan`/`inf` would produce a document no standard parser can read back. The double keeps its value in memory; only the bytes written are `null`, which is also what the ergonomic baseline does.
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in every benchmark run.
 - **Number formatting on dump:** integers and reals go through the kernel's formatter, so the same number produces the same bytes through `doc`, `view` and `value` — including `1e308`, `5e-324` and `-0.0`. Cross-checked per corpus and by the differential fuzz gate.
@@ -463,10 +465,12 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 665 assertion sites; the conformance run alone executes **5 022 744** checks per run, zero failures | `dev/gate.sh` steps 10, 18 |
+| The API is exercised, not sampled | 626 runtime assertion sites and 69 compile-time assertions; the conformance run alone executes **5 022 751** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
 | No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
-| Correctness on real shapes, not toys | 10 corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
+| Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
+| Correctness on real protocol payloads | 14 payloads shaped like actual APIs and protocols (GitHub issues, Stripe webhook, Kubernetes Pod, OpenAPI, package-lock, Prometheus, Elasticsearch, JWKS, S3 listing, order webhook, log batch, deep config, its indented twin, a 96 KB string): 7 519 nodes, 1 778 sampled paths, three writers compared byte for byte, every node diffed against nlohmann | `dev/gate.sh` step 19; captured traffic: `MJS_CORPUS_DIR=<dir> dev/realworld_gate` |
+| Performance cannot regress silently | same-process ratios against the bare kernel and against nlohmann; thresholds and the reason for each are in the script header, so a red line means "worse than the documented cause", not "the machine was busy" | `bash dev/perf_gate.sh`; CI job `perf` |
 | Parse and serialize agree with the kernel | tree-walk signature compared node by node; all three writers compared byte for byte, per corpus, in every benchmark run | `dev/gate.sh` step 4, `dev/bench.sh` |
 | Agreement with an independent implementation | per-node kind and value diffed against nlohmann over every corpus | `NLOHMANN_INC=… dev/gate.sh` step 10 |
 | Values survive the round trip | doc → dump → parse → dump must be byte-stable, compact and indent-2, for every corpus and fuzz input | `dev/gate.sh` step 10 |
@@ -480,7 +484,7 @@ This library does not claim to be bug-free — no library can, and a README that
 | The standard it advertises is the standard it builds with | `-std=c++17` compile of the header, the probe, the matrix and the full conformance run | `dev/gate.sh` step 16, CI step `C++17 build` |
 | The documentation cannot drift | every API call printed in this README, and both sides of the six S-blocks, are compiled by a probe | `dev/gate.sh` step 13 |
 
-Eighteen gates, all of which must pass, and all of which pass on the committed tree:
+Nineteen gates, all of which must pass, and all of which pass on the committed tree:
 
 01. The header compiles standalone (no other include needed).
 02. `-Wall -Wextra -Wpedantic` produce zero warnings.
@@ -491,7 +495,7 @@ Eighteen gates, all of which must pass, and all of which pass on the committed t
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of the 665 assertion sites: 5 022 744 checks, 10 corpora + 125 fuzz inputs, zero failures.
+10. `conformance` — the largest block of those assertion sites: 5 022 751 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
 13. Every API call printed in this README, and both sides of S1–S6, actually compile.
@@ -500,6 +504,7 @@ Eighteen gates, all of which must pass, and all of which pass on the committed t
 16. The header and the whole public surface compile under `-std=c++17`, the standard this library advertises.
 17. The method × handle × kind matrix: 1 542 cells, every one executed with its result asserted.
 18. `write_api` — every write verb; in-place assignment must keep the node's address; `merge_patch` against the whole RFC 7396 table; `MJS_FIELDS` both ways; `dump_view` agreement across all four types; stream parsing with error position; iteration by reference; the four path syntaxes.
+19. `realworld` — 14 payloads in real protocol shape, each through the whole chain: parse, three writers byte-identical to the kernel, mutable round trip, three input forms, the `dump_to` contract, node-by-node against nlohmann, 1 778 sampled paths, depth agreement. Point it at captured traffic with `MJS_CORPUS_DIR=…`.
 
 The matrix is not decoration. Writing it found five things this document would otherwise have stated incorrectly or not at all:
 
@@ -557,7 +562,8 @@ d.dump_to(out);                                       // one kernel write, no al
 
 - The version lives in one place: `MINIJSON_VERSION_MAJOR/MINOR/PATCH` in the header, which `CMakeLists.txt` reads back, so the header and the CMake package cannot disagree.
 - **C++17 or later** is what the header needs and what it advertises: every commit compiles the header, the probe, the matrix and the full conformance run under `-std=c++17` (gate 16), and CI re-runs conformance with `-std=c++17` on GCC and Clang. The benchmark and sanitizer scripts pass `-std=c++20` only because their harness uses it. Tested with GCC 11.4 locally and with GCC / Clang / MSVC in CI, `-Wall -Wextra -Wpedantic` clean, and buildable with `-fno-exceptions -fno-rtti`.
-- The public API is still settling. Breaking changes are allowed, and they are listed in the release notes. Recent ones: `source_policy` defaults to `drop`, the kernel escape hatch moved into `detail::raw`, `doc::ok()` was removed in favour of `valid()`, and `value` gained `valid()`.
+- **2.0.0 is the first production release, and the public API is frozen at it.** Names, the four receivers, the verb vocabulary and the error enums do not change inside 2.x; additions ship in minor versions, and removals or semantic changes ship in 3.0.0 and only there. Every change is recorded in [`CHANGELOG.md`](CHANGELOG.md). Pre-2.0.0 was a development iteration with a different engine, and it is not carried as a compatibility layer — source compatibility with those versions is deliberately not promised.
+- **Supported:** GCC 9+, Clang 10+, MSVC 19.20+, on x86-64, ARM64, macOS and Windows (CI builds GCC, Clang, MSVC, ARM64, macOS, MSVC-on-Windows and `-m32`); the header needs C++17 and nothing else. Reports are answered against the gates: a counter-example that makes a gate print `FAIL` is a bug, and it gets fixed in a patch release.
 
 ## License
 

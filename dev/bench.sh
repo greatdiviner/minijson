@@ -23,8 +23,10 @@ fi
 
 INC="-I$R -I$SIMD -I$R/third_party/yyjson"
 EXTRA=""
+NLFLAG=""
 if [ -n "${NLOHMANN_INC:-}" ]; then
   INC="$INC -I$NLOHMANN_INC"
+  NLFLAG="-DMJ_HAVE_NLOHMANN"
 else
   echo "    提示：未设置 NLOHMANN_INC，nlohmann 列将为空"
 fi
@@ -53,3 +55,14 @@ $CXX -std=c++23 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
 $CXX -std=c++23 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
   "$R/dev/bench_rest.cpp" $EXTRA -o "$OUT/bench_rest" || exit 1
 "$OUT/bench_rest" 200000
+
+# ---- 写侧：改文档与序列化出口（就地写 / push_back / add / 结构体映射 / dump 四条路）----
+# 这一组不进 bench.cpp：那边量的是"解析与整树序列化的吞吐"，这里量的是"改一个节点、
+# 追加一个元素、写出一份文档各要多少 ns"，两者口径不同，混在一张表里会误读。
+$CXX -std=c++17 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC $NLFLAG \
+  "$R/dev/bench_write.cpp" $EXTRA -o "$OUT/bench_write" || exit 1
+"$OUT/bench_write"
+
+# ---- 性能门禁：同进程比值超阈值就非零退出（阈值与理由见 dev/perf_gate.sh 头部）----
+echo
+echo "提示：想要「同进程比值不许退化」的门槛，跑 bash dev/perf_gate.sh"
