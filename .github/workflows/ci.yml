@@ -45,6 +45,27 @@ jobs:
         if: matrix.gates
         run: bash dev/gate.sh
 
+  # 32 位：本机没有 multilib，只能在这里验。查的是这些在 ILP32 下是否还成立：
+  # value 的 96 字节布局、uint64 数字的解析/写出、指针截断、超长路径 token。
+  m32:
+    name: linux / g++ -m32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: multilib
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib g++-multilib
+      - name: Corpora
+        run: python3 dev/gen_data.py > /dev/null
+      - name: Build and run
+        run: |
+          gcc -m32 -O2 -c third_party/yyjson/yyjson.c -o yyjson32.o
+          g++ -m32 -std=c++20 -O2 -I. -Ithird_party/yyjson -Wno-unused-result \
+              dev/conformance.cpp yyjson32.o -o conf32
+          ./conf32
+          g++ -m32 -std=c++20 -O2 -I. -Ithird_party/yyjson \
+              dev/fuzz_diff.cpp yyjson32.o -o fuzz32
+          ./fuzz32 200 600
+
   sanitizers:
     name: asan + ubsan
     runs-on: ubuntu-latest

@@ -116,6 +116,13 @@ step "13 文档契约（README 的 API 都存在）"
 if $CXX $COMMON -fsyntax-only "$R/dev/doc_api_probe.cpp" 2> "$OUT/probe.log"; then ok; else
   bad; grep -m5 "error:" "$OUT/probe.log"; fi
 
+# 14. 差分模糊：结构生成 + 字节变异。三方写器（doc / 裸内核 / value）必须逐字节相同，
+#    变异后两份实现必须同时接受或同时拒绝。浮点格式的统一就是这一步逼出来的。
+step "14 差分模糊（结构生成 + 字节变异）"
+if $CXX $COMMON -O2 -o "$OUT/fuzz" "$R/dev/fuzz_diff.cpp" "$OUT/yyjson.o" 2> "$OUT/fuzzbuild.log" &&
+   ( cd "$R" && "$OUT/fuzz" 150 400 > "$OUT/fuzz.out" 2>&1 ); then ok; else
+  bad; tail -12 "$OUT/fuzz.out" 2>/dev/null; sed -n '1,8p' "$OUT/fuzzbuild.log"; fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"

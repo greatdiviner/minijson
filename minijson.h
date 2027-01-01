@@ -301,20 +301,24 @@ MJ_NOINLINE void dump_string(std::string& o, std::string_view s) {
   o.push_back('"');
 }
 
-// 浮点输出：to_chars 对整值 double 会输出 "1"、对负零输出 "-0"，
-// 重新解析就变成整数并丢掉负零符号。补上小数位，保证往返仍是 double。
+// 浮点输出统一走内核自己的格式化（yyjson_write_number 是内核公开 API）。
+// 这样同一份数字不管经 doc、view 还是 value 写出，字节完全相同：
+// 内核的定点/科学阈值、指数不带 '+'、整值补 ".0" 都由它一处决定，
+// 我们不再自己拼 to_chars 的结果（那会产出 1e+308 / 1e-05 / 1 这类和内核不同的写法）。
+// 要求 40 字节缓冲（内核契约）。返回写入长度（不含结尾 NUL）。
+inline size_t fmt_double(char* dst, double v) {
+  yyjson_val t;
+  t.tag = (uint64_t)YYJSON_TYPE_NUM | (uint64_t)YYJSON_SUBTYPE_REAL;
+  t.uni.f64 = v;
+  char* e = yyjson_write_number(&t, dst);
+  return e ? static_cast<size_t>(e - dst) : 0;
+}
+inline constexpr size_t kFmtDoubleMax = 40;
+
 inline void dump_double(std::string& o, double v) {
   if (!std::isfinite(v)) { o += "null"; return; }   // JSON 没有 NaN/Inf，见 put_double_slow
-  char tmp[32];
-  const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
-  const size_t n = static_cast<size_t>(r.ptr - tmp);
-  bool typed = false;
-  for (size_t i = 0; i < n; ++i) {
-    const char c = tmp[i];
-    if (c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'i') { typed = true; break; }
-  }
-  o.append(tmp, n);
-  if (!typed) o += ".0";
+  char tmp[kFmtDoubleMax];
+  o.append(tmp, fmt_double(tmp, v));
 }
 
 
@@ -588,27 +592,14 @@ MJ_NOINLINE void put_double_slow(outbuf& o, double v) {
   // JSON 里没有 NaN/Inf。写 "nan"/"inf" 会产出任何标准解析器都读不回的非法文档，
   // 所以这里统一落成 null（与 nlohmann 的选择一致），内存里的值仍原样保留。
   if (!std::isfinite(v)) { o.put("null", 4); return; }
-  char tmp[32];
-  const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
-  size_t n = static_cast<size_t>(r.ptr - tmp);
-  // 整值但超出整数快路径（>=9e15）：最短表示可能是纯整数（-4234297123347926016）
-  // 也可能带指数（1e+16），按形状决定补不补 ".0"，否则往返会退化成整数。
-  if (std::isfinite(v) && v == std::trunc(v)) {
-    bool typed = false;
-    for (size_t i = 0; i < n; ++i) {
-      const char c = tmp[i];
-      if (c == '.' || c == 'e' || c == 'E') { typed = true; break; }
-    }
-    if (!typed && n + 2 <= sizeof tmp) { tmp[n] = '.'; tmp[n + 1] = '0'; n += 2; }
-  }
-  // 非整值：to_chars 的输出必然带 '.' 或 'e'，不用扫
-  o.put(tmp, n);
+  o.maybe_grow(kFmtDoubleMax);
+  o.advance(fmt_double(o.cur(), v));
 }
 
 inline void put_double(outbuf& o, double v) {
-  // 整值 double（计数、坐标、金额、下标里最常见的一类）走整数输出 + ".0"。
-  // 判定不用 trunc()：那是一次 libm/roundsd 调用，用 cvttsd2si + 回比较更便宜，
-  // 而这一步对随机小数也要付一次。|v|>=9e15 交给慢路径。
+  // 整值 double（计数、坐标、金额、下标里最常见的一类）走整数输出 + ".0"：
+  // 判定一次 cvttsd2si + 回比较，比跑一整套浮点 dtoa 便宜，写出的 "N.0"
+  // 也和内核一致（内核的 real 分支同样补 ".0"）。|v|>=9e15 交给慢路径。
   if (v == 0.0) {                                   // 含 -0.0：符号必须保留
     if (std::signbit(v)) o.put("-0.0", 4); else o.put("0.0", 3);
     return;
@@ -626,10 +617,6 @@ inline void put_double(outbuf& o, double v) {
       o.advance(n + 2);
       return;
     }
-    char tmp[32];
-    const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
-    o.put(tmp, static_cast<size_t>(r.ptr - tmp));
-    return;
   }
   put_double_slow(o, v);
 }

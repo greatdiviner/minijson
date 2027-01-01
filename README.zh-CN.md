@@ -62,7 +62,7 @@
 minijson.h                      全部公开 API，一个文件
 third_party/yyjson/yyjson.h     随仓库的内核，头
 third_party/yyjson/yyjson.c     随仓库的内核，实现
-dev/gate.sh                     11 道门禁，你可以自己跑
+dev/gate.sh                     14 道门禁，你可以自己跑
 dev/conformance.cpp             3912 条正确性断言
 dev/bench.sh                    本 README 里的六库基准
 dev/bench_rest.cpp              本 README 里的每请求基准
@@ -279,8 +279,9 @@ dev/bench_rest.cpp              本 README 里的每请求基准
 - **数字类型：** 非负整数被内核存为 unsigned；装不进 `int64_t` 时报 `kind::uinteger`，装得进报 `kind::integer`。`as<int64_t>()` 两者都能读。
 - **NaN 与无穷序列化为 `null`。** JSON 没有这两个值，写 `nan`/`inf` 会产出任何标准解析器都读不回的文档。内存里的 double 保持原值，只有写出的字节是 `null`，易用 C++ 基线也是这么做。
 - **dump 时的字符串转义：** 控制字符输出为 `\u001F`（大写十六进制），`0x7F` 不转义，输出与内核写器逐字节相同 —— 基准里按语料校验过 `identical`。
+- **dump 时的数字格式：** 整数与浮点都走内核自己的格式化器（`yyjson_write_number`），所以同一个数字经 `doc`、`view`、`value` 写出的字节完全相同 —— 包括 `1e308`、`5e-324`、`-0.0` 这些极端值。基准里按语料校验（`value==kernel yes`），模糊门禁再和裸内核写器对拍一遍。
 - **`dump_view` 生命周期：** 返回的 `std::string_view` 指向线程本地缓冲，在同线程下一次 dump 时失效。需要更久就拷出来，或改用 `dump_to`。
-- **线程安全：** 多线程读同一个 `doc` 是安全的（TSan 门禁）。修改 `value` 不安全。每个线程各有自己的 `dump_view` 缓冲。
+- **线程安全：** 多线程读同一个 `doc` 是安全的（TSan 门禁）。修改 `value` 不安全，而且失败形态并不体面：并发写同一个 `value` 会在它的子节点 `std::vector` 上竞争，结果是树被写坏、size/capacity 对不上、或者在 `realloc` 内部崩掉 —— 不会给你抛异常。门禁里 TSan 恰好抓到过一次这类竞争，但别把它当成许可。跨线程共享 `value` 只能读；要写就每个线程各持一份拷贝（`value` 是真正的值类型，拷贝彼此独立）。每个线程各有自己的 `dump_view` 缓冲。
 - **深度：** 内核用显式栈读取，解析不吃调用栈 —— 10 万层也能解析。递归的只有两条路径：`to_value()`（深拷贝，约 2 万层会耗尽 8 MB 栈（2 万层可正常拷贝，2.5 万层崩））与 `value::parse`/`reload` 背后的建树器（对内核树做递归遍历，按设计 512 层封顶，超深输入干净失败而不是冲爆栈）。处理不可信输入时先查 `mjs::nesting_depth(s)`：一遍扫描，字符串里的括号不参与。
 - **文档大小无上限。** 2 MB 单字符串与 10 万元素数组都在门禁覆盖内。
 - **生命周期：** `view` 借用它的 `doc`。保住 `doc` 活着，也不要在一个 view 的 doc 已经销毁后再 dump 它。

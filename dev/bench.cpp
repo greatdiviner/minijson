@@ -539,6 +539,11 @@ int main(int argc, char** argv) {
     const std::string rc = raw::dump(re, -1, cap);
     const std::string oi = d.dump(2);
     const std::string ri = raw::dump(re, 2, cap);
+    // value 侧也必须与内核字节相同：它有自己的写器（紧凑/缩进逐字段拼装），
+    // 浮点格式已改为复用内核的 yyjson_write_number，所以这一条是真能过的，
+    // 而不是"看起来差不多"。
+    const std::string vc = value.dump();
+    const std::string vi = value.dump(2);
     std::string mc;
     {
       padded_string out(s.size() + 64);
@@ -594,9 +599,9 @@ int main(int argc, char** argv) {
            100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i, t_yy_i / t_v_i);
     printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f  yyjson %.2f  rapidjson %.2f\n",
            t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p, t_yy_p ? mb / t_yy_p : 0, t_rj_p ? mb / t_rj_p : 0);
-    printf("  identical  compact %s  indent2 %s  minify==view %s   semantic yyjson %s  rapidjson %s\n",
-           oc == rc ? "yes" : "NO", oi == ri ? "yes" : "NO", mc == oc ? "yes" : "NO",
-           sem(yyc, oc), sem(rjc, oc));
+    printf("  identical  compact %s  indent2 %s  value==kernel %s  minify==view %s   semantic yyjson %s  rapidjson %s\n",
+           oc == rc ? "yes" : "NO", oi == ri ? "yes" : "NO", (vc == rc && vi == ri) ? "yes" : "NO",
+           mc == oc ? "yes" : "NO", sem(yyc, oc), sem(rjc, oc));
   }
   printf("\n(sink=%lld)\n", g_sink);
   return 0;

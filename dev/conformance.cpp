@@ -1131,10 +1131,22 @@ int main(int argc, char** argv) {
     int sum = 0;
     for (int i = 0; i < 3; ++i) sum += d.get_path(p, ec).as<int>();
     CHECK(sum == 297);
-    // 值层同样支持
-    mjs::value v = d.to_value();
-    CHECK(v.find_path(p)->as<int>() == 99);
-    CHECK(v.get_path(p, ec)->as<int>() == 99);
+    // 超长路径、以及键里带 '.' / '[' 的歧义：token 化不能有长度上限，也不能误切
+    {
+      const std::string lk(4000, 'x');
+      const std::string text = "{\"" + lk + "\":{\"c\":5},\"a.b[0]\":7,\"p[q]\":8}";
+      auto dd = mjs::doc::parse(text);
+      CHECK(dd.valid() && dd.size() == 3);
+      mjs::path lp(lk + ".c");
+      CHECK(lp.valid());
+      mjs::err e2 = mjs::err::ok;
+      CHECK(dd.get_path(lp, e2).as<int>() == 5 && e2 == mjs::err::ok);
+      CHECK(dd["a.b[0]"].as<int>() == 7);      // 字面键优先，不当路径
+      CHECK(dd["p[q]"].as<int>() == 8);
+      auto vv = dd.to_value();
+      CHECK(vv.find_path(lp)->as<int>() == 5);
+      CHECK(vv.find("a.b[0]")->as<int>() == 7);
+    }
   }
 
   // =========================================================================

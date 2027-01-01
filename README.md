@@ -62,7 +62,7 @@ There are two ways to get a fast JSON library in C++ today, and both cost you so
 minijson.h                      the whole public API, one file
 third_party/yyjson/yyjson.h     bundled kernel, header
 third_party/yyjson/yyjson.c     bundled kernel, implementation
-dev/gate.sh                     11 gates, run them yourself
+dev/gate.sh                     14 gates, run them yourself
 dev/conformance.cpp             3912 correctness assertions
 dev/bench.sh                    the six-library benchmark in this README
 dev/bench_rest.cpp              the per-request benchmark in this README
@@ -279,8 +279,9 @@ Where a row is blank, the operation does not exist rather than existing and fail
 - **Number typing:** non-negative integers are stored as unsigned by the kernel; `kind::uinteger` is reported when they do not fit in `int64_t`, and `kind::integer` when they do. `as<int64_t>()` works on both.
 - **NaN and infinity serialize as `null`.** JSON has no such values, and emitting `nan`/`inf` would produce a document no standard parser can read back. The double keeps its value in memory; only the bytes written are `null`, which is also what the ergonomic C++ baseline does.
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in the benchmark's `identical` check.
+- **Number formatting on dump:** integers and reals go through the kernel's own formatter (`yyjson_write_number`), so the same number produces the same bytes through `doc`, `view` and `value` — including `1e308`, `5e-324` and `-0.0`. Verified per corpus in the benchmark (`value==kernel yes`), and cross-checked against the raw kernel writer by the fuzz gate.
 - **`dump_view` lifetime:** the returned `std::string_view` points into a per-thread buffer and is invalidated by the next dump on that thread. Copy it, or use `dump_to`, if you need it longer.
-- **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not. Each thread gets its own `dump_view` buffer.
+- **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not, and the failure mode is not graceful: concurrent writes to the same `value` race on its child `std::vector`, so you get a corrupted tree, a mismatched size/capacity pair, or a crash inside `realloc` — not an exception. The gate happens to catch one such race under TSan; do not read that as permission. Share a `value` across threads by reading only, or give each thread its own copy (`value` is a real value type, so a copy is independent). Each thread gets its own `dump_view` buffer.
 - **Depth:** the kernel reads with an explicit stack, so parsing is not capped by the call stack — 100 000 levels parse fine. Two recursive paths are: `to_value()` (a deep copy, which exhausts an 8 MB stack at about 20 000 levels (20 000 parses and copies fine, 25 000 crashes)) and the tree builder behind `value::parse`/`reload` (a recursive walk over the kernel tree, capped at 512 levels by design, so deep input fails cleanly instead of overflowing the stack). For untrusted input, check `mjs::nesting_depth(s)` first: one pass, brackets inside strings ignored.
 - **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
 - **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not `dump` a view after its doc is gone.
