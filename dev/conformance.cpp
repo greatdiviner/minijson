@@ -1198,6 +1198,20 @@ int main(int argc, char** argv) {
     auto big2 = mjs::doc::parse(dbig.dump());
     CHECK(static_cast<bool>(big2) && big2.size() == 100000);
     CHECK_STR(dbig.dump(), big);
+
+    // 嵌套层数扫描：字符串里的括号不参与，深嵌套能提前识别
+    CHECK(mjs::nesting_depth("[[1]]") == 2);
+    CHECK(mjs::nesting_depth("{\"a\":\"[[[[\"}") == 1);
+    CHECK(mjs::nesting_depth("1") == 0);
+    {
+      std::string deep500(500, '[');
+      deep500 += "1";
+      deep500 += std::string(500, ']');
+      CHECK(mjs::nesting_depth(deep500) == 500);
+      auto d500 = mjs::doc::parse(deep500);
+      CHECK(static_cast<bool>(d500));
+      CHECK(d500.to_value().size() == 1);  // 500 层递归拷贝在栈预算内
+    }
   }
 
   // =========================================================================

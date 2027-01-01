@@ -279,6 +279,8 @@ Where a row is blank, the operation does not exist rather than existing and fail
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in the benchmark's `identical` check.
 - **`dump_view` lifetime:** the returned `std::string_view` points into a per-thread buffer and is invalidated by the next dump on that thread. Copy it, or use `dump_to`, if you need it longer.
 - **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not. Each thread gets its own `dump_view` buffer.
+- **Depth:** the kernel reads with an explicit stack, so parsing is not capped by the call stack — 100 000 levels parse fine. Two recursive paths are: `to_value()` (a deep copy, which exhausts an 8 MB stack at about 20 000 levels (20 000 parses and copies fine, 25 000 crashes)) and `value::parse` (its own recursive-descent builder, which stops at 512 levels). For untrusted input, check `mjs::nesting_depth(s)` first: one pass, brackets inside strings ignored.
+- **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
 - **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not `dump` a view after its doc is gone.
 
 ## Stability and support

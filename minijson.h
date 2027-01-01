@@ -97,6 +97,26 @@ enum class err : uint8_t {
 // 注释开关。parse(s, comments::allow) 在调用点自解释，parse(s, true) 不自解释。
 enum class comments : uint8_t { reject = 0, allow = 1 };
 
+// 一遍扫描求最大嵌套层数：只数 { 与 [ ，字符串内容与转义不参与。
+// 用途是决定「要不要对不可信输入调用 to_value()」：内核解析用显式栈、不递归，
+// 任意深度都安全；而 to_value() 是递归深拷贝，约 2 万层会耗尽调用栈。
+inline size_t nesting_depth(std::string_view s) noexcept {
+  size_t depth = 0, max = 0;
+  bool in_str = false, esc = false;
+  for (const char c : s) {
+    if (in_str) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') in_str = false;
+      continue;
+    }
+    if (c == '"') in_str = true;
+    else if (c == '{' || c == '[') { ++depth; if (depth > max) max = depth; }
+    else if ((c == '}' || c == ']') && depth) --depth;
+  }
+  return max;
+}
+
 inline const char* err_name(err e) {
   switch (e) {
     case err::ok: return "ok";
