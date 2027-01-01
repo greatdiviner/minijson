@@ -1799,6 +1799,30 @@ int main(int argc, char** argv) {
   }
 
 
+  // ---- value 的失败态：valid() 必须能区分"解析失败"与"合法 null" ----
+  {
+    auto bad = mjs::value::parse("not json");
+    auto nul = mjs::value::parse("null");
+    CHECK(!bad.valid());
+    CHECK(nul.valid());
+    CHECK(bad.is_null() && nul.is_null());            // 只看类型区分不了
+    CHECK_STR(bad.dump(), "null");
+    CHECK_STR(nul.dump(), "null");                    // 只看输出也区分不了
+    mjs::err ec{};
+    auto bad2 = mjs::value::parse("not json", ec);
+    CHECK(ec == mjs::err::bad_syntax);
+    CHECK(!bad2.valid());
+    CHECK(mjs::value::parse(R"({"a":1})").valid());
+
+    // 合法 null 文档写进去之后仍是合法 null 文档
+    mjs::value w = mjs::value::parse("null");
+    CHECK(w.valid());
+    CHECK_STR(w.dump(), "null");
+    CHECK(!mjs::value::parse("").valid());            // 空输入也是失败
+    CHECK(!mjs::value::parse("[").valid());
+  }
+
+
   // =========================================================================
   std::printf("\n---------- 汇总 ----------\n通过 %d 项，失败 %d 项（%s）\n", pass(), fail(),
               fail() == 0 ? "全部一致" : "有失败，见上方 FAIL 行");

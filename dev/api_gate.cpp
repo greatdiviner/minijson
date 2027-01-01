@@ -60,6 +60,8 @@ MJS_HAS(has_key_index, std::declval<const T&>().key(size_t(0)));
 MJS_HAS(has_clear, std::declval<T&>().clear());
 MJS_HAS(has_to_value, std::declval<const T&>().to_value());
 MJS_HAS(has_raw_member, std::declval<const T&>().raw());
+MJS_HAS(has_ok_member, std::declval<const T&>().ok());
+MJS_HAS(has_valid_member, std::declval<const T&>().valid());
 #undef MJS_HAS
 
 // 内核指针只能从 detail::raw() 出，不能挂在 view/value_ref 上：
@@ -71,6 +73,15 @@ static_assert(!has_raw_member<mjs::value>::value, "value 不该有 raw() 成员"
 static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::view>())), yyjson_val*>);
 static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::value_ref>())),
                              yyjson_mut_val*>);
+
+// valid() 是四个类型唯一的"我手里有没有文档"入口。doc 里曾有一个同名同义的 ok()，
+// 那是两次拼写同一个意图，已删；value 曾完全没有这个入口，导致"解析失败"与"合法 null"
+// 从外部无法区分（dump 都写 null，is_null 都为真），已补上。
+static_assert(!has_ok_member<mjs::doc>::value, "doc 不该再有 ok()，只用 valid()");
+static_assert(has_valid_member<mjs::doc>::value, "doc 必须有 valid()");
+static_assert(has_valid_member<mjs::view>::value, "view 必须有 valid()");
+static_assert(has_valid_member<mjs::value_ref>::value, "value_ref 必须有 valid()");
+static_assert(has_valid_member<mjs::value>::value, "value 必须有 valid()：失败态必须能区分");
 
 // path 只回答"编译成功了吗"：size/operator[]/token 都是内部遍历用的名字
 template <class T, class = void> struct has_path_size : std::false_type {};
@@ -196,10 +207,12 @@ MJS_ALL_THREE(sy_dump_to_string);
 MJS_ALL_THREE(sy_to_value);
 MJS_ALL_THREE(sy_elements_size);   // 遍历范围自己回答 size()/empty()，三层同形
 MJS_ALL_THREE(sy_items_empty);
-// 唯一的例外，且有理由：value 永远有效，它只有"值是不是 null"，而 null 是合法 JSON。
-// 给 value 造 valid() 会把"null"讲成"无效"，那是错的。所以这里是"必须缺"。
+// 四个类型都有 valid()，语义统一为"我手里有没有一份文档"，不是"值是不是 null"。
+// value 一度被定为"必须缺"：理由是 null 是合法 JSON。但那样一来 parse 失败交回的
+// 默认构造 value 与合法 "null" 文档从外部不可区分（is_null 都为真、dump 都写 null），
+// 失败态变成静默的。所以改为必须有，并在下面第 14 段把它钉死。
 static_assert(sy_valid<mjs::view>::value && sy_valid<mjs::doc>::value, "view/doc 必须有 valid()");
-static_assert(!sy_valid<mjs::value>::value, "value 不该有 valid()（null 是合法值，不是无效）");
+static_assert(sy_valid<mjs::value>::value, "value 必须有 valid()：否则失败态无法区分");
 #undef MJS_ALL_THREE
 #undef MJS_HAS
 
@@ -388,7 +401,22 @@ int main() {
     ck(read_probe(sub.root()) == read_probe(sub.to_value()), "同一段只读算法对 view 与 value 结果一致");
   }
 
-  // ---- 14. 版本号 -----------------------------------------------------
+  // ---- 14. value 的失败态必须可区分：valid() 区分"解析失败"与"合法 null" ----
+  {
+    auto bad = mjs::value::parse("not json");
+    auto nul = mjs::value::parse("null");
+    ck(!bad.valid(), "解析失败 → valid() 为假");
+    ck(nul.valid(), "合法 null → valid() 为真");
+    ck(bad.is_null() && nul.is_null(), "两者 is_null() 都为真：只看类型区分不了");
+    ck(bad.dump() == "null" && nul.dump() == "null", "两者 dump 都是 null：这正是需要 valid() 的原因");
+    mjs::err ec{};
+    auto bad2 = mjs::value::parse("not json", ec);
+    ck(ec == mjs::err::bad_syntax && !bad2.valid(), "错误码路径同样给 valid()==false");
+    auto good = mjs::value::parse(R"({"a":1})");
+    ck(good.valid(), "成功解析 → valid() 为真");
+  }
+
+  // ---- 15. 版本号 -----------------------------------------------------
   ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
 
   if (g_bad == 0) {

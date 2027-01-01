@@ -888,10 +888,10 @@ class view {
   T as(T def = T{}) const {
     if constexpr (std::is_same_v<T, std::string>) return std::string(sv(def));
     else if constexpr (std::is_same_v<T, std::string_view>) {
-      static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
+      static_assert(!sizeof(T), "as<T> cannot return std::string_view: use sv() or sv(def) — a view is borrowed, not converted");
     }
     else if constexpr (std::is_same_v<T, const char*>) {
-      static_assert(!sizeof(T), "const char* 请用 sv() 或 as<std::string>()：生命周期无法由一个指针表达");
+      static_assert(!sizeof(T), "as<T> cannot return const char*: use sv() or as<std::string>() — a bare pointer cannot express ownership");
     }
     else if constexpr (std::is_same_v<T, bool>) return bl(def);
     else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
@@ -901,7 +901,7 @@ class view {
     }
     else {
       static_assert(!sizeof(T),
-                    "as<T> 只覆盖标量；容器转换先 to_value()，或遍历 elements() / items()");
+                    "as<T> covers scalars only: call to_value() for a container, or walk elements() / items()");
     }
   }
 
@@ -1148,13 +1148,13 @@ class doc {
 
   static doc parse(std::string_view s, err& ec, source_policy sp) {
     doc d = parse(s, sp);
-    ec = d.ok() ? err::ok : err::bad_syntax;
+    ec = d.valid() ? err::ok : err::bad_syntax;
     return d;
   }
 
   static doc parse_insitu(std::string&& s, err& ec) {
     doc d = parse_insitu(std::move(s));
-    ec = d.ok() ? err::ok : err::bad_syntax;
+    ec = d.valid() ? err::ok : err::bad_syntax;
     return d;
   }
 
@@ -1191,7 +1191,6 @@ class doc {
   }
 
   bool valid() const { return d_ != nullptr; }
-  bool ok() const { return d_ != nullptr; }
   explicit operator bool() const { return d_ != nullptr; }
 
   // ---- 根视图转发 ----
@@ -1635,10 +1634,10 @@ class value_ref {
   T as(T def = T{}) const {
     if constexpr (std::is_same_v<T, std::string>) return is_string() ? std::string(sv()) : def;
     else if constexpr (std::is_same_v<T, std::string_view>) {
-      static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
+      static_assert(!sizeof(T), "as<T> cannot return std::string_view: use sv() or sv(def) — a view is borrowed, not converted");
     }
     else if constexpr (std::is_same_v<T, const char*>) {
-      static_assert(!sizeof(T), "const char* 请用 sv() 或 as<std::string>()：生命周期无法由一个指针表达");
+      static_assert(!sizeof(T), "as<T> cannot return const char*: use sv() or as<std::string>() — a bare pointer cannot express ownership");
     }
     else if constexpr (std::is_same_v<T, bool>) return is_bool() ? yyjson_mut_get_bool(n_) : def;
     else if constexpr (std::is_integral_v<T>) {
@@ -2030,6 +2029,9 @@ class value {
   }
 
   // ---- 类型判定（转发给句柄，保证三层逐条一致）----
+  // 这个 value 手里有没有一份文档：解析失败（工厂交回默认构造）时为 false。
+  // 合法 JSON "null" 是 true —— 它有一份文档，只是根节点是 null。与 doc/view/value_ref 同名同义。
+  bool valid() const { return d_ != nullptr; }
   kind type() const { return value_ref(d_, root_()).type(); }
   bool is_null() const { return type() == kind::null; }
   bool is_bool() const { return type() == kind::boolean; }
