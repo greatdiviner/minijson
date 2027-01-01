@@ -235,6 +235,13 @@ void walk_nl(const nlohmann::json& j, sig& s, size_t depth) {
 }
 #endif
 
+// 接收者无关的读法：一个模板吃 doc / view / value 三种句柄，答案必须完全相同。
+// 它同时验证 to_value() 在三个类型上都是同一个动词（value 上返回自身引用）。
+template <class J>
+std::string canon_of(const J& j) {
+  return j.to_value().dump() + "|" + j.dump(2) + "|" + std::to_string(j.size());
+}
+
 // 递归比较我们的 view 与 nlohmann 的节点（按 kind 与取值逐项对拍）。
 #if MJ_HAVE_NLOHMANN
 int cmp_nl(mjs::view v, const nlohmann::json& j, int line, const char* path) {
@@ -1415,6 +1422,138 @@ int main(int argc, char** argv) {
       mjs::value mv2 = mjs::value::parse(dd.dump(2));
       CHECK_MSG(!mv2.is_null() && mv2.dump() == mv.dump(), name);
     }
+  }
+
+  // =========================================================================
+  section("T 三层同义性：doc / view / value 同一个读法必须同一个答案");
+  // =========================================================================
+  {
+    // 同一份文档的三个接收者：doc 本身、它的根视图、物化后的可写树
+    const std::string text =
+        R"({"s":"txt","n":-3,"f":1.5,"b":true,"nil":null,"arr":[1,{"z":2},[3]],"dup":1,"dup":2})";
+    auto d = mjs::doc::parse(text);
+    CHECK(d.valid());
+    const mjs::view v = d.root();
+    const mjs::value val = d.to_value();
+
+    // 1) 类型与规模
+    CHECK(v.type() == d.type());
+    CHECK(val.type() == d.type());
+    CHECK(v.size() == d.size());
+    CHECK(val.size() == d.size());
+    CHECK(v.contains("s") == d.contains("s"));
+    CHECK(val.contains("s") == d.contains("s"));
+    CHECK(v.contains("zz") == d.contains("zz"));
+    CHECK(val.contains("zz") == d.contains("zz"));
+
+    // 2) 取值：标量在三个接收者上必须完全同值（含缺省值路径）
+    CHECK(v.sv() == d.sv());
+    CHECK(val.sv() == d.sv());
+    CHECK(v["s"].sv() == "txt");
+    CHECK(val["s"].sv() == "txt");
+    CHECK(v["n"].as<int64_t>() == d["n"].as<int64_t>());
+    CHECK(val["n"].as<int64_t>() == d["n"].as<int64_t>());
+    CHECK(v["n"].as<double>() == val["n"].as<double>());
+    CHECK(v["f"].as<double>() == val["f"].as<double>());
+    CHECK(v["b"].as<bool>() == val["b"].as<bool>());
+    CHECK(v["nil"].is_null() && val["nil"].is_null());
+    CHECK(v["arr"][1]["z"].as<int64_t>() == val["arr"][1]["z"].as<int64_t>());
+    CHECK(v["arr"][2][0].as<int64_t>() == val["arr"][2][0].as<int64_t>());
+    // 缺键：三种接收者的"空"必须等价
+    CHECK(!v["zz"].valid() && !d["zz"].valid());
+    CHECK(val["zz"].is_null());
+    CHECK(v["zz"].sv("D") == "D" && val["zz"].sv("D") == "D");
+    CHECK(v["zz"].as<int64_t>(-1) == -1 && val["zz"].as<int64_t>(-1) == -1);
+    CHECK(v["zz"].type() == mjs::kind::invalid && val["zz"].type() == mjs::kind::null);
+    // 越界下标：同样的"空"
+    CHECK(!v[99].valid() && !d[99].valid());
+    CHECK(val[99].is_null());
+    // 非容器上的读法：一律空，不崩
+    CHECK(v["s"][0].type() == mjs::kind::invalid && val["s"][0].is_null());
+    CHECK(v["s"].size() == 0 && val["s"].size() == 0);          // 字符串长度只走 sv().size()
+    CHECK(v["s"].elements().size() == 0 && val["s"].elements().size() == 0);
+
+    // 3) 路径读法：命中值、错误码、歧义都一致
+    mjs::err ev = mjs::err::ok, ed = mjs::err::ok, ea = mjs::err::ok;
+    CHECK(v.get_path("arr[1].z", ev).as<int64_t>() == 2);
+    CHECK(d.get_path("arr[1].z", ed).as<int64_t>() == 2);
+    CHECK(val.get_path("arr[1].z", ea)->as<int64_t>() == 2);
+    CHECK(ev == ed && ed == ea && ea == mjs::err::ok);
+    CHECK(v.find_path("arr[1].z").as<int64_t>() == val.find_path("arr[1].z")->as<int64_t>());
+    mjs::err e1 = mjs::err::ok, e2 = mjs::err::ok, e3 = mjs::err::ok;
+    CHECK(!v.get_path("arr[9]", e1).valid() && e1 == mjs::err::no_such_index);
+    CHECK(!d.get_path("arr[9]", e2).valid() && e2 == mjs::err::no_such_index);
+    CHECK(val.get_path("arr[9]", e3) == nullptr && e3 == mjs::err::no_such_index);
+    mjs::err b1 = mjs::err::ok, b2 = mjs::err::ok, b3 = mjs::err::ok;
+    const mjs::path bad("a..b");
+    CHECK(!v.get_path(bad, b1).valid() && b1 == mjs::err::bad_path);
+    CHECK(!d.get_path(bad, b2).valid() && b2 == mjs::err::bad_path);
+    CHECK(val.get_path(bad, b3) == nullptr && b3 == mjs::err::bad_path);
+    mjs::err t1 = mjs::err::ok, t2 = mjs::err::ok, t3 = mjs::err::ok;
+    CHECK(!v.get_path("s.x", t1).valid() && t1 == mjs::err::type_mismatch);
+    CHECK(!d.get_path("s.x", t2).valid() && t2 == mjs::err::type_mismatch);
+    CHECK(val.get_path("s.x", t3) == nullptr && t3 == mjs::err::type_mismatch);
+
+    // 4) 遍历：键序与元素序一致
+    std::vector<std::string> kv, ka;
+    for (auto [k, c] : v.items()) kv.emplace_back(k);
+    for (auto [k, c] : val.items()) ka.emplace_back(k);
+    CHECK(kv == ka);
+    CHECK(kv.size() == d.size());
+    CHECK(v.items().size() == val.items().size());
+    std::vector<int64_t> ev2, ea2;
+    for (auto c : v["arr"].elements()) ev2.push_back(c.type() == mjs::kind::integer ? c.as<int64_t>() : -1);
+    for (auto& c : val["arr"].elements()) ea2.push_back(c.type() == mjs::kind::integer ? c.as<int64_t>() : -1);
+    CHECK(ev2 == ea2);
+    CHECK(v["arr"].elements().size() == val["arr"].elements().size());
+
+    // 5) 序列化：三层逐字节一致（紧凑 + 缩进），dump_to 同内容
+    CHECK_STR(v.dump(), d.dump());
+    CHECK_STR(val.dump(), d.dump());
+    CHECK_STR(v.dump(2), d.dump(2));
+    CHECK_STR(val.dump(2), d.dump(2));
+    CHECK(d.dump() != d.dump(2));
+    std::string s1, s2, s3;
+    d.dump_to(s1);
+    v.dump_to(s2);
+    val.dump_to(s3);
+    CHECK(s1 == s2 && s2 == s3);
+
+    // 6) 物化：同一个动词，三层结果可互换（这一条正是 1.5.3 补上的 value::to_value）
+    CHECK_STR(d.to_value().dump(), d.dump());
+    CHECK_STR(v.to_value().dump(), d.dump());
+    CHECK_STR(val.to_value().dump(), d.dump());
+
+    // 6b) 重复键：物化绝不折叠，四层（doc / view / to_value / value::parse）必须同形
+    CHECK(val.size() == 8);                       // 8 个成员，含两个 dup
+    CHECK(val.contains("dup"));
+    CHECK(val["dup"].as<int64_t>() == 1);         // 查找 first-wins，与 doc/view 同判
+    CHECK(val.dump() == d.dump());                // 两份都留着，字节一致
+    CHECK(mjs::value::parse(d.dump()).dump() == d.dump());
+    CHECK(mjs::value::parse(d.dump()).size() == val.size());
+
+    // 7) 读绝不写：const value 上反复读，规模与内容都不许变
+    {
+      const mjs::value& cval = val;
+      const std::size_t n0 = cval.size();
+      const std::string d0 = cval.dump();
+      for (int i = 0; i < 5; ++i) {
+        (void)cval["zz"];
+        (void)cval["arr"][0];
+        (void)cval[99];
+        (void)cval.find_path("arr[1]");
+        (void)cval.contains("nope");
+      }
+      CHECK(cval.size() == n0);
+      CHECK(cval.dump() == d0);
+      // 而 doc / view 本来就不可能被读改写
+      CHECK_STR(d.dump(), d0);
+      CHECK_STR(v.dump(), d0);
+    }
+
+    // 8) 泛型：一个模板函数吃三种接收者，答案必须相同
+    CHECK_STR(canon_of(d), canon_of(v));
+    CHECK_STR(canon_of(v), canon_of(val));
   }
 
   // =========================================================================

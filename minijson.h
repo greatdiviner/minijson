@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 2
+#define MINIJSON_VERSION_PATCH 3
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -524,6 +524,7 @@ class view {
     iter_t end() const { return ok_ ? iter_t(a_.end()) : iter_t{}; }
     bool valid() const { return ok_; }
     size_t size() const { return ok_ ? a_.size() : 0; }
+    bool empty() const { return size() == 0; }
     simdjson::dom::array a_{};
     bool ok_ = false;
   };
@@ -548,6 +549,7 @@ class view {
     iter_t end() const { return ok_ ? iter_t(o_.end()) : iter_t{}; }
     bool valid() const { return ok_; }
     size_t size() const { return ok_ ? o_.size() : 0; }
+    bool empty() const { return size() == 0; }
     simdjson::dom::object o_{};
     bool ok_ = false;
   };
@@ -651,7 +653,10 @@ class view {
       if constexpr (std::is_signed_v<T>) return static_cast<T>(i64(int64_t(def)));
       else return static_cast<T>(u64(uint64_t(def)));
     }
-    else { static_assert(!sizeof(T), "unsupported type"); }
+    else {
+      static_assert(!sizeof(T),
+                    "as<T> 只覆盖标量；容器转换先 to_value()，或遍历 elements() / items()");
+    }
   }
 
   // ---- 路径 ----
@@ -1027,6 +1032,8 @@ template <class K, class T, class C, class A> struct is_map<std::map<K, T, C, A>
 
 class value {
  private:
+  friend class view;   // 物化（view::to_value）要按原顺序追加成员，而不是走会覆盖的 operator[]
+
   // 四个遍历范围类型内部化（与 view 侧同一决定）：range-for 用 auto 接住，
   // 调用方不必命名 citems_t / celements_t 这种"const 版加个 c 前缀"的名字。
   struct items_t {
@@ -1039,6 +1046,9 @@ class value {
     };
     it begin() const { return {&j_, 0}; }
     it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
+    // 与 view 的 items_t 同形：范围自己回答"有多少"，不必回到容器上问
+    size_t size() const { return j_.k_ == kind::object ? j_.v_.size() / 2 : 0; }
+    bool empty() const { return size() == 0; }
    private:
     value& j_;
   };
@@ -1052,6 +1062,8 @@ class value {
     };
     it begin() const { return {&j_, 0}; }
     it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
+    size_t size() const { return j_.k_ == kind::object ? j_.v_.size() / 2 : 0; }
+    bool empty() const { return size() == 0; }
    private:
     const value& j_;
   };
@@ -1059,6 +1071,8 @@ class value {
     explicit elements_t(value& j) : j_(j) {}
     value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
     value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
+    size_t size() const { return j_.k_ == kind::array ? j_.v_.size() : 0; }
+    bool empty() const { return size() == 0; }
    private:
     value& j_;
   };
@@ -1066,6 +1080,8 @@ class value {
     explicit celements_t(const value& j) : j_(j) {}
     const value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
     const value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
+    size_t size() const { return j_.k_ == kind::array ? j_.v_.size() : 0; }
+    bool empty() const { return size() == 0; }
    private:
     const value& j_;
   };
@@ -1279,6 +1295,11 @@ class value {
     }
     else return def;
   }
+
+  // 物化：view/doc 上 to_value() 是"借 -> 造"，value 本身就是那棵树，直接给自身引用。
+  // 动词在三个类型上同名，泛型代码才写得出来：
+  //   template <class J> void f(const J& j) { auto v = j.to_value(); }   // 三层都能编
+  const value& to_value() const { return *this; }
 
   // ---- 比较 ----
   bool operator==(const value& o) const {
@@ -1745,8 +1766,15 @@ inline value view::to_value() const {
   if (!valid()) return value();
   switch (type()) {
     case kind::object: {
+      // 直接按顺序追加键值对，不走 operator[]：后者同名覆盖，会把重复键折成一个，
+      // 于是 d.to_value() 的成员数与 dump() 对不上（value::parse 本身是保留重复的）。
       value o = value::empty_object();
-      for (auto kv : items()) o[kv.first] = kv.second.to_value();
+      o.v_.reserve(size() * 2);
+      for (auto kv : items()) {
+        o.v_.push_back(value(kv.first));
+        o.v_.push_back(kv.second.to_value());
+      }
+      o.ht_.clear();     // 索引表按新布局懒重建（obj_pos 发现为空就自己 rehash）
       return o;
     }
     case kind::array: {

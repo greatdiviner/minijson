@@ -224,7 +224,25 @@ mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 不抛异常�
 - **不做 CBOR / UBJSON / MessagePack / SAX 适配器。**
 - **不留第二拼写。** 没有 `as_int` / `as_double` / `str`（那是 `as<T>(def)`）、没有 `FILE*` sink 与 `operator<<` / `>>`（那是 `dump_to(os)`）、没有 `parse_into`（那是 `reload`）、没有 `emplace_back`（那是 `push_back`）、没有 `key(i)`（不存在按下标取值，它只能配一半）、没有 `clear()`（一个词在三种 kind 上是三种意思）、也没有 `path::size` / `path::empty` / `path::operator[]`（`path` 只回答一个问题：编译成功了吗）。每一条删除都由 `dev/api_gate.cpp` 在编译期断言。
 - **不做 `at()` / `count()`。** `operator[]` 与 `find()` 读但不创建，`contains()` 问在不在；这里什么都不抛，`at()` 没有意义。
-- **重复键：** 查找时第一个胜出（`{"a":1,"a":2}` 上 `d["a"]` 得 1）；每一份都留在遍历顺序与 `dump()` 里（nlohmann 会静默丢掉前一个）。
+- **重复键：** 查找时第一个胜出（`{"a":1,"a":2}` 上 `d["a"]` 得 1）；每一份都留在遍历顺序、`dump()` 与 `to_value()` 之后（nlohmann 会静默丢掉前一个）。
+
+## 一个动词，三种接收者
+
+`doc`、`view`、`value` 用同一套名字回答同一批问题，所以对着其中任何一个写的模板，换另外两个也能编、答案也一样。`dev/api_gate.cpp` 在编译期断言这十六个共有动词三层都存在；`dev/conformance.cpp` 的 T 组把同一份文档喂给三个接收者，逐条逐字节比对答案。
+
+| 你想做的事 | 三层上唯一的那种写法 |
+|---|---|
+| 读一个键 | `x["k"]` —— 只读，缺键给空句柄 |
+| 写一个键 | `v["k"] = ...` —— 只有非 const 的 `value& operator[]` 会插入 |
+| 问键在不在 | `x.contains("k")` —— 引用永不为空，所以 `value` 上 `x["missing"]` 回答不了这个问题 |
+| 读到的值缺失 | `view`/`doc` 给无效句柄，`value` 给 `null()`；`sv(def)` / `as<T>(def)` 两种都覆盖 |
+| 物化 | `x.to_value()` —— 在 `value` 上返回自身，不拷贝、不分配 |
+
+仍然不同的部分是所有权，不是命名，而且是有意的：
+
+- **读绝不写。** `doc` 与 `view` 根本没有写入口，`const value` 的 `operator[]` 返回 `null()` 而不是插入——读一万次，规模与字节都不变（有断言）。
+- **唯一缺 `valid()` 的地方。** `value` 永远有效，它只有"值是不是 null"，而 `null` 是合法 JSON。把 null 与无效区分开正是 `view`/`doc` 上 `valid()` 的职责，在 `value` 上那样讲就是错的。
+- **唯一保留的形态差异，前面已经论证过。** `find_path` / `get_path` 在 `view`/`doc` 上给句柄、在 `value` 上给指针，因为 `value` 没有句柄类型；两者在未命中时都可判假，所以 `if (!x)` 到处都成立。
 
 ## 值得知道的语义
 
@@ -265,10 +283,10 @@ bash dev/gate.sh                  # 10 项门禁：头文件自包含、-Wall -W
                                   # -fno-exceptions 可编、5 个语料的读层黄金对拍、
                                   # 写层往返、单头文件检查、显式依赖检查、
                                   # 命名契约、CMake 配置且版本来自头文件、
-                                  # conformance（A–S 十九组 3845 条断言：接受/拒绝、取值、
+                                  # conformance（A–T 二十组 3916 条断言：接受/拒绝、取值、
                                   # 序列化黄金字节、与裸 simdjson 差分、随机树、深度与
                                   # 规模、数值保真、修改、互转）
-NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # 同上，外加与 nlohmann 的差分（3979 条）
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # 同上，外加与 nlohmann 的差分（4050 条）
 MJ_GATE_CMAKE=1 bash dev/gate.sh  # 同上，外加 CMake 全量构建与 ctest（多约 30 秒）
 g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
     third_party/simdjson/simdjson.cpp -o conformance && ./conformance   # 单独跑这套用例

@@ -103,9 +103,12 @@ static_assert(!has_shr<mjs::value>::value, "value 不该有 operator>>（reload 
 // 解析入口在 doc 与 value 上完全对称：造新值 parse，覆盖自身 reload；不带 out 形参
 static_assert(!has_parse_into<mjs::value>::value, "value::parse_into 已并入 reload");
 static_assert(!has_emplace_back<mjs::value>::value, "value::emplace_back 已并入 push_back");
-// 物化只有一个入口，而且是成员：调用方手上只有句柄，成员能被补全提示看到
-static_assert(has_to_value<mjs::view>::value && has_to_value<mjs::doc>::value, "view/doc 都要有 to_value()");
-static_assert(!has_to_value<mjs::value>::value, "value 本身就是树，不该有 to_value()");
+// 物化只有一个入口，而且是成员：调用方手上只有句柄，成员能被补全提示看到。
+// 三个类型同名词：view/doc 是"借 -> 造"，value 是"自身"，于是泛型代码三层通吃。
+static_assert(has_to_value<mjs::view>::value && has_to_value<mjs::doc>::value &&
+              has_to_value<mjs::value>::value, "view/doc/value 都要有 to_value()");
+static_assert(std::is_same_v<decltype(std::declval<const mjs::value&>().to_value()), const mjs::value&>,
+              "value::to_value() 必须返回自身引用（零成本），不能是拷贝");
 // key(i) 没有配对的"按下标取值"，是半个 API；clear() 在三种 kind 上是三种意思 —— 都删
 static_assert(!has_key_index<mjs::value>::value, "value::key(i) 已删");
 static_assert(!has_clear<mjs::value>::value, "value::clear() 已删");
@@ -119,6 +122,64 @@ static_assert(!has_elements_t<mjs::view>::value && !has_items_t<mjs::view>::valu
 static_assert(!has_elements_t<mjs::value>::value && !has_items_t<mjs::value>::value &&
               !has_citems_t<mjs::value>::value && !has_celements_t<mjs::value>::value,
               "value 的范围类型已内部化");
+
+// ============================================================================
+//  三层同义面：doc / view / value 上都支持的操作必须同名同义存在，
+//  少一处就等于"同一行代码换掉接收者就编不过或答案不同"。
+// ============================================================================
+#define MJS_HAS(NAME, EXPR)                                         \
+  template <class T, class = void> struct NAME : std::false_type {}; \
+  template <class T>                                                \
+  struct NAME<T, std::void_t<decltype(EXPR)>> : std::true_type {}
+#define MJS_ALL_THREE(NAME)                                                          \
+  static_assert(NAME<mjs::view>::value, "view 缺 " #NAME);                            \
+  static_assert(NAME<mjs::doc>::value, "doc 缺 " #NAME);                              \
+  static_assert(NAME<mjs::value>::value, "value 缺 " #NAME)
+
+MJS_HAS(sy_type, std::declval<const T&>().type());
+MJS_HAS(sy_is_number, std::declval<const T&>().is_number());
+MJS_HAS(sy_is_structured, std::declval<const T&>().is_structured());
+MJS_HAS(sy_size, std::declval<const T&>().size());
+MJS_HAS(sy_empty, std::declval<const T&>().empty());
+MJS_HAS(sy_contains, std::declval<const T&>().contains(std::declval<std::string_view>()));
+MJS_HAS(sy_index_key, std::declval<const T&>()[std::declval<std::string_view>()]);
+MJS_HAS(sy_index_pos, std::declval<const T&>()[size_t(0)]);
+MJS_HAS(sy_get_ec, std::declval<const T&>().get(std::declval<std::string_view>(), std::declval<mjs::err&>()));
+MJS_HAS(sy_find_path_sv, std::declval<const T&>().find_path(std::declval<std::string_view>()));
+MJS_HAS(sy_get_path_ec, std::declval<const T&>().get_path(std::declval<std::string_view>(), std::declval<mjs::err&>()));
+MJS_HAS(sy_elements, std::declval<const T&>().elements());
+MJS_HAS(sy_items, std::declval<const T&>().items());
+MJS_HAS(sy_dump_indent, std::declval<const T&>().dump(2));
+MJS_HAS(sy_dump_to_string, std::declval<const T&>().dump_to(std::declval<std::string&>()));
+MJS_HAS(sy_to_value, std::declval<const T&>().to_value());
+MJS_HAS(sy_elements_size, std::declval<const T&>().elements().size());
+MJS_HAS(sy_items_empty, std::declval<const T&>().items().empty());
+MJS_HAS(sy_valid, std::declval<const T&>().valid());
+
+MJS_ALL_THREE(sy_type);
+MJS_ALL_THREE(sy_is_number);
+MJS_ALL_THREE(sy_is_structured);
+MJS_ALL_THREE(sy_size);
+MJS_ALL_THREE(sy_empty);
+MJS_ALL_THREE(sy_contains);
+MJS_ALL_THREE(sy_index_key);
+MJS_ALL_THREE(sy_index_pos);
+MJS_ALL_THREE(sy_get_ec);
+MJS_ALL_THREE(sy_find_path_sv);
+MJS_ALL_THREE(sy_get_path_ec);
+MJS_ALL_THREE(sy_elements);
+MJS_ALL_THREE(sy_items);
+MJS_ALL_THREE(sy_dump_indent);
+MJS_ALL_THREE(sy_dump_to_string);
+MJS_ALL_THREE(sy_to_value);
+MJS_ALL_THREE(sy_elements_size);   // 遍历范围自己回答 size()/empty()，三层同形
+MJS_ALL_THREE(sy_items_empty);
+// 唯一的例外，且有理由：value 永远有效，它只有"值是不是 null"，而 null 是合法 JSON。
+// 给 value 造 valid() 会把"null"讲成"无效"，那是错的。所以这里是"必须缺"。
+static_assert(sy_valid<mjs::view>::value && sy_valid<mjs::doc>::value, "view/doc 必须有 valid()");
+static_assert(!sy_valid<mjs::value>::value, "value 不该有 valid()（null 是合法值，不是无效）");
+#undef MJS_ALL_THREE
+#undef MJS_HAS
 
 int main() {
   std::printf("api_gate：命名契约\n");
@@ -254,8 +315,38 @@ int main() {
   ck(!reused.reload("{oops", ec) && ec == mjs::err::bad_syntax, "doc::reload(s,ec) 给 bad_syntax");
   ck(reused.reload(R"({"k":2})", ec) && ec == mjs::err::ok, "doc::reload(s,ec) 给 ok");
 
+  // ---- 12b. 三层同义面：同一份文档、同一条路径，三种接收者给出同一个答案 ----
+  {
+    const mjs::doc td = mjs::doc::parse(R"({"k":[1,{"z":2}],"s":"txt","n":-3,"nil":null})");
+    const mjs::view tv = td.root();
+    const mjs::value tval = td.to_value();
+    ck(td["s"].sv() == tv["s"].sv() && tv["s"].sv() == tval["s"].sv(), "三层 sv() 同值");
+    ck(td["n"].as<int64_t>() == tv["n"].as<int64_t>() && tv["n"].as<int64_t>() == tval["n"].as<int64_t>(),
+       "三层 as<T> 同值");
+    ck(td["k"][1]["z"].as<int64_t>() == 2 && tv["k"][1]["z"].as<int64_t>() == 2 &&
+           tval["k"][1]["z"].as<int64_t>() == 2, "三层嵌套下沉同值");
+    ck(td.dump() == tv.dump() && tv.dump() == tval.dump(), "三层 dump() 逐字节一致");
+    ck(td.dump(2) == tval.dump(2), "三层 dump(indent) 逐字节一致");
+    ck(td.size() == tval.size() && td.contains("k") == tval.contains("k"), "三层 size()/contains() 一致");
+    ck(td.find_path("k[1].z").as<int64_t>() == tval.find_path("k[1].z")->as<int64_t>(), "三层 find_path 同值");
+    // 物化：三层同一个动词，结果可互换
+    ck(td.to_value().dump() == tv.to_value().dump() && tv.to_value().dump() == tval.to_value().dump(),
+       "三层 to_value() 结果一致（value 上返回自身）");
+    // 读单键永不插入：view/doc 与 const value 上都要保持 size 不变
+    const mjs::value& cval = tval;
+    const std::size_t before = cval.size();
+    ck(!tv["zz"].valid(), "view 读缺失给无效视图");
+    ck(!td["zz"].valid(), "doc 读缺失给无效视图");
+    ck(cval["zz"].is_null(), "const value 读缺失给 null 引用");
+    ck(cval.size() == before, "const value 上 operator[] 绝不插入");
+    // 写只在非 const value 上发生，且是同一个运算符
+    mjs::value& mval = const_cast<mjs::value&>(tval);
+    mval["zz"] = 1;
+    ck(mval.size() == before + 1 && mval["zz"].as<int64_t>() == 1, "非 const value 的 operator[] 才插入");
+  }
+
   // ---- 13. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.5.2") == 0, "版本 1.5.2");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.5.3") == 0, "版本 1.5.3");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

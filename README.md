@@ -224,7 +224,25 @@ Ten of eleven are a tie or a win for this library on usage alone. The one extra 
 - **No CBOR / UBJSON / MessagePack / SAX adapters.**
 - **No second spellings.** There is no `as_int` / `as_double` / `str` (that is `as<T>(def)`), no `FILE*` sink or `operator<<` / `>>` (that is `dump_to(os)`), no `parse_into` (that is `reload`), no `emplace_back` (that is `push_back`), no `key(i)` (there is no value-by-index to pair it with), no `clear()` (one word, three meanings, depending on the kind), and no `path::size` / `path::empty` / `path::operator[]` (a `path` answers exactly one question: does it compile). `dev/api_gate.cpp` asserts each removal at compile time.
 - **No `at()` / `count()`.** `operator[]` and `find()` read without creating, `contains()` asks; nothing throws, so `at()` has no meaning here.
-- **Duplicate keys:** the first one wins on lookup (`d["a"]` on `{"a":1,"a":2}` gives 1); every copy stays in iteration order and in `dump()` (nlohmann silently drops the earlier one).
+- **Duplicate keys:** the first one wins on lookup (`d["a"]` on `{"a":1,"a":2}` gives 1); every copy stays in iteration order, in `dump()` and after `to_value()` (nlohmann silently drops the earlier one).
+
+## One verb, three receivers
+
+`doc`, `view` and `value` answer the same questions with the same names, so a template written against one of them compiles against all three and returns the same answer. `dev/api_gate.cpp` asserts all sixteen shared verbs on all three types at compile time; `dev/conformance.cpp` group T runs one document through all three receivers and compares every answer byte for byte.
+
+| What you want | The one spelling on all three |
+|---|---|
+| read a key | `x["k"]` — read-only, a missing key gives an empty handle |
+| write a key | `v["k"] = ...` — only the non-const `value& operator[]` inserts |
+| ask if a key is there | `x.contains("k")` — a reference is never null, so `x["missing"]` cannot answer this on `value` |
+| a missing value | `view`/`doc` give an invalid handle, `value` gives `null()`; `sv(def)` / `as<T>(def)` cover both |
+| materialize | `x.to_value()` — on `value` it returns itself, no copy, no allocation |
+
+What is left different is ownership, not naming, and it is deliberate:
+
+- **Reads never write.** `doc` and `view` have no write path at all, and `const value`'s `operator[]` returns `null()` instead of inserting — reading ten thousand times leaves size and bytes unchanged (asserted).
+- **One absence of `valid()`.** `value` is always valid; it only has "is the value null", and `null` is a legal JSON value. Telling "null" from "invalid" is what `valid()` is for on `view`/`doc`, and it would be a lie on `value`.
+- **One shape difference, already argued above.** `find_path` / `get_path` hand back a handle on `view`/`doc` and a pointer on `value`, because `value` has no handle type; both are falsy on a miss, so `if (!x)` works everywhere.
 
 ## Semantics worth knowing
 
@@ -265,10 +283,10 @@ bash dev/gate.sh                  # 10 gates: self-contained header, warning-cle
                                   # -fno-exceptions build, read-layer golden match over 5 corpora,
                                   # write-layer round trip, single-header check, explicit dependency,
                                   # naming contract, CMake configure with the version read from the header,
-                                  # conformance (A-S, 3845 assertions: accept/reject, values, serialization
+                                  # conformance (A-T, 3916 assertions: accept/reject, values, serialization
                                   # golden bytes, differential vs bare simdjson, random trees, depth and
                                   # scale, number fidelity, mutation, conversions)
-NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # the same, plus the differential against nlohmann (3979)
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # the same, plus the differential against nlohmann (4050)
 MJ_GATE_CMAKE=1 bash dev/gate.sh  # the same plus a full CMake build and ctest (about 30s more)
 g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
     third_party/simdjson/simdjson.cpp -o conformance && ./conformance   # run the suite alone
