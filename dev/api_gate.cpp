@@ -72,6 +72,8 @@ MJS_HAS(has_to_value, std::declval<const T&>().to_value());
 MJS_HAS(has_raw_member, std::declval<const T&>().raw());
 MJS_HAS(has_ok_member, std::declval<const T&>().ok());
 MJS_HAS(has_valid_member, std::declval<const T&>().valid());
+MJS_HAS(has_opts_parse, T::parse(std::declval<std::string_view>(), std::declval<const mjs::parse_opts&>()));
+MJS_HAS(has_reload_insitu, std::declval<T&>().reload_insitu(std::declval<std::string>()));
 #undef MJS_HAS
 
 // 内核指针只能从 detail::raw() 出，不能挂在 view/value_ref 上：
@@ -92,6 +94,34 @@ static_assert(has_valid_member<mjs::doc>::value, "doc 必须有 valid()");
 static_assert(has_valid_member<mjs::view>::value, "view 必须有 valid()");
 static_assert(has_valid_member<mjs::value_ref>::value, "value_ref 必须有 valid()");
 static_assert(has_valid_member<mjs::value>::value, "value 必须有 valid()：失败态必须能区分");
+
+// 解析选项只有一个形状：doc 与 value 收同一个聚合体，两个开关不再各自变成位置参数。
+// 这里同时钉住"聚合体、无隐式转换构造"—— 否则 parse(s, source_policy::keep) 会二义。
+static_assert(std::is_aggregate_v<mjs::parse_opts>, "parse_opts 必须是聚合体（可写 {policy, cs}）");
+static_assert(!std::is_convertible_v<mjs::source_policy, mjs::parse_opts>,
+              "parse_opts 不能由 source_policy 隐式构造，否则 parse(s, sp) 与 parse(s, opts) 二义");
+static_assert(!std::is_convertible_v<mjs::comments, mjs::parse_opts>, "parse_opts 不能由 comments 隐式构造");
+static_assert(std::is_same_v<decltype(mjs::parse_opts{}.policy), mjs::source_policy>, "parse_opts::policy 类型");
+static_assert(std::is_same_v<decltype(mjs::parse_opts{}.cs), mjs::comments>, "parse_opts::cs 类型");
+static_assert(mjs::parse_opts{}.policy == mjs::source_policy::drop &&
+              mjs::parse_opts{}.cs == mjs::comments::reject,
+              "parse_opts 的默认值必须是 drop + reject（默认档 = 推荐用法）");
+// 注释是能力不是风格：读侧写侧都要能开（1.0.0 之前 doc 开不了，是缺口）
+static_assert(has_opts_parse<mjs::doc>::value, "doc::parse 要收 parse_opts（含 comments）");
+static_assert(has_opts_parse<mjs::value>::value, "value::parse 要收 parse_opts");
+// 就地重解析与就地解析对称：parse_insitu 有，reload 侧就必须有 reload_insitu
+static_assert(has_reload_insitu<mjs::doc>::value, "doc::reload_insitu 要有（与 parse_insitu 对称）");
+static_assert(!has_reload_insitu<mjs::value>::value,
+              "value 不该有 reload_insitu：树在自己的 arena 里，没有就地解析这回事");
+// 写侧追加返回句柄：四个写动词（push_back / emplace_back / add / insert）同一套返回值，
+// 否则 push_back(x) 之后还得再 v[v.size()-1] 查一次
+static_assert(std::is_same_v<decltype(std::declval<mjs::value&>().push_back(1)), mjs::value_ref>,
+              "value::push_back 必须返回 value_ref");
+static_assert(std::is_same_v<decltype(std::declval<mjs::value_ref&>().push_back(1)), mjs::value_ref>,
+              "value_ref::push_back 必须返回 value_ref");
+static_assert(std::is_same_v<decltype(std::declval<mjs::value&>().push_back(std::declval<const mjs::value&>())),
+                             mjs::value_ref>,
+              "value::push_back(value) 也要返回 value_ref");
 
 // path 只回答"编译成功了吗"：size/operator[]/token 都是内部遍历用的名字
 template <class T, class = void> struct has_path_size : std::false_type {};

@@ -12,6 +12,33 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Nothing yet. Anything that changes the public surface waits for 2.0.0.
 
+### Planned for 2.0.0 (breaking, recorded now so it is not forgotten)
+
+公开面在 1.x 冻结，下面每一条都要改公开面，所以现在只登记、不动代码。
+它们都是"能主动产出错误答案"或"语义漏"，不是风格偏好。
+
+- **Delete `view::dump_reserve(indent, reserve, no_esc)`.** With `no_esc = true`
+  it emits strings without escaping — invalid JSON — and `reserve` leaks an
+  allocation hint into the API. `dump_to(char*, cap)` already covers the use.
+- **`const` receivers must hand out read-only handles.** Today
+  `const value& j = ...; j["a"] = 1;` compiles: the `const` overload of
+  `operator[]` returns a writable `value_ref`. 2.0.0 makes it return a
+  read-only node handle.
+- **Fold `source_policy` into `parse_opts`.** The standalone overload set
+  (`parse(s, sp)`, `reload(s, sp)`, …) exists only for 1.x compatibility; the
+  options struct is the shape that can grow.
+- **Decide the fate of `i64/u64/dbl/bl`.** They are public on `view`, private
+  (`i64_/…`) on `value_ref`, absent on `value`: three idioms for one thing,
+  and `as<int64_t>()` already compiles to the same tag switch. 2.0.0 either
+  makes them uniform on all four or demotes all of them into `detail`.
+- **`value::to_value()` should have an rvalue overload.** It returns
+  `const value&` today, while the `view`/`doc` versions return by value; a
+  `&&` overload makes `std::move(j).to_value()` a move instead of a copy.
+- **Document `doc`'s root forwarding as generated vocabulary.** `doc` exposes
+  ~28 read members that are `root()` forwards. Keeping them is the right call
+  ergonomically; the 2.0.0 work is to state the rule ("the doc's read
+  vocabulary is the root's") so the two never drift apart.
+
 ## [1.0.0] — 2027-01-02
 
 First production release. A single header (`minijson.h`, C++17) over the bundled
@@ -56,6 +83,16 @@ is zero on the read path and near-zero on the write path.
 - **Diagnostics**: `mjs::err` with `ok / no_such_key / no_such_index /
   type_mismatch / bad_path / bad_syntax`, `bad_pos` byte offsets,
   `mjs::nesting_depth(s)` for bounding untrusted input before recursive copies.
+- **`mjs::parse_opts{policy, cs}`**: one options struct instead of positional
+  switches, accepted by `doc::parse` and `value::parse` (and their `reload`
+  forms). `comments::allow` therefore works on the read side too — before this,
+  a commented config file could be read by `value` but not by `doc`, which was a
+  capability gap rather than a style choice.
+- **`doc::reload_insitu(std::string&&)`**: the in-place re-parse for a loop that
+  hands in a fresh buffer per frame, mirroring `parse_insitu`.
+- **`push_back` returns the node it appended** (`value_ref`) on `value` and
+  `value_ref`. It was the only write verb returning `void`; appending and then
+  writing the new element no longer needs a second `v[v.size() - 1]` lookup.
 
 ### Changed
 
@@ -91,7 +128,7 @@ is zero on the read path and near-zero on the write path.
   header, zero warnings under `-Wall -Wextra -Wpedantic`, `-fno-exceptions
   -fno-rtti`, view/value gates against the kernel byte for byte, single public
   header, explicit kernel dependency, naming contract, single-source CMake
-  version, conformance (**5 022 751 checks**), TSan, ASan, README-as-compiled-
+  version, conformance (**5 022 773 checks**), TSan, ASan, README-as-compiled-
   probe, differential fuzz, libFuzzer (CI), C++17 build, the method × handle ×
   kind matrix (**1 542 cells**), the write-verb behaviour gate, and the
   real-protocol corpus gate (14 payloads, 7 519 nodes, 1 778 sampled paths).

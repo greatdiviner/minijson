@@ -1162,25 +1162,84 @@ int main(int argc, char** argv) {
   }
 
   // =========================================================================
-  section("O 注释：只有 value 能放行，doc 一律拒绝");
+  section("O 注释与解析选项：默认拒绝、显式 allow 放行；doc 与 value 同一套入口");
   // =========================================================================
   {
     const char* with_line = "{\"a\":1} // trailing";
     const char* with_block = "{/*c*/\"a\":1}";
+    // 默认档（reject）：读侧写侧都拒绝
     CHECK(!mjs::doc::parse(with_line));
+    CHECK(!mjs::value::parse(with_line));
     CHECK(!mjs::doc::parse(with_block));
-    auto v1 = mjs::value::parse("[1,2] // note", mjs::comments::allow);
-    CHECK(v1.is_array() && v1.size() == 2);
-    auto v2 = mjs::value::parse("/*a*/[1,2]", mjs::comments::allow);
-    CHECK(v2.is_array() && v2.size() == 2);
-    auto v3 = mjs::value::parse("[1,2] // note");        // 默认拒绝
-    CHECK(v3.is_null());
-    mjs::value rv = mjs::value::parse("[1]");
-    CHECK(rv.reload("[1,2] /*x*/", mjs::comments::allow));
-    CHECK(rv.size() == 2);
+    CHECK(!mjs::value::parse(with_block));
+
+    const mjs::parse_opts allow_c{mjs::source_policy::drop, mjs::comments::allow};
+    const mjs::parse_opts keep_c{mjs::source_policy::keep, mjs::comments::allow};
+    // doc 读侧现在读得进注释：1.0.0 之前这是能力缺口（同一份配置文件 value 读得进、doc 读不进）
+    {
+      mjs::err ec = mjs::err::bad_syntax;
+      auto d = mjs::doc::parse(with_line, ec, allow_c);
+      CHECK(ec == mjs::err::ok && d.valid() && d["a"].as<int>() == 1);
+      auto d2 = mjs::doc::parse(with_block, keep_c);
+      CHECK(d2.valid() && d2["a"].as<int>() == 1 && d2.has_source());   // keep 仍然可回放
+      CHECK_STR(d2.source(), with_block);
+      size_t bp = 7;
+      auto d3 = mjs::doc::parse(with_line, ec, bp, mjs::parse_opts{});  // 默认档：带偏移地失败
+      CHECK(!d3.valid() && ec == mjs::err::bad_syntax && bp > 0);
+      mjs::doc dd;
+      CHECK(dd.reload(with_line, allow_c) && dd["a"].as<int>() == 1);
+      CHECK(!dd.reload(with_block, mjs::parse_opts{}));
+    }
+    // value 写侧：同一套 opts 形状；policy 在这里被忽略（value 自持可变树，没有源文本可留）
+    {
+      auto v1 = mjs::value::parse("[1,2] // note", mjs::comments::allow);
+      CHECK(v1.is_array() && v1.size() == 2);
+      auto v2 = mjs::value::parse("/*a*/[1,2]", mjs::comments::allow);
+      CHECK(v2.is_array() && v2.size() == 2);
+      auto v3 = mjs::value::parse("[1,2] // note");        // 默认拒绝
+      CHECK(v3.is_null());
+      auto v4 = mjs::value::parse("/*a*/[1,2]", allow_c);
+      CHECK(v4.is_array() && v4.size() == 2);
+      mjs::err ec = mjs::err::bad_syntax;
+      size_t bp = 0;
+      auto v5 = mjs::value::parse("[1,2] // note", ec, bp, allow_c);
+      CHECK(ec == mjs::err::ok && v5.size() == 2 && bp == 0);
+      mjs::value rv = mjs::value::parse("[1]");
+      CHECK(rv.reload("[1,2] /*x*/", mjs::comments::allow));
+      CHECK(rv.size() == 2);
+      CHECK(rv.reload("[3,4] /*x*/", allow_c) && rv.size() == 2);
+    }
+    // reload_insitu：换一片缓冲就地重解析；旧句柄全部悬垂（与 reload 同一条约定）
+    {
+      mjs::doc d;
+      CHECK(d.reload("{\"a\":[1]}"));
+      std::string buf = "{\"a\":[2,3]}";
+      buf.reserve(buf.size() + 8);                     // 有尾部余量 -> 真就地
+      CHECK(d.reload_insitu(std::move(buf)));
+      CHECK(d["a"].size() == 2 && d["a"][1].as<int>() == 3);
+      CHECK(!d.has_source());                          // 就地解析：源文本被改写，不可回放
+      std::string bad = "{\"a\":}";
+      mjs::err ec = mjs::err::ok;
+      CHECK(!d.reload_insitu(std::move(bad), ec) && ec == mjs::err::bad_syntax);
+    }
+    // push_back 现在把刚落的那个节点交回来（四个写动词里原本只有它返回 void）
+    {
+      mjs::value arr = mjs::value::empty_array();
+      mjs::value_ref h = arr.push_back(7);
+      CHECK(h.valid() && h.as<int>() == 7);
+      h = 8;                                           // 句柄就是数组里的那个节点
+      CHECK(arr[0].as<int>() == 8);
+      auto h2 = arr.push_back(mjs::value("x"));
+      CHECK(h2.valid() && h2.as<std::string>() == "x");
+      auto h3 = arr.push_back(true);
+      CHECK(h3.valid() && h3.as<bool>() == true);
+      auto h4 = arr.push_back(std::string_view("sv"));
+      CHECK(h4.as<std::string>() == "sv");
+      auto h5 = arr.push_back(2.5);
+      CHECK(h5.as<double>() == 2.5);
+    }
   }
 
-  // =========================================================================
   section("P 深度与规模：深嵌套、大数组、大对象");
   // =========================================================================
   {

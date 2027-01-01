@@ -110,6 +110,27 @@ int main() {
           R"([1,2.5,true,"lit","s","sv",7,[1,2.5,true,"lit","s","sv",7],[9,8],{"k":1},{"name":"bob","age":30,"score":0.0,"active":false,"nums":[],"tags":[],"main_tag":{"name":"","weight":0},"counters":{}}])"),
        "B1 push_back 全类型");
     ck(v["arr"].size() == 11, "B2 push_back 计数");
+
+    // B3：push_back 把刚落的节点交回来，句柄就是数组里的那一个（对它写等于改数组）
+    value arr = value::empty_array();
+    value_ref h = arr.push_back(42);
+    ck(h.valid() && h.as<int>() == 42, "B3 push_back 返回有效句柄");
+    h = 43;
+    ck(arr[0].as<int>() == 43, "B4 句柄与数组元素同址（写句柄即写元素）");
+    value_ref h2 = arr.push_back(value(1));
+    ck(h2.as<int>() == 1, "B5 push_back(value) 也返回句柄");
+    value_ref h3 = arr.push_back(true);
+    ck(h3.as<bool>() == true, "B6 push_back(bool) 句柄");
+    value_ref h4 = arr.push_back(std::string_view("sv"));
+    ck(h4.as<std::string>() == "sv", "B7 push_back(string_view) 句柄");
+    value_ref h5 = arr.push_back(2.5);
+    ck(h5.as<double>() == 2.5, "B8 push_back(real) 句柄");
+    value_ref h6 = arr.push_back(std::vector<int>{1, 2});
+    ck(h6.is_array() && h6.size() == 2, "B9 push_back(vector) 句柄");
+    ck(arr.size() == 6, "B10 push_back 累计计数");
+    // 非数组上的 push_back：静默无效（返回无效句柄），不抛不错
+    value scalar = 1;
+    ck(!scalar.push_back(2).valid() && scalar.as<int>() == 1, "B11 非数组 push_back 无效");
   }
 
   // ---------- C. emplace_back：先长空位再就地填 ----------

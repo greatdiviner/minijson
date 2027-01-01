@@ -1319,6 +1319,17 @@ enum class source_policy {
   drop   // 不留源文本，source() 为空；分配次数与裸内核一致
 };
 
+// 解析选项：把"留不留源文本"与"允不允许注释"合成一个参数。
+// 两个开关如果都做成位置参数，调用点会变成 parse(s, false, true) —— 没人读得懂；
+// 而重载全排列是 2×2=4 个，再加 bad_pos 就是 8 个。
+// 用法：doc::parse(s, mjs::parse_opts{source_policy::keep, comments::allow});
+// 注意这里故意是聚合体、没有隐式转换构造，所以 parse(s, source_policy::keep) 不会
+// 变成二义；要指定其中一项就写全（另一项用默认值）。
+struct parse_opts {
+  source_policy policy = source_policy::drop;
+  comments cs = comments::reject;
+};
+
 class doc {
  public:
   doc() = default;
@@ -1351,26 +1362,9 @@ class doc {
   // keep：留一份源文本，source() 可回放输入。代价是每个文档多一次输入长度大小的
   //   拷贝（小文档上是多一次 malloc），REST 实测 +8%。
   // 「我还能不能回放原文」用 has_source() 查，不要靠记自己传了什么。
-  static doc parse(std::string_view s) { return parse(s, source_policy::drop); }
-
-  static doc parse(std::string_view s, source_policy sp) {
-    doc dd;
-    dd.in_len_ = s.size();
-    if (sp == source_policy::keep) {
-      dd.src_.assign(s);
-      const char* p = dd.src_.data();
-      size_t n = dd.src_.size();
-      skip_bom(p, n);
-      dd.d_ = yyjson_read(p, n, 0);
-    } else {
-      dd.src_ok_ = false;
-      const char* p = s.data();
-      size_t n = s.size();
-      skip_bom(p, n);
-      dd.d_ = yyjson_read(p, n, 0);
-    }
-    return dd;
-  }
+  static doc parse(std::string_view s) { return parse_core_(s, {}, nullptr); }
+  static doc parse(std::string_view s, source_policy sp) { return parse_core_(s, parse_opts{sp, comments::reject}, nullptr); }
+  static doc parse(std::string_view s, const parse_opts& o) { return parse_core_(s, o, nullptr); }
 
   // 接管一块已经建好的缓冲（所有权转移，零额外拷贝）
   static doc adopt(std::string&& s) {
@@ -1421,23 +1415,23 @@ class doc {
     return d;
   }
 
+  // 注释只在显式允许时放行。读侧用 doc 的服务端要读带注释的配置，所以这一格必须
+  // 和 value::parse 一样能开（1.0.0 之前只有 value 能开，是能力缺口不是风格问题）。
+  static doc parse(std::string_view s, err& ec, const parse_opts& o) {
+    doc d = parse(s, o);
+    ec = d.valid() ? err::ok : err::bad_syntax;
+    return d;
+  }
+
   // 解析失败时把出错字节偏移写进 bad_pos（成功时置 0）。没有这个入口，
   // 层里就只能报一个 bad_syntax，调用方拿不到"错在第几个字节"。
   static doc parse(std::string_view s, err& ec, size_t& bad_pos, source_policy sp = source_policy::drop) {
-    doc dd;
-    dd.in_len_ = s.size();
-    const char* p = s.data();
-    size_t n = s.size();
-    skip_bom(p, n);
+    return parse(s, ec, bad_pos, parse_opts{sp, comments::reject});
+  }
+
+  static doc parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
     yyjson_read_err re{};
-    if (sp == source_policy::keep) {
-      dd.src_.assign(s);
-      const char* q = dd.src_.data() + static_cast<size_t>(p - s.data());
-      dd.d_ = yyjson_read_opts(const_cast<char*>(q), n, 0, nullptr, &re);
-    } else {
-      dd.src_ok_ = false;
-      dd.d_ = yyjson_read_opts(const_cast<char*>(p), n, 0, nullptr, &re);
-    }
+    doc dd = parse_core_(s, o, &re);
     if (dd.d_) { ec = err::ok; bad_pos = 0; } else { ec = err::bad_syntax; bad_pos = re.pos; }
     return dd;
   }
@@ -1462,46 +1456,52 @@ class doc {
   }
 
   bool reload(std::string_view s) { return reload(s, source_policy::drop); }
-
-  bool reload(std::string_view s, source_policy sp) {
-    yyjson_doc_free(d_);
-    d_ = nullptr;
-    in_len_ = s.size();
-    if (sp == source_policy::keep) {
-      src_.assign(s);
-      src_ok_ = true;
-      const char* p = src_.data();
-      size_t n = src_.size();
-      skip_bom(p, n);
-      d_ = yyjson_read(p, n, 0);
-    } else {
-      src_.clear();
-      src_ok_ = false;
-      const char* p = s.data();
-      size_t n = s.size();
-      skip_bom(p, n);
-      d_ = yyjson_read(p, n, 0);
-    }
-    return d_ != nullptr;
-  }
+  bool reload(std::string_view s, source_policy sp) { return reload(s, parse_opts{sp, comments::reject}); }
 
   bool reload(std::string_view s, err& ec) { return reload(s, ec, source_policy::drop); }
 
   bool reload(std::string_view s, err& ec, source_policy sp) {
-    const bool r = reload(s, sp);
-    ec = r ? err::ok : err::bad_syntax;
-    return r;
+    return reload(s, ec, parse_opts{sp, comments::reject});
+  }
+
+  bool reload(std::string_view s, const parse_opts& o) {
+    doc d = parse_core_(s, o, nullptr);
+    const bool ok = d.d_ != nullptr;
+    adopt_(d);
+    return ok;
+  }
+
+  bool reload(std::string_view s, err& ec, const parse_opts& o) {
+    size_t bp = 0;                 // 不带 bad_pos 的入口：偏移只在本函数内消化
+    return reload(s, ec, bp, o);
   }
 
   bool reload(std::string_view s, err& ec, size_t& bad_pos, source_policy sp = source_policy::drop) {
-    doc d = parse(s, ec, bad_pos, sp);
-    yyjson_doc_free(d_);
-    d_ = d.d_;
-    d.d_ = nullptr;   // 所有权已经搬过来
-    src_ = std::move(d.src_);
-    src_ok_ = d.src_ok_;
-    in_len_ = d.in_len_;
-    return ec == err::ok;
+    return reload(s, ec, bad_pos, parse_opts{sp, comments::reject});
+  }
+
+  bool reload(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
+    yyjson_read_err re{};
+    doc d = parse_core_(s, o, &re);
+    const bool ok = d.d_ != nullptr;
+    adopt_(d);
+    ec = ok ? err::ok : err::bad_syntax;
+    bad_pos = ok ? 0 : re.pos;
+    return ok;
+  }
+
+  // 就地重载：长连接上每帧换一片缓冲、还想免掉一次拷入时用这条（与 parse_insitu 同口径，
+  // 输入会被改写、source() 不再可回放；有尾部余量才真就地）。
+  bool reload_insitu(std::string&& s) {
+    doc d = parse_insitu(std::move(s));
+    const bool ok = d.d_ != nullptr;
+    adopt_(d);
+    return ok;
+  }
+  bool reload_insitu(std::string&& s, err& ec) {
+    const bool r = reload_insitu(std::move(s));
+    ec = r ? err::ok : err::bad_syntax;
+    return r;
   }
 
   bool valid() const { return d_ != nullptr; }
@@ -1603,6 +1603,38 @@ class doc {
   std::string src_;    // 只在 keep 策略下持有；内核不引用它（非 insitu 已实测自持）
   size_t in_len_ = 0;  // 输入长度，供输出容量估计；不随 drop 丢失
   bool src_ok_ = true; // false = source() 不可回放（drop / insitu）
+
+  // 唯一的内核解析入口：policy（留不留源）与 comments（放不放注释）都在这里落地，
+  // 上面每个公开重载都只是它的参数投影 —— 这样新增一个开关不会变成重载排列组合。
+  static doc parse_core_(std::string_view s, const parse_opts& o, yyjson_read_err* re) {
+    doc dd;
+    dd.in_len_ = s.size();
+    const yyjson_read_flag flg = o.cs == comments::allow ? YYJSON_READ_ALLOW_COMMENTS : 0;
+    if (o.policy == source_policy::keep) {
+      dd.src_.assign(s);
+      dd.src_ok_ = true;
+      const char* p = dd.src_.data();
+      size_t n = dd.src_.size();
+      skip_bom(p, n);
+      dd.d_ = yyjson_read_opts(const_cast<char*>(p), n, flg, nullptr, re);
+    } else {
+      dd.src_ok_ = false;
+      const char* p = s.data();
+      size_t n = s.size();
+      skip_bom(p, n);
+      dd.d_ = yyjson_read_opts(const_cast<char*>(p), n, flg, nullptr, re);
+    }
+    return dd;
+  }
+  // 把刚解析好的临时 doc 整体搬进 *this（reload / reload_insitu 共用）
+  void adopt_(doc& d) {
+    yyjson_doc_free(d_);
+    d_ = d.d_;
+    d.d_ = nullptr;          // 所有权已经搬过来
+    src_ = std::move(d.src_);
+    src_ok_ = d.src_ok_;
+    in_len_ = d.in_len_;
+  }
 };
 
 namespace detail {
@@ -2204,14 +2236,16 @@ class value_ref {
   }
 
   // ---- 追加 / 插入 / 删除 ----
-  void push_back(const value& x);
+  // 追加返回刚落的那个节点：写侧四个动词（push_back / emplace_back / add / insert）
+  // 里原本只有 push_back 返回 void，于是 push_back(x) 之后要再 v[v.size()-1] 查一次。
+  value_ref push_back(const value& x);
   // 标量、字符串、结构体、容器：直接落一个节点。
   // 旧实现只收 const value&，于是 push_back(1) 要先造一份完整 value（含 mut_doc）
   // 再深拷进数组 —— 实测 31 ns/次，而内核直接建节点是 1.8 ns。
   template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
-  void push_back(const T& x) {
-    if (!d_ || !to_arr_()) return;
-    arr_add_(x);
+  value_ref push_back(const T& x) {
+    if (!d_ || !to_arr_()) return {};
+    return value_ref(d_, arr_add_val_(x));
   }
   // 在数组末尾长一个 null 并把它的句柄交出来：建"数组里的对象"不必再造临时 value
   //   v.emplace_back()["id"] = 1;
@@ -2378,8 +2412,11 @@ class value_ref {
   }
   // 标量与字符串走内核的"建节点 + 挂上去"单调用（add_int / add_strn …）。
   // 通用路径是 node_of(建节点) + arr_add_val(挂上去) 两次调用，热路径上就是多一次调用开销。
+  // 返回刚落的节点。标量/字符串仍然走内核的"建节点 + 挂上去"单调用（add_int /
+  // add_strcpy …），只有需要句柄时才回头取尾（内核数组是向量，O(1) 定位，
+  // 实测不进噪声地板）：这样"追加但不要句柄"的老用法不变贵。
   template <class T>
-  void arr_add_(const T& x) {
+  yyjson_mut_val* arr_add_val_(const T& x) {
     using U = std::decay_t<T>;
     if constexpr (std::is_same_v<U, bool>) {
       yyjson_mut_arr_add_bool(d_, n_, x);
@@ -2392,10 +2429,15 @@ class value_ref {
       yyjson_mut_arr_add_strcpy(d_, n_, detail::cstr_of(x));
     } else if constexpr (std::is_convertible_v<const U&, std::string_view>) {
       const std::string_view sv = x;
-      yyjson_mut_arr_add_val(n_, yyjson_mut_strncpy(d_, sv.data() ? sv.data() : "", sv.size()));
+      yyjson_mut_val* node = yyjson_mut_strncpy(d_, sv.data() ? sv.data() : "", sv.size());
+      yyjson_mut_arr_add_val(n_, node);
+      return node;
     } else {
-      yyjson_mut_arr_add_val(n_, detail::node_of(d_, x));
+      yyjson_mut_val* node = detail::node_of(d_, x);
+      yyjson_mut_arr_add_val(n_, node);
+      return node;
     }
+    return yyjson_mut_arr_get(n_, yyjson_mut_arr_size(n_) - 1);
   }
   // 无论原来是什么，变成空对象（合并语义用）
   void reset_obj_() {
@@ -2623,9 +2665,9 @@ class value {
   }
 
   // ---- 修改 ----
-  void push_back(const value& x) { write_().push_back(x); }
+  value_ref push_back(const value& x) { return write_().push_back(x); }
   template <class T, std::enable_if_t<!std::is_same_v<std::decay_t<T>, value>, int> = 0>
-  void push_back(const T& x) { write_().push_back(x); }
+  value_ref push_back(const T& x) { return write_().push_back(x); }
   value_ref emplace_back() { return write_().emplace_back(); }
   template <class T>
   value_ref add(std::string_view key, const T& x) { return write_().add(key, x); }
@@ -2710,7 +2752,20 @@ class value {
     ec = err::ok;
     return t;
   }
+  // 与 doc 同一套入口：写侧解析也收 parse_opts。policy 在这里没有意义 ——
+  // value 的树本来就是自己 arena 里的可变副本，没有"源文本"可言（source() 也不存在），
+  // 只取 cs。留着同一套形状是为了让"读侧/写侧"的调用点长得一样。
+  static value parse(std::string_view s, const parse_opts& o) { return parse(s, o.cs); }
+  static value parse(std::string_view s, err& ec, const parse_opts& o) { return parse(s, ec, o.cs); }
+  static value parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
+    return parse(s, ec, bad_pos, o.cs);
+  }
   bool reload(std::string_view s, comments c = comments::reject) { return parse_impl(s, *this, c); }
+  bool reload(std::string_view s, const parse_opts& o) { return parse_impl(s, *this, o.cs); }
+  bool reload(std::string_view s, err& ec, const parse_opts& o) { return reload(s, ec, o.cs); }
+  bool reload(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
+    return reload(s, ec, bad_pos, o.cs);
+  }
   bool reload(std::string_view s, err& ec, comments c = comments::reject) {
     const bool r = parse_impl(s, *this, c);
     ec = r ? err::ok : err::bad_syntax;
@@ -2913,11 +2968,13 @@ inline value_ref& value_ref::operator=(std::initializer_list<value> il) {
   assign_(yyjson_mut_val_mut_copy(d_, tmp.root_()));
   return *this;
 }
-inline void value_ref::push_back(const value& x) {
-  if (!d_ || !n_) return;
+inline value_ref value_ref::push_back(const value& x) {
+  if (!d_ || !n_) return {};
   if (yyjson_mut_is_null(n_)) assign_(yyjson_mut_arr(d_));
-  if (!yyjson_mut_is_arr(n_)) return;
-  yyjson_mut_arr_add_val(n_, value::clone_into_(d_, x));
+  if (!yyjson_mut_is_arr(n_)) return {};
+  yyjson_mut_val* node = value::clone_into_(d_, x);
+  yyjson_mut_arr_add_val(n_, node);
+  return value_ref(d_, node);
 }
 inline value value_ref::to_value() const {
   if (!n_) return value();

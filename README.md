@@ -22,7 +22,7 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **626** runtime assertion sites + **69** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 751** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
+| Evidence | **656** runtime assertion sites + **82** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 751** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
@@ -71,7 +71,7 @@ One rule, applied everywhere:
 
 | Verb | Meaning | Allocates |
 | --- | --- | --- |
-| `parse` / `parse_insitu` / `reload` / `adopt` | build a document | yes, once (the input copy is opt-in) |
+| `parse` / `parse_insitu` / `reload` / `reload_insitu` / `adopt` | build a document | yes, once (the input copy is opt-in) |
 | `operator[]`, `find_path`, `items`, `elements` | navigate | no |
 | `is_*` | ask the type | no |
 | `as<T>` / `sv` | read a scalar | `sv` no, `as<std::string>` yes |
@@ -133,7 +133,7 @@ The verbs, in full. All of them exist on `value` and on `value_ref`, with the sa
 | Verb | Does | Notes |
 | --- | --- | --- |
 | `v["k"] = x` / `v[i] = x` | find or create the node, then overwrite it in place | the node's address never changes |
-| `push_back(x)` | append one value to an array | scalars, strings, `value`, `value_ref`, containers, structs |
+| `push_back(x)` | append one value to an array, hand back the node it appended | scalars, strings, `value`, `value_ref`, containers, structs; the handle is the array element itself |
 | `emplace_back()` | append one empty node and hand it back | `v.emplace_back()["id"] = 1` |
 | `add(key, x)` | append one object member, no duplicate check | O(1) per key |
 | `insert(i, x)` | insert at index; past the end appends | O(1) at the end |
@@ -407,7 +407,7 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 
 - **No `operator[]` insertion on `view`.** A view is read-only by construction; insertion is a `value` operation. One type for both is how you get "why did my read allocate".
 - **No implicit conversions.** `as<T>(def)` is explicit and carries its own default; nothing converts to `std::string` behind your back, and `as<std::string_view>` is a compile error that points you at `sv()`.
-- **No JSON5, no comments by default.** `parse` takes `comments::reject` unless you ask otherwise, and only `value::parse` can be told to allow them.
+- **No JSON5, no comments by default.** Comments are off unless you ask: `mjs::parse_opts{source_policy::drop, comments::allow}` on either `doc::parse` or `value::parse`. A comment-permitting parse is a deliberate, visible argument, never a global toggle.
 - **No streaming parser.** This is a DOM library. If you need SAX, use the kernel directly — it is right there in `third_party/`.
 - **No compatibility aliases.** The names are allowed to change until they are right; keeping old ones would defeat the naming rule above.
 - **No hidden copy.** `doc` never duplicates your input unless you asked for `keep` (the default does not); the write paths never round-trip through an intermediate buffer except `dump()`.
@@ -446,6 +446,7 @@ Where a row is blank the operation does not exist, rather than existing and fail
 - **`parse_insitu` takes your buffer.** The in-situ parser needs `YYJSON_PADDING_SIZE` (8) writable bytes past the end. If your buffer has them (`reserve(size + 8)`), the kernel decodes in place: string values point into your bytes, escapes are decoded over them, and `source()` stays empty. If it does not, the library does **not** reallocate your buffer just to make padding room — the kernel keeps its own copy instead, so the call still skips the layer's copy and `source()` remains available. Either way it never parses twice: with room it copies no input at all, without room it copies once, exactly as `keep` does.
 - **`valid()` means "do I hold a document", not "is the value null".** On `value`, `parse("null")` is valid and `parse("not json")` is not — without `valid()` the two were indistinguishable, since both reported `is_null()` and both dumped `null`.
 - **`reload()` replaces the whole document; every `view` and `value_ref` obtained before it is dangling.** Handles are borrows, not owners: re-acquire after `reload`, and do not hold one across it. This is the same rule as a `vector` iterator across `clear()`.
+- **One options struct, not two switches in position.** `parse_opts{policy, cs}` is the same shape on `doc::parse` and `value::parse`; `value` ignores `policy` because its tree is already a private copy with no source text to keep. `doc::reload_insitu` mirrors `parse_insitu` for the re-parse loop.
 - **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
 - **Number typing:** the kernel stores every non-negative integer as unsigned, but this layer reports `kind::integer` whenever the value fits `int64_t` and `kind::uinteger` only past that — so `3` and `-3` are both `integer`, and `is_int()` is true for both. `as<int64_t>()` and `as<uint64_t>()` read either storage. (nlohmann calls every non-negative number unsigned, so `is_number_unsigned()` differs between the two libraries; `is_int()` and `as<T>()` agree.)
 - **`as<T>` never wraps.** If the stored value cannot be represented in `T` — `2^64-1` read as `int64_t`, `-5` read as `uint64_t`, `3e9` read as `int32_t`, `1e300` read as anything integral — you get the default you passed, not a truncated or two's-complement value. nlohmann casts and wraps in exactly these cells; that difference is deliberate: an id of `18446744073709551615` silently becoming `-1` is the shape of most JSON-related production incidents. Out-of-range doubles also stopped being undefined behaviour here (UBSan used to flag it).
@@ -465,7 +466,7 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 626 runtime assertion sites and 69 compile-time assertions; the conformance run alone executes **5 022 751** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
+| The API is exercised, not sampled | 656 runtime assertion sites and 82 compile-time assertions; the conformance run alone executes **5 022 773** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
 | No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
 | Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
@@ -495,7 +496,7 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of those assertion sites: 5 022 751 checks, 10 corpora + 125 fuzz inputs, zero failures.
+10. `conformance` — the largest block of those assertion sites: 5 022 773 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
 13. Every API call printed in this README, and both sides of S1–S6, actually compile.
