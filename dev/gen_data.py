@@ -9,7 +9,14 @@
   s32.json     ~1.0MB  30000 元素  键 arr     （30 字符字符串）
   fuzz/        125 份随机小文档（给 sdiff 用）
 """
-import json, os, random, string
+import json, os, random, string, sys
+
+# Windows 控制台默认 cp1252：脚本里的中文提示会在 print 时抛 UnicodeEncodeError，
+# CI 的 windows runner 就是这么红掉的。统一把 stdout 改成 UTF-8。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 os.makedirs(OUT, exist_ok=True)
