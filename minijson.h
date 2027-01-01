@@ -133,6 +133,8 @@ class view;
 class doc;
 class value;
 
+namespace detail { class value_builder; }
+
 // ============================================================================
 //  detail：实现细节。公开面只留 view/doc/value/path/kind/err/comments 与少数自由函数，
 //  其余一律收在这里，免得 IDE 补全和文档被 outbuf / put_* / hex_digits 这类名字占满。
@@ -1421,7 +1423,6 @@ inline void view::dump_to(std::string& out, int indent) const {
 }
 
 namespace detail {
-struct rp;   // 手写解析器（支持注释、精确 int64/uint64）
 template <class T> struct is_vector : std::false_type {};
 template <class T, class A> struct is_vector<std::vector<T, A>> : std::true_type {};
 template <class T> struct is_map : std::false_type {};
@@ -1431,6 +1432,7 @@ template <class K, class T, class C, class A> struct is_map<std::map<K, T, C, A>
 class value {
  private:
   friend class view;   // 物化（view::to_value）要按原顺序追加成员，而不是走会覆盖的 operator[]
+  friend class detail::value_builder;  // 内核树 → value 的直接构建（不经 view 包装层）
 
   // 四个遍历范围类型内部化（与 view 侧同一决定）：range-for 用 auto 接住，
   // 调用方不必命名 citems_t / celements_t 这种"const 版加个 c 前缀"的名字。
@@ -1764,7 +1766,9 @@ class value {
   //   reload(s) / reload(s, ec)    覆盖自身（失败时内容不变），与 doc::reload 同名同义
   static value parse(std::string_view s, comments c = comments::reject) {
     value t;
-    return parse_impl(s, t, c) ? t : value();
+    // 不能写成 `return ok ? t : value();`：三元表达式把 t 当左值，会多拷贝整棵树
+    if (!parse_impl(s, t, c)) return value();
+    return t;   // NRVO
   }
   static value parse(std::string_view s, err& ec, comments c = comments::reject) {
     value t;
@@ -1932,234 +1936,81 @@ class value {
   std::string s_;
   std::vector<value> v_;
   mutable std::vector<uint32_t> ht_;   // 对象成员的开放寻址索引（存 配对序号+1，0=空），懒建
-  friend struct detail::rp;
 };
-namespace detail {
-struct rp {
-  const char* p;
-  const char* e;
-  bool ok = true;
-  bool cmt = false;
-  bool esc = false;   // 最近一次 str() 是否解过转义（构造时必须显式给，别靠默认值）
-
-  // 只有成败：公开错误通道是 err::bad_syntax，不再维护一套人读文案
-  void fail() { ok = false; }
-  void ws() {
-    for (;;) {
-      while (p < e) {
-        const char c = *p;
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++p;
-        else break;
-      }
-      if (cmt && e - p >= 2 && p[0] == '/') {
-        if (p[1] == '/') { p += 2; while (p < e && *p != '\n') ++p; continue; }
-        if (p[1] == '*') {
-          p += 2;
-          while (e - p >= 2 && !(p[0] == '*' && p[1] == '/')) ++p;
-          if (e - p < 2) { fail(); return; }
-          p += 2;
-          continue;
-        }
-      }
-      return;
-    }
-  }
-  bool lit(const char* w) {
-    const size_t n = std::strlen(w);
-    if (size_t(e - p) < n || std::memcmp(p, w, n) != 0) return false;
-    p += n;
-    return true;
-  }
-  static int hex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  }
-  static void put_utf8(std::string& o, unsigned cp) {
-    if (cp < 0x80) o += char(cp);
-    else if (cp < 0x800) { o += char(0xC0 | (cp >> 6)); o += char(0x80 | (cp & 0x3F)); }
-    else if (cp < 0x10000) { o += char(0xE0 | (cp >> 12)); o += char(0x80 | ((cp >> 6) & 0x3F)); o += char(0x80 | (cp & 0x3F)); }
-    else { o += char(0xF0 | (cp >> 18)); o += char(0x80 | ((cp >> 12) & 0x3F)); o += char(0x80 | ((cp >> 6) & 0x3F)); o += char(0x80 | (cp & 0x3F)); }
-  }
-  bool str(std::string& o) {
-    if (p >= e || *p != '"') { fail(); return false; }
-    ++p;
-    o.clear();
-    esc = false;
-    while (p < e) {
-      const unsigned char c = static_cast<unsigned char>(*p);
-      if (c == '"') { ++p; return true; }
-      if (c == '\\') {
-        esc = true;
-        ++p;
-        if (p >= e) { fail(); return false; }
-        const char x = *p++;
-        switch (x) {
-          case '"': o += '"'; break;
-          case '\\': o += '\\'; break;
-          case '/': o += '/'; break;
-          case 'b': o += '\b'; break;
-          case 'f': o += '\f'; break;
-          case 'n': o += '\n'; break;
-          case 'r': o += '\r'; break;
-          case 't': o += '\t'; break;
-          case 'u': {
-            if (e - p < 4) { fail(); return false; }
-            unsigned cp = 0;
-            for (int k = 0; k < 4; ++k) {
-              const int h = hex(p[k]);
-              if (h < 0) { fail(); return false; }
-              cp = cp * 16 + unsigned(h);
-            }
-            p += 4;
-            // 代理对必须成对且合法：孤立代理、高代理后面跟非低代理，一律拒绝
-            // （内核是 STRING_ERROR，值层必须同样给 bad_syntax，不能吐 WTF-8 出去）。
-            if (cp >= 0xD800 && cp <= 0xDFFF) {
-              if (cp > 0xDBFF || e - p < 6 || p[0] != '\\' || p[1] != 'u') { fail(); return false; }
-              unsigned lo = 0;
-              for (int k = 0; k < 4; ++k) {
-                const int h = hex(p[2 + k]);
-                if (h < 0) { fail(); return false; }
-                lo = lo * 16 + unsigned(h);
-              }
-              if (lo < 0xDC00 || lo > 0xDFFF) { fail(); return false; }
-              p += 6;
-              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-            }
-            put_utf8(o, cp);
-            break;
-          }
-          default: fail(); return false;
-        }
-        continue;
-      }
-      if (c < 0x20) { fail(); return false; }
-      o += char(c);
-      ++p;
-    }
-    fail();
-    return false;
-  }
-  bool num(value& out) {
-    const char* s0 = p;
-    bool neg = false;
-    if (p < e && *p == '-') { neg = true; ++p; }
-    const char* ip0 = p;
-    if (p >= e) { fail(); return false; }
-    if (*p == '0') { ++p; if (p < e && *p >= '0' && *p <= '9') { fail(); return false; } }
-    else if (*p >= '1' && *p <= '9') { while (p < e && *p >= '0' && *p <= '9') ++p; }
-    else { fail(); return false; }
-    bool frac = false;
-    if (p < e && *p == '.') {
-      frac = true;
-      ++p;
-      if (p >= e || *p < '0' || *p > '9') { fail(); return false; }
-      while (p < e && *p >= '0' && *p <= '9') ++p;
-    }
-    if (p < e && (*p == 'e' || *p == 'E')) {
-      frac = true;
-      ++p;
-      if (p < e && (*p == '+' || *p == '-')) ++p;
-      if (p >= e || *p < '0' || *p > '9') { fail(); return false; }
-      while (p < e && *p >= '0' && *p <= '9') ++p;
-    }
-    if (!frac) {
-      // 整数溢出必须直接拒绝，不能退化成 real —— 与内核（doc 侧）保持同一判定：
-      // 同一个字面量换掉接收者（doc / value）不能给出不同答案。
-      if (neg) {
-        long long v = 0;
-        const auto r = std::from_chars(s0, p, v);
-        if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
-        if (r.ec == std::errc::result_out_of_range) { fail(); return false; }
-      } else {
-        unsigned long long v = 0;
-        const auto r = std::from_chars(ip0, p, v);
-        if (r.ec == std::errc() && r.ptr == p) { out = value(v); return true; }
-        if (r.ec == std::errc::result_out_of_range) { fail(); return false; }
-      }
-    }
-    double d = 0;
-    const auto r = std::from_chars(s0, p, d);
-    if (r.ec == std::errc::result_out_of_range) {
-      // from_chars 不区分上溢与下溢：1e400 必须拒绝，1e-400 内核是 0（RFC 8259 无下溢概念）。
-      // 仅在失败路径退到 strtod 判一次，热路径不受影响。
-      const std::string tmp(s0, static_cast<size_t>(p - s0));
-      const double sd = std::strtod(tmp.c_str(), nullptr);
-      if (std::isinf(sd)) { fail(); return false; }
-      out = value(sd);
-      return true;
-    }
-    if (r.ec != std::errc() || r.ptr != p) { fail(); return false; }
-    out = value(d);
-    return true;
-  }
-  bool parse_value(value& out, int depth) {
-    if (depth > 512) { fail(); return false; }
-    if (p >= e) { fail(); return false; }
-    switch (*p) {
-      case 'n': if (!lit("null")) { fail(); return false; } out = value(); return true;
-      case 't': if (!lit("true")) { fail(); return false; } out = value(true); return true;
-      case 'f': if (!lit("false")) { fail(); return false; } out = value(false); return true;
-      case '"': {
-        std::string t;
-        if (!str(t)) return false;
-        value sv(std::move(t));
-        sv.no_esc_ = !esc;
-        out = std::move(sv);
-        return true;
-      }
-      case '[': {
-        ++p;
-        out.k_ = kind::array;
-        out.v_.clear();
-        out.v_.reserve(8);
-        ws();
-        if (p < e && *p == ']') { ++p; return true; }
-        for (;;) {
-          ws();
-          if (!parse_value(out.v_.emplace_back(), depth + 1)) return false;
-          ws();
-          if (p < e && *p == ',') { ++p; continue; }
-          if (p < e && *p == ']') { ++p; return true; }
-          fail();
-          return false;
-        }
-      }
-      case '{': {
-        ++p;
-        out.k_ = kind::object;
-        out.v_.clear();
-        out.v_.reserve(10);
-        ws();
-        if (p < e && *p == '}') { ++p; return true; }
-        for (;;) {
-          ws();
-          std::string k;
-          if (!str(k)) return false;
-          ws();
-          if (p >= e || *p != ':') { fail(); return false; }
-          ++p;
-          ws();
-          out.v_.emplace_back(value(std::move(k)));
-          if (!parse_value(out.v_.emplace_back(), depth + 1)) return false;
-          ws();
-          if (p < e && *p == ',') { ++p; continue; }
-          if (p < e && *p == '}') { ++p; return true; }
-          fail();
-          return false;
-        }
-      }
-      default: return num(out);
-    }
-  }
-};
-}  // namespace detail
-
 
 // ============================================================================
 //  视图 -> 可写值：只读查询用 doc（零拷贝、零损耗），确需修改时才付这一次转换
 // ============================================================================
+namespace detail {
+
+// 从内核树直接构可写树：一次遍历、容器按内核已知大小预设容量、字符串一次 assign。
+// 走 yyjson 的 C 结构而不是 view 封装层：每节点省掉一次 view 构造与一次 items()/
+// elements() 包装。深度上限与旧的递归下降构建器一致（512），超过即判解析失败，
+// 而不是让递归在更深的地方爆栈。
+inline constexpr int max_build_depth = 512;
+
+class value_builder {
+ public:
+  static bool build(yyjson_val* v, value& out, int depth) {
+    if (!v) { out = value(); return true; }
+    if (depth > max_build_depth) return false;
+    switch (yyjson_get_type(v)) {
+      case YYJSON_TYPE_NULL:
+        out = value();
+        return true;
+      case YYJSON_TYPE_BOOL:
+        out = value(yyjson_get_bool(v));
+        return true;
+      case YYJSON_TYPE_STR:
+        out.k_ = kind::string;
+        out.s_.assign(yyjson_get_str(v), yyjson_get_len(v));
+        return true;
+      case YYJSON_TYPE_ARR: {
+        out.k_ = kind::array;
+        out.v_.clear();
+        out.v_.reserve(yyjson_arr_size(v));
+        yyjson_arr_iter it;
+        yyjson_arr_iter_init(v, &it);
+        while (yyjson_val* el = yyjson_arr_iter_next(&it)) {
+          // 直接在槽位上构造：省掉 tmp value 的一次移动 + 一次析构
+          out.v_.emplace_back();
+          if (!build(el, out.v_.back(), depth + 1)) return false;
+        }
+        return true;
+      }
+      case YYJSON_TYPE_OBJ: {
+        out.k_ = kind::object;
+        out.v_.clear();
+        out.v_.reserve(yyjson_obj_size(v) * 2);
+        yyjson_obj_iter it;
+        yyjson_obj_iter_init(v, &it);
+        while (yyjson_val* key = yyjson_obj_iter_next(&it)) {
+          yyjson_val* val = yyjson_obj_iter_get_val(key);
+          // 按原顺序追加键值对：重复键在这里保留，与内核的成员数一致
+          out.v_.emplace_back(std::string_view(yyjson_get_str(key), yyjson_get_len(key)));
+          out.v_.emplace_back();
+          if (!build(val, out.v_.back(), depth + 1)) return false;
+        }
+        out.ht_.clear();
+        return true;
+      }
+      case YYJSON_TYPE_NUM: {
+        // 一次取 subtype 分派，避免 is_uint/is_sint/is_real 三次判断
+        const uint8_t st = yyjson_get_subtype(v);
+        if (st == YYJSON_SUBTYPE_UINT) { out.k_ = kind::uinteger; out.u_ = v->uni.u64; return true; }
+        if (st == YYJSON_SUBTYPE_SINT) { out.k_ = kind::integer; out.i_ = v->uni.i64; return true; }
+        out.k_ = kind::real; out.d_ = v->uni.f64;
+        return true;
+      }
+      default:
+        out = value();
+        return true;
+    }
+  }
+};
+
+}  // namespace detail
+
 inline value view::to_value() const {
   if (!valid()) return value();
   switch (type()) {
@@ -2192,20 +2043,19 @@ inline value view::to_value() const {
 inline value doc::to_value() const { return root().to_value(); }
 
 inline bool value::parse_impl(std::string_view s, value& out, comments c) {
-  // 开头的 UTF-8 BOM 跳过：内核（doc 侧）接受它，RFC 8259 也允许忽略，
-  // 值层不能因为同一个输入换掉接收者就判失败。
-  if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
-      static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
-    s.remove_prefix(3);
-  }
-  detail::rp R{s.data(), s.data() + s.size(), true, c == comments::allow, false};
-  R.ws();
-  if (!R.ok) return false;
+  // 与 doc 侧同一套入口：BOM 先跳过（内核默认拒绝 BOM），注释只在显式允许时放行。
+  // 解析交给内核（与 doc/view 同一个解析器、同样的数字与 UTF-8 规则），再一遍遍历
+  // 直接构 value —— 比"先建 view 句柄链、再 to_value()"少一层包装，实测快 1.3×–1.4×。
+  const char* p = s.data();
+  size_t n = s.size();
+  skip_bom(p, n);
+  const yyjson_read_flag flg = c == comments::allow ? YYJSON_READ_ALLOW_COMMENTS : 0;
+  yyjson_doc* d = yyjson_read_opts(const_cast<char*>(p), n, flg, nullptr, nullptr);
+  if (!d) return false;
   value tmp;
-  if (!R.parse_value(tmp, 0)) return false;
-  R.ws();
-  if (R.ok && R.p != R.e) R.fail();
-  if (!R.ok) return false;
+  const bool ok = detail::value_builder::build(yyjson_doc_get_root(d), tmp, 0);
+  yyjson_doc_free(d);
+  if (!ok) return false;
   out = std::move(tmp);
   return true;
 }

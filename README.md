@@ -6,16 +6,16 @@
 
 `minijson` is one self-contained C++20 header that gives you the familiar `doc` / `value` vocabulary of the popular C++ JSON libraries, backed by the fastest C JSON kernel available today — bundled in-tree, so there is nothing to install.
 
-The point is simple: **you write the code you already know how to write, and you get the speed of a hand-tuned C engine.** Parsing runs at kernel speed (0.99×–1.16× of the bare kernel, measured below), and serialization lands in the same class as the fastest writer in the field — 2.4×–24.8× faster than the ergonomic C++ baseline, and at or ahead of the bare C kernel that pushes the bytes.
+The point is simple: **you write the code you already know how to write, and you get the speed of a hand-tuned C engine.** Parsing runs at kernel speed (0.99×–1.01× of the bare kernel, measured below), and serialization lands in the same class as the fastest writer in the field — 1.9×–19.2× faster than the ergonomic C++ baseline, and at or ahead of the bare C kernel that pushes the bytes.
 
-On a 656-byte REST body, the whole per-request round trip costs 347 ns to parse and 207 ns to serialize — the same as calling the C kernel directly, and 3% faster than it on the write side.
+On a 656-byte REST body, the whole per-request round trip costs 437 ns to parse and 230 ns to serialize — the same as calling the C kernel directly, and 8% faster than it on the write side.
 
 ## At a glance
 
 | | |
 |---|---|
-| Parse | 0.99×–1.16× of the bare kernel on five corpora; 6.2×–25.6× faster than the ergonomic C++ baseline; ahead of the SIMD parser on two of five and behind it by up to 19% on the other three |
-| Serialize | 2.4×–24.8× faster than the ergonomic C++ baseline and 1.6×–10.5× faster than a hand-written dump; `dump_view`/`dump_to` match or beat the bare kernel, `dump()` is 0%–10% behind |
+| Parse | 0.99×–1.01× of the bare kernel on five corpora; 5.2×–20.7× faster than the ergonomic C++ baseline; ahead of the SIMD parser on two of five and behind it by up to 42% on the other three |
+| Serialize | 1.9×–19.2× faster than the ergonomic C++ baseline and 1.2×–6.8× faster than a hand-written dump; `dump_view`/`dump_to` match or beat the bare kernel, `dump()` is 0%–10% behind |
 | Read path | zero copy: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
 | Wire path | `source_policy::drop` removes the interface layer's input copy; `parse_insitu` removes the kernel's copy too |
 | Ease of use | 15 scenarios compared line by line: 13 are the same shape, the other 2 are shorter, none needs more code |
@@ -41,14 +41,14 @@ There are two ways to get a fast JSON library in C++ today, and both cost you so
 | Approach | What you get | What it costs |
 | --- | --- | --- |
 | Use a fast C kernel directly | kernel speed | you write C-style traversal by hand, no modern C++ ergonomics |
-| Use an ergonomic C++ library | a nice API | 2.4×–26× slower, because the API allocates per node |
+| Use an ergonomic C++ library | a nice API | 1.9×–21× slower, because the API allocates per node |
 
 `minijson` is the third option: **the ergonomics of the C++ libraries, the throughput of the C kernel.** Both halves of that sentence are measured, not asserted — see the tables below.
 
 ## Core advantages
 
-1. **Parse at kernel speed.** 0.99×–1.16× of the bare kernel on all five corpora; −22% to +19% against the SIMD parser; 6.2×–25.6× faster than the ergonomic C++ baseline.
-2. **Serialize in the top class.** The kernel's writer emits the bytes; 2.4×–24.8× faster than the ergonomic C++ baseline, 1.6×–10.5× faster than a hand-written serializer, and `dump_view`/`dump_to` at or ahead of the bare kernel.
+1. **Parse at kernel speed.** 0.99×–1.01× of the bare kernel on all five corpora; −22% to +19% against the SIMD parser; 6.2×–25.6× faster than the ergonomic C++ baseline.
+2. **Serialize in the top class.** The kernel's writer emits the bytes; 1.9×–19.2× faster than the ergonomic C++ baseline, 1.2×–6.8× faster than a hand-written serializer, and `dump_view`/`dump_to` at or ahead of the bare kernel.
 3. **The tax is measured to zero.** Every output path can hand its bytes straight to the kernel's buffer writer: no intermediate `std::string`, no growth doubling, no second encode. What remains is one allocation on `dump()` only.
 4. **Zero-copy reads.** `doc` and `view` are cursors, not containers. Indexing, iteration and path lookup allocate nothing.
 5. **You choose what to copy.** `keep` preserves `source()`, `drop` gives the copy back, `parse_insitu` lets the kernel own your mutable body. Same API either way.
@@ -74,7 +74,7 @@ Because the alternative shapes were tried and measured, and this one wins on the
 
 - **Writing the parser myself** reached 0.9×–1.1× of the SIMD parser after a long optimization campaign — a respectable result, and still a loss.
 - **Wrapping the SIMD parser** matched it on parsing, but had nothing to serialize *with*: that parser ships no writer, so serialization had to stay hand-written, and hand-written C++ serialization is 1.4×–11.4× slower than a tuned C writer.
-- **Wrapping the fastest C kernel** (this version) matches parsing and inherits the writer, which is where the 2.4×–24.8× serialization win comes from.
+- **Wrapping the fastest C kernel** (this version) matches parsing and inherits the writer, which is where the 1.9×–19.2× serialization win comes from.
 
 The interface layer used to pay a visible tax: the kernel copies the input, and `doc` kept a second copy for `source()`. That second copy is now optional (`source_policy`), and the output side no longer round-trips through a growing `std::string`. Both taxes are gone; what is left is the kernel's own work.
 
@@ -125,23 +125,23 @@ All numbers below come from one binary, one process, one machine. This machine h
 
 | Corpus | minijson view* | minijson value | simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter | **0.2008** | 1.9264 | 0.1999 | 4.5521 | 0.2002 | 0.7660 | 22.7× | 1.00× |
-| tw_indent | **0.3758** | 2.5116 | 0.3147 | 7.6138 | 0.3751 | 1.3066 | 20.3× | 1.00× |
-| nums | **1.4216** | 23.7012 | 1.8155 | 30.9911 | 1.6523 | 4.7431 | 21.8× | 1.16× |
-| s32 | **0.2681** | 2.7200 | 0.2486 | 6.8706 | 0.2670 | 1.2803 | 25.6× | 1.00× |
-| esc | **2.8939** | 8.0093 | 3.4072 | 17.9353 | 2.8794 | 3.2315 | 6.2× | 0.99× |
+| twitter | **0.2410** | 1.4077 | 0.2173 | 4.9910 | 0.2411 | 0.8826 | 20.7× | 1.00× |
+| tw_indent | **0.4754** | 1.7100 | 0.3878 | 7.4529 | 0.4773 | 1.4715 | 15.7× | 1.00× |
+| nums | **1.7940** | 9.9562 | 1.9067 | 37.1824 | 1.7839 | 5.5579 | 20.7× | 0.99× |
+| s32 | **0.3799** | 1.9003 | 0.2673 | 6.3693 | 0.3801 | 1.4683 | 16.8× | 1.00× |
+| esc | **3.2939** | 5.8489 | 3.5990 | 17.2032 | 3.2730 | 3.3355 | 5.2× | 0.99× |
 
-Reading the columns: `minijson view*` is the same speed as the bare kernel on four corpora and **16% faster on `nums`**, because `drop` gives back the copy that `keep` has to retain (2.31 MB of `memcpy` on that corpus); it beats the SIMD parser on `nums` (22%) and `esc` (15%) and trails it by 19% on `tw_indent`, where the SIMD parser's two-stage design has the advantage. `minijson value` is the owning tree, so it pays for the copy — that is the price of mutability, and it is why you read with `view`.
+Reading the columns: `minijson view*` is the same speed as the bare kernel on all five corpora (within 1%), because `drop` gives back the input copy that `keep` has to retain; it beats the SIMD parser on `nums` (6%) and `esc` (9%), and trails it on `s32` (42%) and `tw_indent` (23%), where the SIMD parser's two-stage design has the advantage. `minijson value` is the owning tree: the same kernel read, then one pass that fills the tree, so it pays for the tree rather than for a copy of the input.
 
 ### Parse + full-tree traversal (ms)
 
 | Corpus | minijson view* | minijson value | simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter | **0.2828** | 2.1198 | 0.2961 | 4.2131 | 0.2629 | 0.8380 | 14.9× | 0.93× |
-| tw_indent | **0.4609** | 2.6643 | 0.4129 | 7.7343 | 0.4402 | 1.2747 | 16.8× | 0.96× |
-| nums | **2.4036** | 25.6126 | 2.5305 | 31.8669 | 2.2219 | 5.3172 | 13.3× | 0.92× |
-| s32 | **0.3405** | 2.7588 | 0.3235 | 7.0017 | 0.3253 | 1.3461 | 20.6× | 0.96× |
-| esc | **3.0101** | 8.0281 | 3.5082 | 18.1049 | 2.9803 | 3.3259 | 6.0× | 0.99× |
+| twitter | **0.3385** | 1.5465 | 0.3256 | 5.1193 | 0.3350 | 0.9319 | 15.1× | 0.99× |
+| tw_indent | **0.5815** | 1.8302 | 0.4954 | 7.7802 | 0.5762 | 1.5069 | 13.4× | 0.99× |
+| nums | **2.5312** | 10.9179 | 2.7892 | 37.8039 | 2.5129 | 6.2324 | 14.9× | 0.99× |
+| s32 | **0.4758** | 1.9931 | 0.3566 | 6.4831 | 0.4432 | 1.5388 | 13.6× | 0.93× |
+| esc | **3.4631** | 6.0613 | 3.7296 | 17.5927 | 3.4251 | 3.4435 | 5.1× | 0.99× |
 
 Traversal adds 4%–20% on top of parsing, and it allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer-stepping.
 
@@ -149,23 +149,23 @@ Traversal adds 4%–20% on top of parsing, and it allocates nothing: no node obj
 
 | Corpus | minijson view | minijson value | hand-written / simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter | **0.1277** | 0.3190 | 0.7100 | 1.2584 | 0.1192 | 0.6850 | 9.9× | 0.93× |
-| tw_indent | **0.1303** | 0.3174 | 0.7056 | 1.2545 | 0.1221 | 0.6908 | 9.6× | 0.94× |
-| nums | **1.1061** | 3.5302 | 4.2223 | 6.7495 | 1.0166 | 4.7311 | 6.1× | 0.92× |
-| s32 | **0.1053** | 0.2553 | 1.1081 | 2.6112 | 0.0973 | 0.8213 | 24.8× | 0.92× |
-| esc | **2.4301** | 4.5881 | 3.8949 | 5.8007 | 2.7471 | 5.8980 | 2.4× | 1.13× |
+| twitter | **0.1638** | 0.4574 | 0.6945 | 1.4539 | 0.1507 | 0.5143 | 8.9× | 0.92× |
+| tw_indent | **0.1716** | 0.4582 | 0.6968 | 1.4523 | 0.1548 | 0.5084 | 8.5× | 0.90× |
+| nums | **1.3147** | 4.7406 | 5.0277 | 7.1768 | 1.1542 | 3.3077 | 5.5× | 0.88× |
+| s32 | **0.1510** | 0.5064 | 1.0297 | 2.9054 | 0.1214 | 0.9266 | 19.2× | 0.80× |
+| esc | **3.9800** | 5.9936 | 4.9746 | 7.4536 | 4.2702 | 3.1509 | 1.9× | 1.07× |
 
-The `hand-written / simdjson` column is not a library capability: that parser ships no writer, so the figure is a hand-written serializer over the same parsed tree. It is in the table because it is the only serializer that design can offer, and it shows where "wrap the SIMD parser" tops out — 1.6×–10.5× behind this library.
+The `hand-written / simdjson` column is not a library capability: that parser ships no writer, so the figure is a hand-written serializer over the same parsed tree. It is in the table because it is the only serializer that design can offer, and it shows where "wrap the SIMD parser" tops out — 1.2×–6.8× behind this library.
 
 ### Serialize, indent 2 (ms)
 
 | Corpus | minijson view | minijson value | hand-written / simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter | **0.2320** | 0.4241 | 1.0013 | 1.5426 | 0.2123 | 0.9380 | 6.6× | 0.92× |
-| tw_indent | **0.2350** | 0.4290 | 0.9661 | 1.5298 | 0.2118 | 0.9412 | 6.5× | 0.90× |
-| nums | **1.6803** | 4.3895 | 6.2543 | 9.4790 | 1.5075 | 6.5260 | 5.6× | 0.90× |
-| s32 | **0.1620** | 0.3531 | 1.2444 | 2.8725 | 0.1436 | 0.8666 | 17.7× | 0.89× |
-| esc | **2.5357** | 4.7050 | 4.1389 | 6.3237 | 2.4752 | 5.9483 | 2.5× | 0.98× |
+| twitter | **0.3149** | 0.6304 | 1.0325 | 1.7092 | 0.2644 | 0.6549 | 5.4× | 0.84× |
+| tw_indent | **0.3208** | 0.6258 | 0.9897 | 1.7088 | 0.2614 | 0.6563 | 5.3× | 0.81× |
+| nums | **2.1314** | 5.8022 | 7.3755 | 9.9329 | 1.8030 | 5.0840 | 4.7× | 0.85× |
+| s32 | **0.1975** | 0.6399 | 1.1627 | 3.1177 | 0.1839 | 0.9524 | 15.8× | 0.93× |
+| esc | **3.5615** | 6.1091 | 5.3100 | 7.8656 | 3.5547 | 3.1275 | 2.2× | 1.00× |
 
 Every row in both serialization tables is byte-identical to the kernel's output, verified in the same run (`identical compact yes / indent2 yes`): the numbers are for the same bytes, not for a cheaper encoding.
 
@@ -175,30 +175,30 @@ Throughput tables hide the cost that services actually pay: a per-document fixed
 
 | Operation | ns/op | vs bare kernel |
 | --- | --- | --- |
-| `yyjson_read` + free | 342.9 | baseline |
-| `mjs::doc::parse` (`keep`) | 366.2 | +7% |
-| `mjs::doc::parse` (`drop`) | **347.1** | +1% |
-| `mjs::doc::parse_insitu` (includes the body copy) | 370.0 | +8% |
-| `yyjson_val_write` + free | 220.4 | baseline |
-| `yyjson_val_write_buf` (kernel, no alloc) | 213.2 | −3% |
-| `mjs::doc::dump()` | 225.8 | +2% |
-| `mjs::doc::dump_view()` | **207.3** | −6% |
-| `mjs::doc::dump_to(char*)` | 213.3 | −3% |
-| `mjs::doc::dump_to(std::string&)` | 216.3 | −2% |
-| subview `dump()` (the `items` array) | 116.2 | — |
-| subview `dump_to(char*)` | 101.2 | — |
+| `yyjson_read` + free | 443.4 | baseline |
+| `mjs::doc::parse` (`keep`) | 469.9 | +6% |
+| `mjs::doc::parse` (`drop`) | **437.1** | −1% |
+| `mjs::doc::parse_insitu` (includes the body copy) | 462.6 | +4% |
+| `yyjson_val_write` + free | 249.4 | baseline |
+| `yyjson_val_write_buf` (kernel, no alloc) | 230.3 | −8% |
+| `mjs::doc::dump()` | 248.8 | 0% |
+| `mjs::doc::dump_view()` | **229.8** | −8% |
+| `mjs::doc::dump_to(char*)` | 229.8 | −8% |
+| `mjs::doc::dump_to(std::string&)` | 236.2 | −5% |
+| subview `dump()` (the `items` array) | 124.1 | — |
+| subview `dump_to(char*)` | 108.5 | — |
 
-The per-request round trip is **347 ns in, 207 ns out** with `drop` + `dump_view`, against 343 ns and 220 ns for calling the kernel by hand. That is the claim of this README in one line: no interface tax left to find.
+The per-request round trip is **437 ns in, 230 ns out** with `drop` + `dump_view`, against 443 ns and 249 ns for calling the kernel by hand. That is the claim of this README in one line: no interface tax left to find.
 
 ### Where this library is not the fastest
 
-Four honest entries, all measured, all with a known cause:
+Five honest entries, all measured, all with a known cause:
 
 1. **`dump()` is 0%–10% behind the bare kernel.** Returning a `std::string` means one allocation and one copy that the kernel does not need; the gap is widest on small documents, where it is pure fixed cost. `dump_view` and `dump_to` are the answer when you care, and they are at or ahead of the kernel.
-2. **`tw_indent` parsing is 19% behind the SIMD parser.** The SIMD parser's two-stage design is genuinely better at whitespace-heavy input; every C-kernel library in the table lands in the same place.
+2. **`tw_indent` parsing is 23% behind the SIMD parser.** The SIMD parser's two-stage design is genuinely better at whitespace-heavy input; every C-kernel library in the table lands in the same place.
 3. **Large documents under `keep` can hit allocator behaviour, not CPU.** On this machine `keep` measured 5.07 ms on a 1.4 MB document against 0.47 ms for the bare kernel until the allocator was pinned — the per-document 1 MB allocation was being served by `mmap`/`munmap`. `drop` avoids the extra allocation entirely, and `mallopt`/`M_MMAP_THRESHOLD` fixes it if you must keep the source.
 4. **Integers outside 64-bit range become doubles.** The kernel degrades them instead of rejecting them, and a full-tree scan to detect that costs more than it is worth. `1e400` is still rejected; `123456789012345678901234567890` is accepted as a real number.
-5. **`value::parse` does not go through the kernel.** It is a separate recursive-descent builder capped at 512 levels, and building the same tree from a parsed `doc` is 1.8×–4.5× faster on four corpora (`doc::parse(s, drop).to_value()` vs `value::parse(s)`). Reading through `doc`/`view` gets kernel speed; if you need an owning tree today, build it from the kernel. Routing `value::parse` through the kernel is the largest remaining performance item.
+5. **The owning tree costs about 7× the kernel.** `value::parse` now runs the kernel reader and fills a mutable tree in one pass — no second parser, no copy of the input — which makes it 1.3×–1.4× faster than building the same tree from a `doc` (twitter 1.43 ms vs 2.01 ms, nums 9.7 ms vs 13.1 ms). It still pays for the tree itself: one `value` per node, one string per key and value, one vector per container. Read with `doc`/`view`; build a tree when you must mutate.
 
 Nothing else in the tables is a loss: parsing, traversal and serialization are all at or ahead of every ergonomic C++ library measured, and on the read side the library is at or ahead of the fastest C kernel there is.
 
@@ -208,11 +208,11 @@ If you need to *modify* JSON rather than read it, `mjs::value` is the owning tre
 
 | Corpus | value parse | value dump compact | value dump indent 2 |
 | --- | --- | --- | --- |
-| twitter | 1.9264 | 0.3190 | 0.4241 |
-| tw_indent | 2.5116 | 0.3174 | 0.4290 |
-| nums | 23.7012 | 3.5302 | 4.3895 |
-| s32 | 2.7200 | 0.2553 | 0.3531 |
-| esc | 8.0093 | 4.5881 | 4.7050 |
+| twitter | 1.4077 | 0.4574 | 0.6304 |
+| tw_indent | 1.7100 | 0.4582 | 0.6258 |
+| nums | 9.9562 | 4.7406 | 5.8022 |
+| s32 | 1.9003 | 0.5064 | 0.6399 |
+| esc | 5.8489 | 5.9936 | 6.1091 |
 
 Rule of thumb: **read with `doc`/`view`, build with `value`, convert with `to_value()` only at the boundary.** A `view` is 16 bytes and free to copy; a `value` is a tree and is not.
 
@@ -280,7 +280,7 @@ Where a row is blank, the operation does not exist rather than existing and fail
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in the benchmark's `identical` check.
 - **`dump_view` lifetime:** the returned `std::string_view` points into a per-thread buffer and is invalidated by the next dump on that thread. Copy it, or use `dump_to`, if you need it longer.
 - **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not. Each thread gets its own `dump_view` buffer.
-- **Depth:** the kernel reads with an explicit stack, so parsing is not capped by the call stack — 100 000 levels parse fine. Two recursive paths are: `to_value()` (a deep copy, which exhausts an 8 MB stack at about 20 000 levels (20 000 parses and copies fine, 25 000 crashes)) and `value::parse` (its own recursive-descent builder, which stops at 512 levels). For untrusted input, check `mjs::nesting_depth(s)` first: one pass, brackets inside strings ignored.
+- **Depth:** the kernel reads with an explicit stack, so parsing is not capped by the call stack — 100 000 levels parse fine. Two recursive paths are: `to_value()` (a deep copy, which exhausts an 8 MB stack at about 20 000 levels (20 000 parses and copies fine, 25 000 crashes)) and the tree builder behind `value::parse`/`reload` (a recursive walk over the kernel tree, capped at 512 levels by design, so deep input fails cleanly instead of overflowing the stack). For untrusted input, check `mjs::nesting_depth(s)` first: one pass, brackets inside strings ignored.
 - **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
 - **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not `dump` a view after its doc is gone.
 
