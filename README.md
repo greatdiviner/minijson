@@ -328,7 +328,7 @@ Run it yourself:
 CXX=g++ bash dev/gate.sh
 ```
 
-Twelve gates, all of which must pass, and all of which pass on the committed tree:
+Sixteen gates, all of which must pass, and all of which pass on the committed tree:
 
 1. The header compiles standalone (no other include needed).
 2. `-Wall -Wextra -Wpedantic` produce zero warnings.
@@ -339,11 +339,15 @@ Twelve gates, all of which must pass, and all of which pass on the committed tre
 7. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 8. `api_gate` — the naming contract: every documented name exists, every removed alias does not compile.
 9. CMake reads the version from a single source of truth.
-10. `conformance` — **477 assertion sites, ~5.0 million checks** across twelve corpora and 125 fuzz files, zero failures.
-11. The concurrency contract under ThreadSanitizer.
-12. **AddressSanitizer over the whole conformance run** — the gate that caught the two real defects listed below.
+10. A full CMake configure + build + `ctest` passes.
+11. `conformance` — **440 assertion sites, ~5.0 million checks** across ten corpora and 125 fuzz files, zero failures.
+12. The concurrency contract under ThreadSanitizer.
+13. **AddressSanitizer over the whole conformance run** — the gate that caught the two real defects listed below.
+14. Every API call printed in this README actually compiles (documentation cannot drift).
+15. Differential fuzz: randomly generated documents must produce identical bytes through three writers (`doc`, the raw kernel, `value`), and byte mutations must be accepted or rejected by both implementations alike.
+16. Coverage-guided fuzz (libFuzzer, needs clang; skipped locally, always run in CI).
 
-The benchmark additionally verifies, per corpus and per run, that compact output, indent-2 output and the kernel's own output are byte-identical, and that the parsed tree matches the kernel's tree node by node. A performance number in this README is printed only when that check passes.
+The benchmark additionally verifies, per corpus and per run, that compact output, indent-2 output, **the `value` writer's output** and the kernel's own output are byte-identical, and that the parsed tree matches the kernel's tree node by node. A performance number in this README is printed only when that check passes.
 
 ## License
 
