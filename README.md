@@ -6,6 +6,17 @@
 
 Read paths run on the simdjson kernel bundled inside this header, so parsing costs exactly what the kernel costs — measured below, not claimed. Write paths use a built-in mutable tree, so editing reads like nlohmann/json. Two layers, one include.
 
+## At a glance
+
+| | |
+|---|---|
+| Parse | the bundled kernel's own number — within a replay's noise (±0.5%) on five corpora, and 5.0–26.6× faster than a tree-building baseline |
+| Serialize | 1.3–15.4× faster than that baseline, and 1.4–7.3× faster than the hand-written recursive dump you would otherwise write |
+| Read path | zero copy: a 16-byte handle, no allocation, no string copy; a missing key reads as a default instead of throwing |
+| Ease of use | 11 scenarios compared line by line: 10 are a tie or a win, the 11th costs one explicit `to_value()` before editing |
+| Footprint | one public header, C++17, `-fno-exceptions -fno-rtti`, the kernel bundled inside |
+| Tests | 20 groups, 3916 assertions, 4050 with the third-party differential, sanitizer-clean, 10 gates plus `ctest` |
+
 ## What this library is
 
 Three types, one header, no overlap between them:
@@ -38,7 +49,7 @@ v.dump(2);                                // serialize
 If `P` is the share of your workload spent parsing and `S` the share spent serializing, the trade is:
 
 ```
-net gain vs nlohmann ≈ P × (4.0 … 25.6) + S × (0.3 … 14.4)
+net gain vs nlohmann ≈ P × (5.0 … 26.6) + S × (1.3 … 15.4)
 ```
 
 Read-heavy services need a fraction of the cores — parse alone is 5.0–26.6× faster than nlohmann — and dump-heavy pipelines are no longer the trade-off they used to be: the same wrapper parses at kernel speed, walks the tree at kernel speed, and emits 1.3–15.4× faster than nlohmann and 1.4–7.3× faster than a hand-written recursive dump.
@@ -157,7 +168,7 @@ For reference only: `simdjson::minify()` — which strips whitespace and cannot 
 
 ### Building a mutable tree
 
-`value` parsing builds an owning tree, so it costs what tree building costs: 1.772 / 2.381 / 24.60 / 2.753 / 8.116 ms — 2.4–13.5× the kernel parse, and still 1.3–3.0× faster than nlohmann, which builds a tree as well. Parse into `view` and materialize only the subtree you actually edit.
+`value` parsing builds an owning tree, so it costs what tree building costs: 1.772 / 2.381 / 24.60 / 2.753 / 8.116 ms — 2.4–13.5× the kernel parse, and still 1.2–3.0× faster than nlohmann, which builds a tree as well. Parse into `view` and materialize only the subtree you actually edit.
 
 ## Ease of use: scenario by scenario
 
@@ -228,7 +239,7 @@ Ten of eleven are a tie or a win for this library on usage alone. The one extra 
 
 ## One verb, three receivers
 
-`doc`, `view` and `value` answer the same questions with the same names, so a template written against one of them compiles against all three and returns the same answer. `dev/api_gate.cpp` asserts all sixteen shared verbs on all three types at compile time; `dev/conformance.cpp` group T runs one document through all three receivers and compares every answer byte for byte.
+`doc`, `view` and `value` answer the same questions with the same names, so a template written against one of them compiles against all three and returns the same answer. `dev/api_gate.cpp` asserts all eighteen shared verbs on all three types at compile time; `dev/conformance.cpp` group T runs one document through all three receivers and compares every answer byte for byte.
 
 | What you want | The one spelling on all three |
 |---|---|
@@ -276,22 +287,58 @@ g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdj
 
 `CMakeLists.txt` reads its version from the header's `MINIJSON_VERSION_*` macros, so there is no second number to bump.
 
-## Verify
+## Testing and correctness
+
+Nothing above is a spot check. Two binaries carry the claims: `dev/conformance.cpp` for behaviour — one assertion per expectation, pass/fail counted, non-zero exit on any failure — and `dev/api_gate.cpp` for the public surface, asserted at compile time, so a naming change cannot pass review quietly. The shape is the one mature libraries use: one binary for behaviour, one for the surface, both run as a gate before every release.
+
+**Twenty groups, in the order they run**
+
+| Group | What it pins down |
+|---|---|
+| A | parse accepts: every legal form, from `{}` to `-0.0` |
+| B | parse rejects: malformed input, all with `bad_syntax` |
+| C | numbers: kind, cross-type extraction, serialized text |
+| D | strings and escapes: decode, re-encode, UTF-8 passthrough |
+| E | containers: key order, size, indexing, duplicate keys |
+| F | `view`: invalid-view safety, the six `err` values, path ambiguity |
+| G | `doc`: `parse` / `adopt` / `reload` and every forwarded member |
+| H | `value`: construction, mutation, merge, comparison, iteration |
+| I | serialization: golden bytes for compact and indent 2 |
+| J | round trip: every corpus and random input, dump → parse → dump |
+| K | differential against the bare kernel: traversal signatures must match |
+| L | differential against a third-party tree: kind and value, node by node |
+| M | generative: random tree → dump → parse → must be equivalent |
+| N | `path`: compiled once, legal and illegal, ambiguity against `[]` |
+| O | comments: `value` allows them, `doc` refuses |
+| P | depth and scale: deep nesting, large arrays, large objects |
+| Q | byte and number fidelity: extremes, bit-level round trip, BOM, NUL, overlong keys |
+| R | mutation and `as<T>`: every target type, defaults, container conversion |
+| S | conversion and metadata: `source`, `to_value`, `dump_to`, idempotence |
+| T | same verb, three receivers: one read spelled three ways must answer identically |
+
+**Results from a full run**
+
+- **3916 assertions pass, 0 fail.** With the third-party differential compiled in: **4050**, of which 134 are inputs compared node by node.
+- **Two skips exist by design, and both announce themselves.** `stream.json` is a multi-document stream, not a document, so the corpus groups report it as skipped; group L reports itself as skipped when no third-party header was on the include path. The counts above come from a run where only `stream.json` was skipped.
+- **Sanitizers clean.** The same suite built with `-fsanitize=address,undefined` exits 0 with zero reports, corpus groups included.
+- **10 gates, 4 ctest targets.** Self-contained header, warning-clean `-Wall -Wextra -Wpedantic`, a `-fno-exceptions -fno-rtti` build, read-layer golden match on every corpus, write-layer round trip, single-public-header check, explicit kernel dependency, the naming contract, CMake configure with the version read from the header, and the suite itself; `ctest` runs the four binaries.
+
+**Why it cannot quietly rot**
+
+- **The naming contract is executable.** Every row of the Naming table and the 18 shared verbs × 3 receivers matrix are `static_assert`s in `dev/api_gate.cpp`: deleting a spelling or adding a second one breaks the build instead of passing quietly.
+- **The semantics that are easy to break are asserted, not just documented.** Missing keys never insert (ten thousand reads leave size and bytes unchanged), duplicate keys stay first-wins with every copy kept, an invalid view iterates zero times, a failed `doc::reload` leaves an invalid document while `value::reload` keeps the old content, and a moved-from `doc` reports invalid instead of handing out dangling views.
+- **Every corpus is real.** 13 MB across five shapes (0.43 MB social, 1.40 MB indented, 2.31 MB numeric, 0.96 MB small integers, 3.19 MB escape-heavy), regenerated by `dev/gen_data.py`, plus a fuzz directory and generated trees — not one hand-written fixture repeated twenty times.
+
+**Reproduce**
 
 ```bash
-bash dev/gate.sh                  # 10 gates: self-contained header, warning-clean -Wall -Wextra -Wpedantic,
-                                  # -fno-exceptions build, read-layer golden match over 5 corpora,
-                                  # write-layer round trip, single-header check, explicit dependency,
-                                  # naming contract, CMake configure with the version read from the header,
-                                  # conformance (A-T, 3916 assertions: accept/reject, values, serialization
-                                  # golden bytes, differential vs bare simdjson, random trees, depth and
-                                  # scale, number fidelity, mutation, conversions)
-NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh   # the same, plus the differential against nlohmann (4050)
-MJ_GATE_CMAKE=1 bash dev/gate.sh  # the same plus a full CMake build and ctest (about 30s more)
-g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
-    third_party/simdjson/simdjson.cpp -o conformance && ./conformance   # run the suite alone
-bash dev/bench.sh                 # optional: the tables above; set NLOHMANN_INC for the third column
+bash dev/gate.sh                                   # 10 gates
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh     # the same, plus the differential: 4050
+MJ_GATE_CMAKE=1 bash dev/gate.sh                    # the same, plus a full CMake build and ctest
+bash dev/bench.sh                                  # the tables above; set NLOHMANN_INC for the third column
 ```
+
+Warning-clean and `-fno-exceptions -fno-rtti` are gates, not advice: a header that needs exceptions or trips `-Wextra` fails the build.
 
 ## License
 
