@@ -24,7 +24,9 @@ jobs:
       - uses: actions/checkout@v4
 
       # 语料不入库（约 13MB）：任何读 data/ 的测试之前都必须先生成
+      # 用 bash 统一三个平台：PowerShell 不认 `> /dev/null`
       - name: Corpora
+        shell: bash
         run: ${{ matrix.py }} dev/gen_data.py > /dev/null
 
       - name: Configure

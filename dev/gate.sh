@@ -33,9 +33,12 @@ printf '#include "minijson.h"\nint main(){return 0;}\n' > "$OUT/self.cpp"
 if $CXX $COMMON -fsyntax-only "$OUT/self.cpp" 2> "$OUT/self.log"; then ok; else bad; sed -n '1,8p' "$OUT/self.log"; fi
 
 # 2. 严格警告
+#    只判代码警告：-march=native 在 GCC 14.3+ 会打 "cc1plus: warning: '-mavx10.1' is
+#    aliased..." 这类驱动级噪音，它说的是工具链自身的历史包袱，不是本库的警告。
 step "2  -Wall -Wextra -Wpedantic 零警告"
+code_warn() { grep -vE '^(cc1plus|gcc|g\+\+|clang|clang\+\+): (warning|note): ' "$1"; }
 if $CXX $COMMON -Wall -Wextra -Wpedantic -fsyntax-only "$OUT/self.cpp" 2> "$OUT/warn.log" &&
-   [ ! -s "$OUT/warn.log" ]; then ok; else bad; sed -n '1,10p' "$OUT/warn.log"; fi
+   [ -z "$(code_warn "$OUT/warn.log")" ]; then ok; else bad; code_warn "$OUT/warn.log" | sed -n '1,10p'; fi
 
 # 3. 关异常、关 RTTI 仍可编译（库本身不抛）
 step "3  -fno-exceptions -fno-rtti 可编译"
