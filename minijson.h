@@ -42,6 +42,7 @@
 #include <initializer_list>
 #include <map>
 #include <ostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -121,6 +122,78 @@ namespace detail {
 // 序列化统一入口（实现见文件后半段）：源码区间用于判定"这个串需不需要转义"
 // 整篇交给内核写器（定义见文件后半段）：内核一次分配出完整输出
 inline std::string write_root(yyjson_doc* d, yyjson_write_flag flags);
+
+// ---- 零分配输出路径 ----
+// 内核的 yyjson_val_write_buf() 直接写进调用方缓冲、自身不做任何分配，而且接受
+// 任意子树（不只是整篇根）。所以本库所有 dump 都可以走它：
+//   dump_to(char*, cap) -> 0 分配、0 拷贝（比内核自己的 yyjson_write 还省一次 malloc）
+//   dump_view()         -> 0 分配、0 拷贝，返回指向线程私有缓冲的 string_view
+//   dump(std::string&)  -> 复用 out 已有容量，容量够时 0 分配
+// 内核只表达 0 / 2 / 4 三档缩进，其余缩进仍由本库写器负责。
+inline bool kernel_indent(int indent) {
+  return indent == -1 || indent == 2 || indent == 4;
+}
+
+inline yyjson_write_flag flag_for(int indent) {
+  if (indent == 2) return YYJSON_WRITE_PRETTY_TWO_SPACES;
+  if (indent == 4) return YYJSON_WRITE_PRETTY;
+  return YYJSON_WRITE_NOFLAG;
+}
+
+// 输出容量估计：紧凑约等于源长度，缩进按档位放大。估计不准也没关系，
+// 调用方会在失败时倍增重试，稳态下（复用缓冲）不再重试也不重新分配。
+// 紧凑输出通常与源等长，但数字重排/转义会让它略长；留 12.5% + 256B 余量，
+// 否则「估计恰好差几百字节」会让每轮都先失败一次再重试，等于白写一遍。
+inline size_t est_out(size_t in_len, int indent) {
+  const size_t base = in_len ? in_len : 4096;
+  const size_t slack = base / 8 + 256;
+  if (indent < 0) return base + slack;
+  if (indent == 2) return base * 2 + slack * 2;
+  if (indent == 4) return base * 3 + slack * 4;
+  return base * 4 + slack * 4;
+}
+
+// 线程私有输出缓冲。dump_view() 的返回值指向它，下一次本线程调用即失效。
+// 用 thread_local 而不是 doc 的成员，是为了让 const 的 dump_view() 不写 doc ——
+// 多个线程读同一个 doc 才不会产生数据竞争（并发契约不变）。
+inline char* tl_out(size_t need) {
+  static thread_local std::unique_ptr<char[]> buf;
+  static thread_local size_t cap = 0;
+  if (need > cap) {
+    buf.reset(new (std::nothrow) char[need]);
+    cap = buf ? need : 0;
+  }
+  return buf.get();
+}
+
+// 写任意子树进调用方缓冲；容量不足返回 0（内核要求缓冲略大于输出）。
+inline size_t write_val(char* buf, size_t cap, yyjson_val* v, int indent) {
+  if (!buf || !cap || !v) return 0;
+  yyjson_write_err e{};
+  return yyjson_val_write_buf(buf, cap, v, flag_for(indent), &e);
+}
+
+// 估计容量 -> 写 -> 失败倍增，最多 4 轮；成功返回字节数（缓冲由 tl_out 持有）
+inline size_t write_val_grow(yyjson_val* v, int indent, size_t in_len) {
+  size_t need = est_out(in_len, indent);
+  for (int i = 0; i < 6; ++i) {
+    char* b = tl_out(need);
+    if (!b) return 0;
+    const size_t n = write_val(b, need, v, indent);
+    if (n) return n;
+    need *= 2;
+  }
+  return 0;
+}
+
+// 冷路径（非标准缩进）：把本库写器的结果搬进同一个线程缓冲，语义与内核路径统一
+inline std::string_view to_tl(const std::string& s) {
+  char* b = tl_out(s.size() + 1);
+  if (!b) return {};
+  if (!s.empty()) std::memcpy(b, s.data(), s.size());
+  return std::string_view(b, s.size());
+}
+
 // 序列化：字符串转义（批量拷贝不需转义的整段，只对真正要转义的字节做单字节处理）
 // 逐字节分类表：1 = 需要转义（'"'、'\\'、<0x20）。标量兜底路径一次表查顶掉三次比较，
 // 转义密集语料里这段标量走位是主要成本（esc：−5%）。
@@ -858,7 +931,12 @@ class view {
 
   // ---- 序列化 ----
   std::string dump(int indent = -1) const { return dump_reserve(indent, 8192, false); }
-  void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
+  // 零拷贝：指向本线程复用缓冲，下一次本线程 dump 后失效
+  std::string_view dump_view(int indent = -1) const;
+  // 零分配：写进调用方缓冲，容量不足返回 0
+  size_t dump_to(char* buf, size_t cap, int indent = -1) const;
+  // 复用 out 已有容量：容量够时零分配
+  void dump_to(std::string& out, int indent = -1) const;
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
   // 与内核的唯一接口：热扫描时拿到底层值自己递归。
@@ -869,6 +947,10 @@ class view {
  private:
   std::string dump_reserve(int indent, size_t reserve, bool no_esc = false) const;
   friend class doc;
+
+  // 输出容量估计的输入长度：内核把「解析时读了多少字节」记在 doc 上，
+  // 用它比调用点传的常数准得多（子视图也能拿到整篇的量级）。
+  size_t hint_len(size_t fallback) const { return d_ && d_->dat_read ? d_->dat_read : fallback; }
 
   int64_t i64(int64_t def) const {
     switch (type()) {
@@ -914,20 +996,40 @@ inline bool skip_bom(const char*& p, size_t& n) {
   return false;
 }
 
+// 可写缓冲版本（insitu 解析要用 char*）
+inline bool skip_bom(char*& p, size_t& n) {
+  const char* q = p;
+  size_t m = n;
+  const bool r = skip_bom(q, m);
+  p = const_cast<char*>(q);
+  n = m;
+  return r;
+}
+
 // ============================================================================
 //  文档：持有输入缓冲与解析结果
 // ============================================================================
+enum class source_policy {
+  keep,  // 留一份源文本，source() 可回放；每个文档多一次拷贝
+  drop   // 不留源文本，source() 为空；分配次数与裸内核一致
+};
+
 class doc {
  public:
   doc() = default;
   // 移动 = 搬 doc 指针 + 搬源缓冲。yyjson 的解析结果自带分配、与调用栈无关，
   // 所以这里可以真正零成本移动（不再需要"搬完再解析一次"）。
-  doc(doc&& o) noexcept : d_(o.d_), src_(std::move(o.src_)) { o.d_ = nullptr; }
+  doc(doc&& o) noexcept
+      : d_(o.d_), src_(std::move(o.src_)), in_len_(o.in_len_), src_ok_(o.src_ok_) {
+    o.d_ = nullptr;
+  }
   doc& operator=(doc&& o) noexcept {
     if (this != &o) {
       yyjson_doc_free(d_);
       d_ = o.d_;
       src_ = std::move(o.src_);
+      in_len_ = o.in_len_;
+      src_ok_ = o.src_ok_;
       o.d_ = nullptr;
     }
     return *this;
@@ -936,21 +1038,37 @@ class doc {
   doc& operator=(const doc&) = delete;
   ~doc() { yyjson_doc_free(d_); }
 
-  // 一次拷贝进自有缓冲，内核在它自己的一次分配里建索引。
-  // 源缓冲必须留着：source() 要能原样回放输入，且字符串在 insitu 之外的模式下
-  // 也是自持的（内核把不带转义的串原地指向它）。
-  static doc parse(std::string_view s) {
+  // ---- 解析 ----
+  // keep（默认）：留一份源文本，source() 可回放输入。代价是每个文档多一次
+  //   输入长度大小的拷贝（小文档上是多一次 malloc）。
+  // drop：不留源文本，source() 返回空。内核在非 insitu 模式下会把整篇拷进它
+  //   自己的内存池（已实测：输入释放后字符仍然可读），所以丢掉源缓冲是安全的，
+  //   这条路径与裸内核的分配次数完全相同 —— REST 这类小文档高频场景用它。
+  static doc parse(std::string_view s) { return parse(s, source_policy::keep); }
+
+  static doc parse(std::string_view s, source_policy sp) {
     doc dd;
-    dd.src_.assign(s);
-    const char* p = dd.src_.data();
-    size_t n = dd.src_.size();
-    skip_bom(p, n);
-    dd.d_ = yyjson_read(p, n, 0);
+    dd.in_len_ = s.size();
+    if (sp == source_policy::keep) {
+      dd.src_.assign(s);
+      const char* p = dd.src_.data();
+      size_t n = dd.src_.size();
+      skip_bom(p, n);
+      dd.d_ = yyjson_read(p, n, 0);
+    } else {
+      dd.src_ok_ = false;
+      const char* p = s.data();
+      size_t n = s.size();
+      skip_bom(p, n);
+      dd.d_ = yyjson_read(p, n, 0);
+    }
     return dd;
   }
+
   // 接管一块已经建好的缓冲（所有权转移，零额外拷贝）
   static doc adopt(std::string&& s) {
     doc dd;
+    dd.in_len_ = s.size();
     dd.src_ = std::move(s);
     const char* p = dd.src_.data();
     size_t n = dd.src_.size();
@@ -958,23 +1076,63 @@ class doc {
     dd.d_ = yyjson_read(p, n, 0);
     return dd;
   }
-  static doc parse(std::string_view s, err& ec) {
-    doc d = parse(s);
+
+  // 就地解析：接管输入的写权限，内核直接在输入缓冲上解码（不再拷一份）。
+  // 代价是输入会被改写（转义就地解开），因此 source() 不再提供原文。
+  static doc parse_insitu(std::string&& s) {
+    doc dd;
+    dd.in_len_ = s.size();
+    dd.src_ok_ = false;
+    dd.src_ = std::move(s);
+    char* p = dd.src_.data();
+    size_t n = dd.src_.size();
+    skip_bom(p, n);
+    dd.d_ = yyjson_read_opts(p, n, YYJSON_READ_INSITU, nullptr, nullptr);
+    return dd;
+  }
+
+  static doc parse(std::string_view s, err& ec) { return parse(s, ec, source_policy::keep); }
+
+  static doc parse(std::string_view s, err& ec, source_policy sp) {
+    doc d = parse(s, sp);
     ec = d.ok() ? err::ok : err::bad_syntax;
     return d;
   }
-  bool reload(std::string_view s) {
+
+  static doc parse_insitu(std::string&& s, err& ec) {
+    doc d = parse_insitu(std::move(s));
+    ec = d.ok() ? err::ok : err::bad_syntax;
+    return d;
+  }
+
+  bool reload(std::string_view s) { return reload(s, source_policy::keep); }
+
+  bool reload(std::string_view s, source_policy sp) {
     yyjson_doc_free(d_);
     d_ = nullptr;
-    src_.assign(s);
-    const char* p = src_.data();
-    size_t n = src_.size();
-    skip_bom(p, n);
-    d_ = yyjson_read(p, n, 0);
+    in_len_ = s.size();
+    if (sp == source_policy::keep) {
+      src_.assign(s);
+      src_ok_ = true;
+      const char* p = src_.data();
+      size_t n = src_.size();
+      skip_bom(p, n);
+      d_ = yyjson_read(p, n, 0);
+    } else {
+      src_.clear();
+      src_ok_ = false;
+      const char* p = s.data();
+      size_t n = s.size();
+      skip_bom(p, n);
+      d_ = yyjson_read(p, n, 0);
+    }
     return d_ != nullptr;
   }
-  bool reload(std::string_view s, err& ec) {
-    const bool r = reload(s);
+
+  bool reload(std::string_view s, err& ec) { return reload(s, ec, source_policy::keep); }
+
+  bool reload(std::string_view s, err& ec, source_policy sp) {
+    const bool r = reload(s, sp);
     ec = r ? err::ok : err::bad_syntax;
     return r;
   }
@@ -1016,27 +1174,60 @@ class doc {
   auto elements() const { return root().elements(); }
   auto items() const { return root().items(); }
 
-  // 根序列化：整篇交给内核自己的写器。紧凑与缩进 2 的输出与内核逐字节相同
-  // （已在五套语料上做整篇比对），因此这里不需要任何本库自己的字节拼接。
-  // 其它缩进值内核不表达（它只有 0 / 2 / 4 三档），退回本库的递归写器。
+  // 根序列化：整篇交给内核写器，输出直接落进目标缓冲。紧凑与缩进 2/4 的输出
+  // 与内核逐字节相同（五套语料整篇比对），因此本库不参与任何字节拼接。
+  // 其它缩进内核不表达（只有 0 / 2 / 4 三档），退回本库的递归写器。
   std::string dump(int indent = -1) const {
     if (!d_) return std::string("null");
-    if (indent == -1) return detail::write_root(d_, YYJSON_WRITE_NOFLAG);
-    if (indent == 2) return detail::write_root(d_, YYJSON_WRITE_PRETTY_TWO_SPACES);
-    if (indent == 4) return detail::write_root(d_, YYJSON_WRITE_PRETTY);
-    return root().dump_reserve(indent, src_.size() + 32, false);
+    if (detail::kernel_indent(indent)) {
+      const size_t n = detail::write_val_grow(yyjson_doc_get_root(d_), indent, in_len_);
+      if (!n) return std::string();
+      return std::string(detail::tl_out(n), n);
+    }
+    return root().dump_reserve(indent, in_len_ + 32, false);
   }
 
-  void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
+  // 零拷贝：结果指向本线程的复用缓冲，下一次本线程 dump_view/dump 后失效
+  std::string_view dump_view(int indent = -1) const {
+    if (!d_) return std::string_view("null");
+    if (!detail::kernel_indent(indent)) return detail::to_tl(dump(indent));
+    const size_t n = detail::write_val_grow(yyjson_doc_get_root(d_), indent, in_len_);
+    if (!n) return {};
+    return std::string_view(detail::tl_out(n), n);
+  }
+
+  // 零分配：直接写进调用方缓冲；返回写入字节数，容量不足返回 0
+  size_t dump_to(char* buf, size_t cap, int indent = -1) const {
+    if (!d_) return 0;
+    if (!detail::kernel_indent(indent)) return root().dump_to(buf, cap, indent);
+    return detail::write_val(buf, cap, yyjson_doc_get_root(d_), indent);
+  }
+
+  // 复用 out 已有容量：容量够时零分配
+  void dump_to(std::string& out, int indent = -1) const {
+    if (!d_) { out.assign("null"); return; }
+    if (detail::kernel_indent(indent)) {
+      const size_t n = detail::write_val_grow(yyjson_doc_get_root(d_), indent, in_len_);
+      if (n) out.assign(detail::tl_out(n), n); else out.clear();
+      return;
+    }
+    root().dump_to(out, indent);
+  }
+
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
-  std::string_view source() const { return std::string_view(src_); }
+  // insitu 解析会就地改写输入，此后再无原文可回放
+  std::string_view source() const {
+    return src_ok_ ? std::string_view(src_) : std::string_view{};
+  }
 
   value to_value() const;
 
  private:
   yyjson_doc* d_ = nullptr;
-  std::string src_;   // 必须与 d_ 同生共死：source() 回放，且内核的串可能指向它
+  std::string src_;    // 只在 keep 策略下持有；内核不引用它（非 insitu 已实测自持）
+  size_t in_len_ = 0;  // 输入长度，供输出容量估计；不随 drop 丢失
+  bool src_ok_ = true; // false = source() 不可回放（drop / insitu）
 };
 
 namespace detail {
@@ -1128,11 +1319,11 @@ inline void put_yval(outbuf& o, yyjson_val* v, int indent, int level) {
 inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) const {
   (void)no_esc;
   if (!v_) return std::string("null");
-  // 根、且缩进落在内核支持的三档：整篇交给内核写器，这是本库最快的一条路
-  if (d_ && v_ == yyjson_doc_get_root(d_)) {
-    if (indent == -1) return detail::write_root(d_, YYJSON_WRITE_NOFLAG);
-    if (indent == 2) return detail::write_root(d_, YYJSON_WRITE_PRETTY_TWO_SPACES);
-    if (indent == 4) return detail::write_root(d_, YYJSON_WRITE_PRETTY);
+  // 任意子树都交给内核写器：yyjson_val_write_buf() 接受 val 而不是 doc，
+  // 所以子视图（d["a"].dump()）也走同一条零分配路径，不必再进本库的递归写器。
+  if (!no_esc && detail::kernel_indent(indent)) {
+    const size_t n = detail::write_val_grow(v_, indent, hint_len(reserve));
+    if (n) return std::string(detail::tl_out(n), n);
   }
   std::string out;
   out.reserve(reserve);
@@ -1141,6 +1332,36 @@ inline std::string view::dump_reserve(int indent, size_t reserve, bool no_esc) c
   else detail::put_yval<true>(o, v_, indent, 0);
   o.finish();
   return out;
+}
+
+inline std::string_view view::dump_view(int indent) const {
+  if (!v_) return std::string_view("null");
+  if (!detail::kernel_indent(indent)) return detail::to_tl(dump(indent));
+  const size_t n = detail::write_val_grow(v_, indent, hint_len(8192));
+  if (!n) return {};
+  return std::string_view(detail::tl_out(n), n);
+}
+
+inline size_t view::dump_to(char* buf, size_t cap, int indent) const {
+  if (!v_ || !buf || !cap) return 0;
+  if (!detail::kernel_indent(indent)) {
+    const std::string s = dump(indent);
+    if (s.size() + 1 > cap) return 0;
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+    return s.size();
+  }
+  return detail::write_val(buf, cap, v_, indent);
+}
+
+inline void view::dump_to(std::string& out, int indent) const {
+  if (!v_) { out.assign("null"); return; }
+  if (detail::kernel_indent(indent)) {
+    const size_t n = detail::write_val_grow(v_, indent, hint_len(8192));
+    if (n) out.assign(detail::tl_out(n), n); else out.clear();
+    return;
+  }
+  out = dump(indent);
 }
 
 namespace detail {

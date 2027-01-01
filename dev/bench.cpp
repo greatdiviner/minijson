@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
       (void)!p.parse(pad).get(e);
     });
     const auto t_v_p = best(N, [&] {
-      auto d = mjs::doc::parse(s);
+      auto d = mjs::doc::parse(s, mjs::source_policy::drop);
       g_sink += d ? 1 : 0;
     });
     const auto t_val_p = best(N, [&] {
@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
     });
     const auto t_v_n = best(N, [&] {
-      auto d = mjs::doc::parse(s);
+      auto d = mjs::doc::parse(s, mjs::source_policy::drop);
       if (!d) return;
       acc a;
       scan_v(d.root(), a);
@@ -472,7 +472,7 @@ int main(int argc, char** argv) {
 #endif
 
     // ---------------- 序列化（解析在计时外）----------------
-    const auto d = mjs::doc::parse(s);
+    const auto d = mjs::doc::parse(s, mjs::source_policy::drop);
     const auto value = mjs::value::parse(s);
     padded_string spad(s);
     dom::parser rp;
@@ -573,11 +573,12 @@ int main(int argc, char** argv) {
 #endif
     auto sem = [](const std::string& x, const std::string& ref) -> const char* {
       if (x.empty()) return "-";
-      return mjs::doc::parse(x).dump() == ref ? "yes" : "NO";
+      return mjs::doc::parse(x, mjs::source_policy::drop).dump() == ref ? "yes" : "NO";
     };
 
     printf("\n== %s  %.2f MB ==\n", argv[ai], mb);
-    printf("%-12s %9s %9s %9s %9s %9s %9s   %8s %8s %8s\n", "ms", "view", "value", "simdjson",
+    printf("   view* = mjs::doc::parse(..., source_policy::drop)，生产推荐口径\n");
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %8s %8s %8s\n", "ms", "view*", "value", "simdjson",
            "nlohmann", "yyjson", "rapidjson", "v/sj", "v/nl", "v/yy");
     printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "parse",
            t_v_p, t_val_p, t_sj_p, t_nl_p, t_yy_p, t_rj_p,

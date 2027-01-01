@@ -48,3 +48,8 @@ $CXX -std=c++23 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
 "$OUT/bench" "$ITERS" \
   "$R/data/twitter.json" "$R/data/tw_indent.json" "$R/data/nums.json" \
   "$R/data/s32.json" "$R/data/esc.json"
+
+# ---- REST 形态：单文档 KB 级、逐条 parse + serialize，报 ns/op ----
+$CXX -std=c++23 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
+  "$R/dev/bench_rest.cpp" $EXTRA -o "$OUT/bench_rest" || exit 1
+"$OUT/bench_rest" 200000
