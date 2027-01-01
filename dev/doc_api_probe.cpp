@@ -2,6 +2,7 @@
 // 编不过就说明文档写了不存在的 API —— 这类漂移只能靠编译期检查挡住，不能靠人眼。
 // 由 dev/gate.sh 第 13 项执行（只做语法与类型检查，不运行）。
 #include "minijson.h"
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -94,5 +95,17 @@ int main() {
   (void)mjs::value::parse(s);
   (void)mjs::value::parse(s, mjs::comments::allow);
   w.reload(s);
+
+  // ---- 四层同名表的逐格编译检查（README「一个动词，四种受体」） ----
+  // get/get_path/type/operator bool/dump_to(ostream) 在这四层上都必须真的存在；
+  // 任何一格名字对不上，这里就编不过。
+  (void)d.type(); (void)root.type(); (void)val.type(); (void)fp.type();
+  if (d) {} if (root) {} if (val) {} if (fp) {}
+  mjs::err e2{};
+  (void)d.get_path("a.b", e2); (void)root.get_path("a.b", e2);
+  (void)val.get_path("a.b", e2); (void)fp.get_path("a.b", e2);
+  std::ostringstream os;
+  d.dump_to(os); root.dump_to(os); val.dump_to(os); fp.dump_to(os);
+  d.dump_to(os, 2);
   return 0;
 }

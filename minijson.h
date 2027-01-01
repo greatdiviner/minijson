@@ -1137,7 +1137,7 @@ class doc {
     } else {
       // 没有尾部余量：不为了 padding 去重分配调用方的缓冲（那等于又拷一遍，
       // 实测比让内核自持一份更贵），直接走内核自持拷贝 —— 比 keep 少一次接口层拷贝，
-      // 且 source() 仍然可用。想要真就地解析，调用方 body.reserve(size + 64) 即可。
+      // 且 source() 仍然可用。想要真就地解析，调用方 body.reserve(size + YYJSON_PADDING_SIZE) 即可。
       dd.src_ok_ = true;
       dd.d_ = yyjson_read(p, n, 0);
     }
@@ -1763,6 +1763,11 @@ class value_ref {
     return *this;
   }
   value_ref& operator=(const char* s) { return *this = std::string_view(s ? s : ""); }
+  // std::string 必须显式接住：它同时能隐式转成 string_view（这里）和 value（value 的字符串构造），
+  // 两个 operator= 都成立就成了歧义 —— 用户写 v["k"] = std::string("x") 会编译失败。
+  // 精确匹配一个重载，歧义消失，语义仍然是"放进一个字符串"。
+  value_ref& operator=(const std::string& s) { return *this = std::string_view(s); }
+  value_ref& operator=(std::string&& s) { return *this = std::string_view(s); }
   value_ref& operator=(std::string_view s) {
     if (d_ && n_) { if (yyjson_mut_val* x = yyjson_mut_strncpy(d_, s.data() ? s.data() : "", s.size())) assign_(x); }
     return *this;
@@ -2032,6 +2037,8 @@ class value {
   // 这个 value 手里有没有一份文档：解析失败（工厂交回默认构造）时为 false。
   // 合法 JSON "null" 是 true —— 它有一份文档，只是根节点是 null。与 doc/view/value_ref 同名同义。
   bool valid() const { return d_ != nullptr; }
+  // 与 doc/view/value_ref 一致：四层都能写 `if (x)`。显式，不会偷偷转成整数。
+  explicit operator bool() const { return d_ != nullptr; }
   kind type() const { return value_ref(d_, root_()).type(); }
   bool is_null() const { return type() == kind::null; }
   bool is_bool() const { return type() == kind::boolean; }

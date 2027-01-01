@@ -38,7 +38,7 @@ jobs:
       - name: ctest
         run: cd build && ctest --output-on-failure -C Release
 
-      # 16 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
+      # 17 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
       # 自包含、零告警、-fno-exceptions、两层黄金对拍、单头检查、命名契约、
       # CMake 版本单一来源、conformance、TSan、ASan、文档契约
       - name: Gates
@@ -57,7 +57,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then ./conf17.exe; else ./conf17; fi
 
   # 32 位：本机没有 multilib，只能在这里验。查的是这些在 ILP32 下是否还成立：
-  # value 的 96 字节布局、uint64 数字的解析/写出、指针截断、超长路径 token。
+  # value 的 8 字节布局（一个 yyjson_mut_doc*）、uint64 数字的解析/写出、指针截断、超长路径 token。
   m32:
     name: linux / g++ -m32
     runs-on: ubuntu-latest

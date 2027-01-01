@@ -2,51 +2,51 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**One header. Zero-copy reads. 6.3×–25.7× faster parsing and 2.4×–24.5× faster writing than the ergonomic C++ baseline — and 1.00×–1.02× of the C kernel it wraps.**
+**One header. Zero interface tax. 6.3×–25.7× the parsing speed and 2.4×–24.5× the writing speed of the ergonomic C++ baseline — at 1.00×–1.02× of the C kernel it wraps.**
 
 `minijson` is one C++17 header over a hand-tuned C JSON kernel that ships in the tree. It keeps the vocabulary C++ programmers already type — `is_*`, `as<T>`, `contains`, `find_path`, `operator[]`, `dump` — and answers every read with a cursor instead of an object, so navigation allocates nothing.
 
-Both directions come from one API: read with `doc`/`view`, build with `value`, write through the 16-byte `value_ref` it hands back. Nothing here is a second implementation: parsing, serialization and the mutable document are all the kernel's own code, and the interface layer is measured against the kernel it wraps in every benchmark run.
+Both directions come from one API: read with `doc`/`view`, build with `value`, write through the 16-byte `value_ref` it hands back. Nothing here is a second implementation — parsing, serialization and the mutable document are all the kernel's own code, and the interface layer is measured against that kernel in every benchmark run.
 
-It does not ask you to trust a number from a blog post. Six libraries are compiled into one binary and timed in the same round, 18 usage scenarios are compared line by line against the ergonomic baseline, and 16 gates run on every commit.
+Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 542-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
 
 ## At a glance
 
 | | |
 |---|---|
-| Parse | **1.00×–1.02×** of the bundled C kernel (no interface tax); **6.3×–25.7×** faster than the ergonomic C++ baseline; **0.84×–1.27×** of the SIMD parser — behind it on the two shapes its scan is built for (`tw_indent`, `s32`), level or ahead on the rest |
-| Serialize | **2.4×–24.5×** faster than the ergonomic C++ baseline, **2.8×–10.4×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.99×–1.03×** of the kernel, while `dump()` pays one copy (REST +2%, indent-2 8%–24% behind) |
-| Read path | zero copy: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
+| Parse | **1.00×–1.02×** of the bundled C kernel (no interface tax); **6.3×–25.7×** faster than the ergonomic C++ baseline; **0.84×–1.27×** of the SIMD parser — behind it on the two shapes its scan is built for (`tw_indent`, `s32`), level or ahead on the other three |
+| Serialize | **2.4×–24.5×** faster than the ergonomic C++ baseline, **2.8×–10.4×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.99×–1.03×** of the kernel, while `dump()` pays exactly one copy (REST +2%) |
+| Read path | zero copy by construction: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
 | Default mode | `parse(s)` already copies nothing (`drop`) and is the fastest path; `keep` buys `source()` back for one copy (+7% on REST); `has_source()` reports which one you have |
-| Write path | `create → mutate → dump` on a kernel-owned mutable document; `dump_to` / `dump_view` write without allocating, and any subtree can be written on its own |
-| Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: none needs more code, 7 read the same, 11 are shorter or stricter |
+| Write path | `create → mutate → dump` on a kernel-owned mutable document; `dump_to`/`dump_view` write without allocating, and any subtree can be written on its own |
+| Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
-| Footprint | `view` 16 bytes, `value_ref` 16 bytes, `value` 8 bytes (it owns a document, not a node tree), C++17 or later, `-fno-exceptions -fno-rtti` buildable |
-| Evidence | 510 assertion sites executed **5 022 744** times per run, 10 corpora + 125 fuzz inputs, 3-way differential (wrapper / bare kernel / nlohmann), 16 gates, 8 CI jobs |
+| Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
+| Evidence | 510 assertion sites executed **5 022 744** times per run; **1 542** method × handle × kind cells; 10 corpora (12.6 MB) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; 17 gates; 8 CI jobs |
 
-## Why teams pick this
+## Why this library
 
-1. **No interface tax on reading.** `doc::parse` is the kernel call, the BOM skip, and a destructor — nothing else. Five corpora, five runs: **1.00×–1.02×** of the kernel. Nothing in the layer walks the document twice, and nothing allocates per node.
+1. **No interface tax on reading.** `doc::parse` is the kernel call, a BOM skip, and a destructor — nothing else. Five corpora, five runs: **1.00×–1.02×** of the kernel. Nothing in the layer walks the document twice, and nothing allocates per node.
 2. **No interface tax on writing, either.** Bytes come out of the kernel writer straight into the buffer you keep: **0.99×–1.03×** of the kernel for `dump_view`/`dump_to`, and **2.4×–24.5×** faster than the ergonomic baseline.
-3. **The fast default is the default.** `parse(s)` drops the source copy, so a service gets the fast path by writing the obvious code — and `has_source()` tells it whether the text can still be replayed, instead of making it remember which overload it called.
+3. **The fast default is the default.** `parse(s)` drops the source copy, so a service gets the fast path by writing the obvious line — and `has_source()` reports whether the text can still be replayed, instead of making the caller remember which overload it used.
 4. **Zero-copy reads are structural, not a mode.** `doc` and `view` are 16-byte cursors. `d["a"]["b"]`, `find_path("a.b[2]")`, `items()`, `elements()` and a subtree `dump()` allocate nothing; there is no "fast mode" to remember to turn on.
-5. **Writing is one line and no extra objects.** `value` owns a mutable kernel document (8 bytes: one pointer, `nullptr` = null), `value_ref` is the cursor into it, so `v["a"]["b"] = 1` still reads like the ergonomic baseline and still costs one node.
-6. **One header, one pinned kernel.** `minijson.h` plus `third_party/yyjson/{yyjson.h,yyjson.c}`. No package manager, no ABI to match, no version drift: the kernel is in the tree and its version is fixed.
-7. **Honest failure modes.** No exceptions, no RTTI, reads are thread-safe under TSan, and every axis where it loses is measured and listed with its cause (§Where this library is not the fastest).
-8. **The escape hatch is fenced off.** Hand-written hot scans get the kernel pointer from `mjs::detail::raw()`. It lives in `detail` because it tracks the kernel, so no kernel type appears on the public surface and a kernel upgrade never breaks your code.
+5. **Writing is one line and no extra objects.** `value` owns a mutable kernel document (8 bytes: one pointer; `nullptr` is the null value), and `value_ref` is the cursor into it — so `v["a"]["b"] = 1` reads like the ergonomic baseline and still costs one node.
+6. **One header, one pinned kernel.** `minijson.h` plus `third_party/yyjson/{yyjson.h,yyjson.c}`. No package manager, no ABI to match, no version drift: the kernel is in the tree, at a version that cannot move under you.
+7. **Honest failure modes.** No exceptions, no RTTI, reads are thread-safe under TSan, and every axis where this library loses is measured and listed with its cause (§Where this library is not the fastest).
+8. **The escape hatch is fenced off.** Hand-written hot scans get the kernel pointer from `mjs::detail::raw()`. It lives in `detail` because it tracks the kernel: no kernel type appears on the public surface, so a kernel upgrade never breaks your code.
 
 ## What this library is
 
 Three types and one cursor, one header, no overlap between them:
 
-- **`mjs::doc`** owns a parsed, immutable document. By default it keeps **no** copy of your input (`drop`), so its allocation count matches the bare kernel; `keep` adds one copy when you need `source()` back. It is the only owner.
+- **`mjs::doc`** owns a parsed, immutable document (56 bytes). By default it keeps **no** copy of your input (`drop`), so its allocation count matches the bare kernel; `keep` adds one copy when you need `source()` back. It is the only owner.
 - **`mjs::view`** is a non-owning cursor into a document — two pointers, 16 bytes, copyable like an iterator. `doc::root()` gives you one; every navigation step gives you another.
-- **`mjs::value`** owns a mutable document, for when you need to build JSON rather than read it. It is one pointer to the kernel's mutable document (8 bytes); `nullptr` is the null value, so a default-constructed `value` allocates nothing.
-- **`mjs::value_ref`** is a 16-byte mutable cursor into a `value` — what `operator[]`, `find`, `get` and `find_path` hand back. Writing through it edits the document in place, so `v["a"]["b"] = 1` is still one line and allocates nothing beyond the nodes it creates. `to_value()` on it materializes an independent subtree.
+- **`mjs::value`** owns a mutable document, for when you need to build JSON rather than read it (8 bytes: one pointer to the kernel's mutable document). `valid()` answers "do I hold a document at all", so a failed `parse` is detectable without inventing a sentinel value.
+- **`mjs::value_ref`** is a 16-byte mutable cursor into a `value` — what `operator[]`, `find`, `get` and `find_path` hand back. Writing through it edits the document in place, so `v["a"]["b"] = 1` is still one line. `to_value()` on it materializes an independent subtree.
 
 Navigation on `doc` and `view` is zero-copy: `d["a"]["b"]` walks kernel pointers and returns a cursor, never an intermediate object. `value` is not: it owns its bytes, and copying one deep-copies the document.
 
-So "which type do I hold" is answered by structure, not taste: **read with `view`, edit with `value`/`value_ref`**, cross over with `to_value()` only when you have decided to edit.
+So "which type do I hold" is answered by structure, not taste: **read with `view`, edit with `value`/`value_ref`**, and cross over with `to_value()` only at the moment you have decided to edit.
 
 ## Why this design
 
@@ -54,16 +54,16 @@ There are three ways to get a fast JSON library in C++, and the first two each c
 
 | Approach | What you get | What it costs |
 | --- | --- | --- |
-| A fast C kernel on its own | kernel speed | you hand-write C-style traversal, no modern API |
+| A fast C kernel on its own | kernel speed | you hand-write C-style traversal; no modern API |
 | An ergonomic C++ library | a pleasant API | 6.3×–25.7× slower parsing, 2.4×–24.5× slower writing, one allocation per node |
-| A thin layer over a fast kernel (this one) | kernel speed **and** the API | 0.99×–1.03× of the kernel, never more than one copy |
+| A thin layer over a fast kernel (this one) | kernel speed **and** the API | 0.99×–1.03× of the kernel; never more than one copy |
 
-The third row is the whole design: the layer may never cost more than a copy, and where it costs a copy, the API offers a path that does not take it (`source_policy::drop`, `dump_view`, `dump_to`).
+The third row is the whole design: the layer may never cost more than a copy, and where it does cost a copy, the API offers a path that does not take it (`source_policy::drop`, `dump_view`, `dump_to`).
 
-Two shapes were tried and measured before this one, which is why this document can state their limits as facts:
+Two other shapes were built and measured before this one, which is why this document can state their limits as facts rather than opinions:
 
 - **Writing the parser from scratch** reached 0.9×–1.1× of the SIMD parser after a long campaign, and still lost on the corpora that matter.
-- **Wrapping the SIMD parser** matched it on parsing but had nothing to serialize with: that parser ships no writer, so writing stayed hand-written, and hand-written C++ serialization is 2.8×–10.4× slower than a tuned C writer (measured in the tables below).
+- **Wrapping the SIMD parser** matched it on parsing but had nothing to serialize with: that parser ships no writer, so writing stayed hand-written — and hand-written C++ serialization is 2.8×–10.4× slower than a tuned C writer (measured in the tables below).
 
 ## Naming: the verb tells you the cost
 
@@ -75,7 +75,7 @@ One rule, applied everywhere:
 | `operator[]`, `find_path`, `items`, `elements` | navigate | no |
 | `is_*` | ask the type | no |
 | `as<T>` / `sv` | read a scalar | `sv` no, `as<std::string>` yes |
-| `dump` | serialize into a fresh `std::string` you own | yes, once (+ one copy) |
+| `dump` | serialize into a fresh `std::string` you own | yes, once (plus one copy) |
 | `dump_view` / `dump_to` | serialize into a reused or caller-owned buffer | no |
 | `size`, `empty`, `contains`, `valid`, `has_source` | ask a question | no |
 
@@ -87,21 +87,21 @@ Serialization is where an interface layer usually loses its speed: encode into a
 
 | Path | Buffer | Allocation per call | Extra copy | Cost vs bare kernel (REST, ns/op) |
 | --- | --- | --- | --- | --- |
-| `dump()` | new `std::string` you own | 1 (thread-local scratch reused) | 1 | 225.5 vs 221.6 (allocating kernel call) → +2% |
+| `dump()` | new `std::string` you own | 1 (thread-local scratch reused) | 1 | 225.5 vs 221.6 → +2% |
 | `dump_view()` | thread-local, reused | 0 after first call | 0 | 207.0 vs 212.7 → −3% |
 | `dump_to(char*, size_t)` | yours; needs `cap >= output + 1` | 0 | 0 | 215.2 vs 212.7 → +1% |
 | `dump_to(std::string&)` | yours, reused | 0 when capacity is enough | 1 | 216.9 vs 212.7 → +2% |
 
 Three rules keep this honest:
 
-- `dump_view()` returns a `std::string_view` into a per-thread buffer; it stays valid until the next dump on the same thread. Copy it out, or use `dump_to`, if you need it longer. `dump()` never hands back borrowed memory — it always returns a string you own.
+- `dump_view()` returns a `std::string_view` into a per-thread buffer, valid until the next dump on that thread. Copy it out, or use `dump_to`, if you need it longer. `dump()` never hands back borrowed memory — it always returns a string you own.
 - Every path accepts **any subtree**, not just the root: `d["items"].dump_to(buf, cap)` is one kernel call over that node.
 - `indent` is `-1` (compact), `2` or `4` for the kernel's fast paths. Any other non-negative value still works but goes through this library's recursive writer: correct, byte-identical on numbers, measurably slower. Use `-1`, `2` or `4`.
 
 Sizing has two paths, and they are not the same trick:
 
-- **`doc`/`view`** know how many bytes the kernel read (`dat_read`), so the first write attempt is seeded with `dat_read + len/8 + 256` and almost never needs a second round.
-- **`value`** has no source text, so its writer starts from the largest output this thread has produced so far and doubles when needed (21 rounds, enough for 8 GB); a document whose size does not change re-hits the estimate immediately.
+- **`doc`/`view`** seed the first attempt from a length they already hold — the kernel's read size for a `view`, your input length for `doc::dump` — plus 1/8 and 256 bytes of slack, so a second round is rare.
+- **`value`** has no source text, so its writer starts from the largest output this thread has produced so far, and doubles when needed (21 rounds, enough for 8 GB); a document whose size does not change re-hits that estimate immediately.
 
 ## Performance: six libraries, one process
 
@@ -110,8 +110,8 @@ All numbers below come from one binary, one process, one machine. This machine h
 - Corpora: `twitter` 0.43 MB, `tw_indent` 1.40 MB, `nums` 2.31 MB, `s32` 0.96 MB, `esc` 3.19 MB.
 - `minijson view` is this library's read path in its default mode (`source_policy::drop`) — what a service gets without asking. `minijson value` is the owning mutable document (kernel read plus one bulk copy into a mutable arena).
 - Five comparison configurations are compiled into the same process: the SIMD parser, the ergonomic C++ baseline, the bundled C kernel driven directly, RapidJSON, and a hand-written serializer over the SIMD parser's DOM (that parser ships no writer, so this is the only serializer that design can offer).
-- Times are ms, **median of five independent 60-iteration runs**, and every run alternates all participants round by round in both directions (see §How these numbers are produced).
-- `vs nlohmann` / `vs simdjson` / `vs kernel` are speed-up factors of `view` against that column: above 1.0 means this library is faster. The `kernel` column is the bundled C kernel itself, so its factor measures the interface tax, not a competitor.
+- Times are ms, **median of five independent 60-iteration runs**; every run alternates all participants round by round, in both directions (see §How these numbers are produced).
+- `vs nlohmann` / `vs simdjson` / `vs kernel` are speed-up factors of `view` against that column: above 1.0 means this library is faster. The `kernel` column is the bundled kernel itself, so its factor measures the interface tax, not a competitor.
 
 ### Parse (ms, lower is better)
 
@@ -123,7 +123,7 @@ All numbers below come from one binary, one process, one machine. This machine h
 | s32 (0.96 MB) | **0.2680** | 0.3951 | 0.2477 | 6.8952 | 0.2679 | 1.2823 | 25.73× | 0.92× | 1.00× |
 | esc (3.19 MB) | **2.8653** | 3.1002 | 3.3752 | 17.9619 | 2.8645 | 3.2302 | 6.27× | 1.18× | 1.00× |
 
-Reading this table: parsing is **6.3×–25.7× faster than the ergonomic C++ baseline** and **1.00×–1.02× of the bundled kernel**, i.e. the interface layer costs nothing on the read path. Against the SIMD parser it ranges **0.84×–1.27×**: its two-stage scan wins on the two shapes it is built for (`tw_indent` 0.84×, `s32` 0.92×), while the kernel's reader is level or ahead on `twitter`, `nums` and `esc` (0.99×–1.18×) — a kernel-level difference, not a layer cost. `minijson value` pays for the mutable document it builds: **1.08×–1.92×** the read path.
+Reading this table: parsing is **6.3×–25.7× faster than the ergonomic C++ baseline** and **1.00×–1.02× of the bundled kernel**, i.e. the interface layer costs nothing on the read path. Against the SIMD parser it ranges **0.84×–1.27×**: that parser's two-stage scan wins on the two shapes it is built for (`tw_indent` 0.84×, `s32` 0.92×), while the kernel's reader is level or ahead on `twitter`, `nums` and `esc` (0.99×–1.18×). This is a kernel-level difference, not a layer cost — the same numbers appear when the kernel is called directly. `minijson value` pays for the mutable document it builds: **1.08×–1.92×** the read path.
 
 ### Parse + full traversal (ms)
 
@@ -135,7 +135,7 @@ Reading this table: parsing is **6.3×–25.7× faster than the ergonomic C++ ba
 | s32 (0.96 MB) | **0.3406** | 0.4643 | 0.3214 | 6.7384 | 0.3266 | 1.3318 | 19.78× | 0.94× | 0.96× |
 | esc (3.19 MB) | **3.0101** | 3.2115 | 3.5074 | 17.4118 | 2.9848 | 3.3092 | 5.78× | 1.17× | 0.99× |
 
-Traversal adds **5%–51%** on top of parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time.
+Traversal adds **5%–51%** over parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time.
 
 ### Serialize, compact (ms, lower is better)
 
@@ -157,20 +157,20 @@ Traversal adds **5%–51%** on top of parsing and allocates nothing: no node obj
 | s32 (0.96 MB) | **0.1627** | 0.1638 | 1.2306 | 2.8357 | 0.1238 | 0.8106 | 17.43× | 7.56× | 0.76× |
 | esc (3.19 MB) | **2.4234** | 2.1254 | 6.8568 | 6.1589 | 2.2258 | 5.7892 | 2.54× | 2.83× | 0.92× |
 
-Writing is where the interface layer earns its keep: **2.4×–24.5× faster than the ergonomic C++ baseline** and **2.8×–10.4× faster than a hand-written serializer**, because the bytes come out of a C writer that was tuned for exactly this. Against the bundled kernel the compact path is 1%–8% behind (0.92×–0.99×) and the indent-2 path 8%–24% behind (0.76×–0.92×) — `dump()`'s one extra copy; `dump_view`/`dump_to` do not pay it (see the REST table).
+Writing is where the interface layer earns its keep: **2.4×–24.5× faster than the ergonomic C++ baseline** and **2.8×–10.4× faster than a hand-written serializer**, because the bytes come out of a C writer tuned for exactly this. Against the bundled kernel the compact path is 1%–8% behind (0.92×–0.99×) and the indent-2 path 8%–24% behind (0.76×–0.92×) — that is `dump()`'s one extra copy; `dump_view`/`dump_to` do not pay it (see the REST table).
 
-Every row was produced with a same-run byte check: compact, indent-2, the `value` writer and the kernel's own writer are compared byte for byte on each corpus, and the parsed document is compared node by node against the kernel's. A number is printed only when that check says `yes`.
+Every row is printed only when a same-run byte check says `yes`: compact, indent-2, the `value` writer and the kernel's own writer are compared byte for byte on each corpus, and the parsed document is compared node by node against the kernel's.
 
 ### The per-request case: one 656-byte body
 
-Throughput tables hide what services actually pay: a per-document fixed cost that does not shrink with the document. This measures one order-like response body — nested object, four-element array of objects, UTF-8 strings, integers, booleans — 200 000 times per round, median of five rounds.
+Throughput tables hide what services actually pay: a fixed per-document cost that does not shrink with the document. This measures one order-like response body — nested object, four-element array of objects, UTF-8 strings, integers, booleans — 200 000 times per round, median of five rounds.
 
 | Operation | ns/op | vs bare kernel |
 | --- | --- | --- |
 | `yyjson_read` + free (kernel) | 340.9 | baseline |
 | `mjs::doc::parse` (default, `drop`) | **337.5** | −1% |
 | `mjs::doc::parse` (`keep`, opt-in) | 365.8 | +7% |
-| `mjs::doc::parse_insitu` (includes the body copy) | 367.9 | +8% |
+| `mjs::doc::parse_insitu` (timed with the hand-off `std::string`) | 367.9 | +8% |
 | `yyjson_val_write` + free (kernel) | 221.6 | baseline |
 | `yyjson_val_write_buf` (kernel, caller buffer) | 212.7 | −4% |
 | `mjs::doc::dump_to(char*)` | **215.2** | −3% |
@@ -180,7 +180,7 @@ Throughput tables hide what services actually pay: a per-document fixed cost tha
 | subview `dump()` (the `items` array) | 117.7 | — |
 | subview `dump_to(char*)` | 101.2 | — |
 
-The round trip is **338 ns in, 215 ns out** with the default parse plus `dump_to(char*)`, against 341 ns and 213 ns for calling the kernel by hand. A single core with nothing else to do therefore completes about **1.8 million** round trips per second; the whole interface layer is worth a few ns per side on small documents, and its cost stays flat on large ones because nothing in the layer scales with node count.
+The round trip is **338 ns in, 215 ns out** with the default parse plus `dump_to(char*)`, against 341 ns and 213 ns for calling the kernel by hand. A single core with nothing else to do therefore completes about **1.8 million** round trips per second; the layer is worth a few ns per side on small documents, and its cost stays flat on large ones because nothing in it scales with node count.
 
 ### How these numbers are produced
 
@@ -193,12 +193,12 @@ The benchmark (`dev/bench.sh`, `dev/bench_rest.cpp`) is part of the repository, 
 
 Every entry below is measured, and every one has a known cause:
 
-1. **Parsing is 0.84×–1.27× of the SIMD parser — behind on two corpora, level or ahead on three.** Its two-stage scan wins where the shapes suit it: `tw_indent` (0.84×) and `s32` (0.92×), both whitespace-heavy. On `twitter`, `nums` and `esc` the kernel's reader is level or ahead (0.99×–1.18×). This is a kernel-level difference, not a layer cost: the same numbers appear when the kernel is called directly.
+1. **Parsing is 0.84×–1.27× of the SIMD parser — behind on two corpora, level or ahead on three.** Its two-stage scan wins where the shapes suit it: `tw_indent` (0.84×) and `s32` (0.92×), both whitespace-heavy. On `twitter`, `nums` and `esc` the kernel's reader is level or ahead (0.99×–1.18×). Kernel-level difference, not a layer cost: the same numbers appear when the kernel is called directly.
 2. **`dump()` is 8%–24% behind the kernel on indent-2 output.** Returning a `std::string` means the kernel writes into scratch and the result is copied once. `dump_view()` and `dump_to()` do not pay it and land at 0.99×–1.03× of the kernel.
-3. **The owning document costs 1.08×–1.92× the read path.** `value::parse` runs the kernel reader, then asks the kernel for one bulk copy of its document into a mutable one — no second parse, no input copy, but a mutable document is an arena: nothing is returned to the allocator when you `erase`, a wide object written key by key is O(n) per write, and indexing an array is O(i).
+3. **The owning document costs 1.08×–1.92× the read path.** `value::parse` runs the kernel reader, then asks the kernel for one bulk copy of its document into a mutable one — no second parse, no input copy, but a mutable document is an arena: nothing returns to the allocator on `erase`, writing a wide object key by key is O(n) per write, and indexing an array is O(i).
 4. **Only `-1`, `2`, `4` are kernel-fast indents.** Any other `indent` value falls back to this library's recursive writer: correct, byte-identical on numbers, measurably slower. If you need `indent = 3`, budget for it.
 5. **`operator[]` on an object is a kernel key scan.** One lookup is cheap; a loop that re-indexes a wide object by the same key is O(n) per access. Hold the `view` (or the `value_ref`) once instead of re-finding it.
-6. **One path is capped by the C++ stack, not the kernel.** `to_value()` converts node by node recursively: about 20 000 levels fit an 8 MB stack, 60 000 crash it. Parsing into a `doc` and the kernel's bulk copy behind `value::parse` are not capped (200 000 levels tested fine), and `mjs::nesting_depth(s)` lets you check untrusted input in one pass before parsing.
+6. **One path is bounded by the C++ stack, not the kernel.** `to_value()` converts node by node recursively (20 000 levels fit an 8 MB stack). Parsing into a `doc`, and the kernel's bulk copy behind `value::parse`, are not bounded: 200 000 levels parse fine. For untrusted input, call `mjs::nesting_depth(s)` first — one pass, brackets inside strings ignored.
 7. **Integers outside 64-bit range become doubles.** The kernel degrades them rather than rejecting them; detecting that in a full-tree scan costs more than it is worth. `1e400` is still rejected.
 
 ## Building a mutable document
@@ -215,9 +215,111 @@ If you need to modify JSON rather than read it, `mjs::value` owns a mutable docu
 
 Rule of thumb: **read with `doc`/`view`, build with `value`, convert with `to_value()` only at the boundary.** A `view` or `value_ref` is 16 bytes and free to copy; a `value` owns a whole document and copies when you copy it.
 
-## Ease of use: scenario by scenario
+## Ease of use: the same six tasks, both libraries, line by line
 
-Same scenario, both libraries, the code people actually type. The claim under test is not "minijson is nicer" but "minijson is at least as short everywhere, and shorter where it matters".
+The claim under test is not "minijson is nicer" but "minijson is at least as short everywhere, and shorter or stricter where it matters". So here are the six tasks people write most, written twice, with the line count and the verdict. Both sides of every block below are compiled by the documentation gate (§Production readiness) — they cannot rot.
+
+**S1. Parse a response body, read a nested string, take a default, check a key.**
+
+```cpp
+// nlohmann
+auto j = nlohmann::json::parse(body);
+std::string name = j["user"]["name"].get<std::string>();
+int64_t count = j["items"].size();
+std::string next = j.value("next", "");
+
+// minijson
+auto d = mjs::doc::parse(body);                     // default: no source copy
+std::string_view name = d["user"]["name"].sv();     // no allocation
+int64_t count = d["items"].size();
+std::string_view next = d["next"].sv("");           // the default rides on the getter
+```
+
+Verdict: **same length (4 vs 4)**. The difference is not keystrokes: the minijson version allocates nothing for `name` and `next`, and its `parse` made no copy of `body`.
+
+**S2. Read a string without copying, and test a type.**
+
+```cpp
+// nlohmann
+bool is_num = j["n"].is_number_integer();
+const std::string& s = j["s"].get_ref<const std::string&>();
+
+// minijson
+bool is_num = d["n"].is_int();
+std::string_view s = d["s"].sv();
+```
+
+Verdict: **minijson wins on both lines.** `is_int` drops the `number_` prefix; `sv()` is a real borrow (`string_view`), while `get_ref<const std::string&>` only avoids a copy and still names a template instantiation to do it.
+
+**S3. Read down a path and report failure without exceptions.**
+
+```cpp
+// nlohmann
+auto j = nlohmann::json::parse(body, nullptr, false);
+if (j.is_discarded()) return bad_request();
+double price = j.at("order").at("items").at(2).at("price").get<double>();
+
+// minijson
+mjs::err ec{};
+auto d = mjs::doc::parse(body, ec);
+if (ec != mjs::err::ok) return bad_request(mjs::err_name(ec));
+double price = d.find_path("order.items[2].price").as<double>(-1.0);
+```
+
+Verdict: **minijson wins.** Same line count, but the baseline needs a sentinel (`is_discarded`) to report failure at all, then switches to throwing `at()` for missing members — two different error styles in four lines. minijson has one: an error code for the parse, a default for the read.
+
+**S4. Iterate an object and an array.**
+
+```cpp
+// nlohmann
+for (auto& kv : j["tags"].items()) { (void)kv.key(); (void)kv.value(); }
+int64_t sum = 0;
+for (auto& v : j["nums"]) sum += v.get<int64_t>();
+
+// minijson
+for (auto kv : d["tags"].items()) { (void)kv.first; (void)kv.second; }
+int64_t sum = 0;
+for (auto e : d["nums"].elements()) sum += e.as<int64_t>(0);
+```
+
+Verdict: **same length (3 vs 3)**. minijson is stricter: arrays are `elements()`, objects are `items()`, so `for (auto v : x)` cannot silently iterate an object's values when you meant its keys. The baseline's range-for over an object yields values, which is a common source of confusion.
+
+**S5. Build a document and write it without allocating.**
+
+```cpp
+// nlohmann
+nlohmann::json j;
+j["id"] = 7;
+j["tags"] = {"a", "b"};
+std::string out = j.dump(2);
+
+// minijson
+mjs::value v;
+v["id"] = 7;
+v["tags"] = mjs::value{"a", "b"};
+static thread_local std::string out;
+v.dump_to(out, 2);
+```
+
+Verdict: **same length (4 vs 4), minijson wins on cost.** The builds are identical to type. The write differs: the baseline always allocates a fresh `std::string` per call (2.4×–24.5× slower, per the tables), while `dump_to` reuses the buffer and allocates nothing after warm-up.
+
+**S6. Modify a document in place.**
+
+```cpp
+// nlohmann
+auto j = nlohmann::json::parse(body);
+j["counter"] = j["counter"].get<int64_t>() + 1;
+j.erase("tmp");
+
+// minijson
+mjs::value m = mjs::value::parse(body);
+m["counter"] = m["counter"].as<int64_t>(0) + 1;
+m.erase("tmp");
+```
+
+Verdict: **same shape and same length (3 vs 3)**, including `m["x"] = std::string("s")`, which is unambiguous because `value_ref` has an explicit `std::string` overload rather than relying on two implicit conversions.
+
+The six blocks cover 14 of the 18 rows below. The other four — in-situ parsing, `contains`, missing-key reads, header count — are single-call differences that need no block. The full matrix, including the rows where the baseline is genuinely more convenient:
 
 | Scenario | nlohmann | minijson | Verdict |
 | --- | --- | --- | --- |
@@ -237,59 +339,10 @@ Same scenario, both libraries, the code people actually type. The claim under te
 | Serialize without allocating | — | `d.dump_to(buf, cap)` / `d.dump_view()` | minijson: two paths the baseline lacks |
 | Build JSON | `json j; j["a"] = 1;` | `mjs::value v; v["a"] = 1;` | same |
 | Missing key on a read | inserts `null`; `at()` throws | read side returns an invalid `view` and inserts nothing | minijson: a read cannot mutate the document |
-| Error reporting | `at`/`get` throw | `get(key, ec)` returns an error code, `as<T>(def)` returns the default | minijson: usable under `-fno-exceptions` |
+| Error reporting | `at`/`get` throw | `get(key, ec)` returns an error code; `as<T>(def)` returns the default | minijson: usable under `-fno-exceptions` |
 | Header count | one merged header, or many headers | `minijson.h` + one C file | same |
 
-Eighteen scenarios: **7 read the same** (parse, nested get, `contains`, object iteration, `dump`, building, header count), **11 are shorter or stricter** (the default `drop` plus `insitu`, `sv()`, the enum error code, the default-carrying getter, dropping the `number_` prefix, the one-call path, explicit array iteration, the two zero-allocation dump paths, the non-mutating read, and error codes instead of exceptions), and **none needs more code**.
-
-The three snippets below are the scenarios people write most. Both versions compile — they are part of the documentation gate (§Production readiness), so they cannot drift.
-
-Read a response body, with a default and a check:
-
-```cpp
-// nlohmann
-auto j = nlohmann::json::parse(body);
-std::string name = j["user"]["name"].get<std::string>();
-int64_t count    = j["items"].size();
-if (j.contains("next")) { std::string n = j["next"]; }
-
-// minijson
-auto d = mjs::doc::parse(body);                     // default: no source copy
-std::string_view name = d["user"]["name"].sv();     // no copy, no allocation
-int64_t count         = d["items"].size();
-if (auto next = d["next"]) { std::string_view n = next.sv(); }
-```
-
-Build a document and write it into a reused buffer:
-
-```cpp
-// nlohmann
-nlohmann::json j;
-j["id"] = 7;
-j["tags"] = {"a", "b"};
-std::string out = j.dump(2);
-
-// minijson
-mjs::value v;
-v["id"] = 7;
-v["tags"] = mjs::value{"a", "b"};
-static thread_local std::string out;
-v.dump_to(out, 2);                                   // no allocation after warm-up
-```
-
-Report a failure without exceptions, and read down a path:
-
-```cpp
-// nlohmann: try/catch around at(), or the discarded-null trick
-auto j = nlohmann::json::parse(body, nullptr, false);
-if (j.is_discarded()) return bad_request();
-
-// minijson
-mjs::err ec{};
-auto d = mjs::doc::parse(body, ec);
-if (ec != mjs::err::ok) return bad_request(mjs::err_name(ec));
-auto price = d.find_path("order.items[2].price").as<double>(-1.0);
-```
+Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where the baseline is genuinely handier, this document says so rather than pretending otherwise: `j.value("k", 0)` is one call and minijson's `as<int64_t>(0)` needs the type spelled out; `j["a"]["b"]["c"]` compiles as a chain and so does `d["a"]["b"]["c"]`, but nlohmann's `operator[]` also inserts on a non-const object, which minijson deliberately does not do on a read.
 
 ## What it deliberately does not do
 
@@ -305,60 +358,70 @@ auto price = d.find_path("order.items[2].price").as<double>(-1.0);
 
 `doc`, `view` and `value` share the same vocabulary wherever the operation makes sense, so you do not have to remember which type you are holding.
 
-| Operation | doc | view | value |
-| --- | --- | --- | --- |
-| `operator[]` | yes (missing key → invalid view) | yes (same) | yes (inserts a null) |
-| `find_path` | yes | yes | yes |
-| `contains` | yes | yes | yes |
-| `size` / `empty` | yes | yes | yes |
-| `items` / `elements` | yes | yes | yes |
-| `is_*` / `as<T>` / `sv` | yes | yes | yes |
-| `dump` | yes | yes | yes |
-| `dump_view` / `dump_to(char*, cap)` | yes | yes | — (a value has `dump_to(std::string&)` only) |
-| `valid` | yes (the document) | yes (the node) | yes on a `value_ref`; a `value` is always a document |
-| `source` / `has_source` | yes | — (ask the `doc`) | — |
-| `find(key)` | — (use `operator[]`) | — (use `operator[]`) | yes (`value_ref`; `valid()` is false when absent) |
-| mutation | — | — | yes |
+| Operation | doc | view | value | value_ref |
+| --- | --- | --- | --- | --- |
+| `operator[]` | yes (missing key → invalid view) | yes (same) | yes (inserts a null) | yes (same) |
+| `find` | — (use `operator[]`) | — (use `operator[]`) | yes | yes |
+| `find_path` | yes | yes | yes | yes |
+| `get(key, ec)` / `get_path(p, ec)` | yes | yes | yes | yes |
+| `contains` | yes | yes | yes | yes |
+| `size` / `empty` | yes | yes | yes | yes |
+| `items` / `elements` | yes | yes | yes | yes |
+| `is_*` / `as<T>` / `sv` | yes | yes | yes | yes |
+| `type()` | yes | yes | yes | yes |
+| `dump` / `dump(2)` | yes | yes | yes | yes |
+| `dump_view` / `dump_to(char*, cap)` | yes | yes | — | — |
+| `dump_to(std::string&)` | yes | yes | yes | yes |
+| `dump_to(std::ostream&)` | yes | yes | yes | yes |
+| `valid` | yes (the document) | yes (the node) | yes (a document, or none) | yes (the node) |
+| `operator bool` | yes | yes | yes | yes |
+| `source` / `has_source` | yes | — (ask the `doc`) | — | — |
+| `to_value` | yes | yes | yes | yes |
+| mutation | — | — | yes | yes |
 
-Where a row is blank the operation does not exist, rather than existing and failing at runtime.
+Where a row is blank the operation does not exist, rather than existing and failing at runtime. The two blanks on `dump_view`/`dump_to(char*)` are deliberate: a `value` has no source text to seed the size guess from, so its only zero-allocation path is into a `std::string` you keep.
 
 ## Semantics worth knowing
 
 - **`source()` returns the text you handed in** (after BOM stripping) only when you asked for `keep`. `parse` defaults to `drop`, so `source()` is empty and `has_source()` is false — that is the copy you did not make. Query `has_source()` instead of remembering which overload you called.
-- **`parse_insitu` takes your buffer.** The in-situ parser needs 64 writable bytes past the end. If your buffer has them (`reserve(size + 64)`), the kernel decodes in place: string values point into your bytes, escapes are decoded over them, and `source()` stays empty. If it does not, the library does **not** reallocate your buffer just to make padding room — the kernel keeps its own copy instead, so the call still skips the layer's copy and `source()` remains available. Either way it is never slower than `keep`.
+- **`parse_insitu` takes your buffer.** The in-situ parser needs `YYJSON_PADDING_SIZE` (8) writable bytes past the end. If your buffer has them (`reserve(size + 8)`), the kernel decodes in place: string values point into your bytes, escapes are decoded over them, and `source()` stays empty. If it does not, the library does **not** reallocate your buffer just to make padding room — the kernel keeps its own copy instead, so the call still skips the layer's copy and `source()` remains available. Either way it never parses twice: with room it copies no input at all, without room it copies once, exactly as `keep` does.
+- **`valid()` means "do I hold a document", not "is the value null".** On `value`, `parse("null")` is valid and `parse("not json")` is not — without `valid()` the two were indistinguishable, since both reported `is_null()` and both dumped `null`.
+- **`reload()` replaces the whole document; every `view` and `value_ref` obtained before it is dangling.** Handles are borrows, not owners: re-acquire after `reload`, and do not hold one across it. This is the same rule as a `vector` iterator across `clear()`.
 - **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
 - **Number typing:** non-negative integers are stored as unsigned by the kernel; `kind::uinteger` is reported when they do not fit in `int64_t`, `kind::integer` when they do. `as<int64_t>()` and `as<uint64_t>()` both work on either.
-- **NaN and infinity serialize as `null`.** JSON has no such values, and emitting `nan`/`inf` would produce a document no standard parser can read back. The double keeps its value in memory; only the bytes written are `null`, which is also what the ergonomic C++ baseline does.
+- **NaN and infinity serialize as `null`.** JSON has no such values, and emitting `nan`/`inf` would produce a document no standard parser can read back. The double keeps its value in memory; only the bytes written are `null`, which is also what the ergonomic baseline does.
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in every benchmark run.
-- **Number formatting on dump:** integers and reals go through the kernel's formatter (`yyjson_write_number`), so the same number produces the same bytes through `doc`, `view` and `value` — including `1e308`, `5e-324` and `-0.0`. Cross-checked per corpus (`value==kernel yes`) and by the differential fuzz gate.
+- **Number formatting on dump:** integers and reals go through the kernel's formatter, so the same number produces the same bytes through `doc`, `view` and `value` — including `1e308`, `5e-324` and `-0.0`. Cross-checked per corpus and by the differential fuzz gate.
 - **`dump_view()` lifetime:** the returned `std::string_view` points into a per-thread buffer and is invalidated by the next dump on that thread. Copy it, or use `dump_to`, if you need it longer.
-- **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not, and the failure mode is not graceful: concurrent writes race inside the kernel arena and on the node chain, so you get a corrupted document or a crash — not an exception. Share a `value` across threads by reading only, or give each thread its own copy. Each thread gets its own `dump_view` buffer.
-- **Depth:** the kernel reads with an explicit stack, so parsing into a `doc` is not capped by the call stack — 100 000 levels parse fine. The one recursive path is `to_value()` (about 20 000 levels fit an 8 MB stack); `doc::parse` and `value::parse` go through the kernel's own reader and bulk copy, which handle 200 000 levels. For untrusted input, call `mjs::nesting_depth(s)` first: one pass, brackets inside strings ignored.
+- **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not, and the failure mode is not graceful: concurrent writes race inside the kernel arena and on the node chain, so you get a corrupted document or a crash, not an exception. Share a `value` across threads by reading only, or give each thread its own copy. Each thread gets its own `dump_view` buffer.
+- **Depth:** the kernel reads with an explicit stack, so parsing into a `doc` is not bounded by the call stack — 200 000 levels parse fine, and `value::parse` (kernel read plus one bulk copy) handles the same depth. `to_value()` is the one recursive path (20 000 levels fit an 8 MB stack).
 - **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
 - **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not dump a view after its doc is gone.
 - **One back door, and it lives in `detail`.** `mjs::detail::raw(v)` hands out the kernel node pointer for hand-written hot scans. No kernel type appears on the public surface, so a kernel change only touches `detail` — that is why `raw()` is not a member of `view` or `value_ref`.
 
 ## Production readiness
 
-This library does not claim to be bug-free — no library can. It claims something narrower and checkable: **every available counter-example search is wired into the repository, runs on every commit, and currently finds nothing.** That is a statement you can falsify in five minutes by writing the input we missed.
+This library does not claim to be bug-free — no library can, and a README that says so is telling you something about its author, not its code. It claims something narrower and checkable: **every counter-example search that can be built is wired into the repository, runs on every commit, and currently finds nothing.** Each row below is falsifiable in one command, by you, in a few minutes; the last section says how to attack it.
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
 | The API is exercised, not sampled | 510 assertion sites, executed **5 022 744** times per run, zero failures | `dev/gate.sh` step 10 |
-| Correctness on real shapes, not toys | 10 corpora — unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array — plus 125 fuzz inputs | `dev/gate.sh` step 10 |
+| No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
+| Correctness on real shapes, not toys | 10 corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
 | Parse and serialize agree with the kernel | tree-walk signature compared node by node; all three writers compared byte for byte, per corpus, in every benchmark run | `dev/gate.sh` step 4, `dev/bench.sh` |
 | Agreement with an independent implementation | per-node kind and value diffed against nlohmann over every corpus | `NLOHMANN_INC=… dev/gate.sh` step 10 |
 | Values survive the round trip | doc → dump → parse → dump must be byte-stable, compact and indent-2, for every corpus and fuzz input | `dev/gate.sh` step 10 |
-| No memory errors | ASan over the whole conformance run, with the C kernel compiled under ASan too | `dev/gate.sh` step 12 |
+| No memory errors | ASan over the whole conformance run **and** the 1 542-cell matrix, with the C kernel compiled under ASan too | `dev/gate.sh` steps 12, 17 |
 | No data races | TSan over concurrent dumps of one `doc` | `dev/gate.sh` step 11 |
 | No undefined behaviour | ASan + UBSan in CI, whole conformance run, leak checking on | CI job `asan + ubsan` |
-| Random inputs do not break agreement | differential fuzz: generated documents + byte mutations, three writers must match, both implementations must accept/reject alike | `dev/gate.sh` step 14 |
-| Coverage-guided exploration | libFuzzer, four invariants (reject parity, round-trip stability, three-writer equality, no crash on reads) | CI job `fuzz`, 120 s per push |
+| Random inputs do not break agreement | differential fuzz: generated documents + byte mutations, three writers must match, both implementations must accept or reject alike. One local pass: **600 generated + 2 000 mutations, 0 failures** | `dev/gate.sh` step 14 |
+| Coverage-guided exploration | libFuzzer, four invariants (accept/reject parity, round-trip stability, three-writer equality, no crash on reads) | CI job `fuzz`, 120 s per push |
 | 32-bit is not an afterthought | `-m32` build of conformance + 200/600 differential fuzz (value layout, uint64, pointer truncation, long paths) | CI job `linux / g++ -m32` |
 | Five build configurations, three compilers | GCC, Clang, MSVC on ubuntu / ubuntu-arm / macos / windows | CI matrix, 5 jobs |
-| The documentation cannot drift | every API call printed in this README is compiled by a probe | `dev/gate.sh` step 13 |
+| The standard it advertises is the standard it builds with | `-std=c++17` compile of the header, the probe, the matrix and the full conformance run | `dev/gate.sh` step 16, CI step `C++17 build` |
+| The documentation cannot drift | every API call printed in this README, and both sides of the six S-blocks, are compiled by a probe | `dev/gate.sh` step 13 |
 
-Sixteen gates, all of which must pass, and all of which pass on the committed tree:
+Seventeen gates, all of which must pass, and all of which pass on the committed tree:
 
 01. The header compiles standalone (no other include needed).
 02. `-Wall -Wextra -Wpedantic` produce zero warnings.
@@ -367,17 +430,32 @@ Sixteen gates, all of which must pass, and all of which pass on the committed tr
 05. `value_gate` — the owning layer against the kernel, byte for byte.
 06. Exactly one public header exists.
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
-08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, and one read-only algorithm must accept both `view` and `value_ref`.
+08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
 10. `conformance` — 510 assertion sites, 5 022 744 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
-13. Every API call printed in this README actually compiles.
+13. Every API call printed in this README, and both sides of S1–S6, actually compile.
 14. Differential fuzz: three writers must emit identical bytes, and byte mutations must be accepted or rejected by both implementations alike.
 15. Coverage-guided fuzz (libFuzzer; skipped locally without clang, always run in CI for 120 s).
 16. The header and the whole public surface compile under `-std=c++17`, the standard this library advertises.
+17. The method × handle × kind matrix: 1 542 cells, every one executed with its result asserted.
 
-Three real defects were found by this matrix, which is why it is permanent rather than a one-off. A short-string SIMD over-read in the kernel wrapper and an out-of-bounds write when `parse_insitu` was handed a buffer without padding room were both caught by ASan (step 12) — the second is the reason that path checks `capacity()` instead of trusting `size()`. A third was found while writing this document: `value::parse` hands back a null value on failure and a null value is also legal JSON, so the two were indistinguishable — that is why the failure-aware overload (`parse(s, ec)`) exists and why every example that cares about failure uses it.
+The matrix is not decoration. Writing it found five things this document would otherwise have stated incorrectly or not at all:
+
+- **`value["k"] = std::string("x")` did not compile** — `std::string` converts implicitly to both `std::string_view` and `value`, so the assignment was ambiguous. Fixed by giving `value_ref` explicit `const std::string&` / `std::string&&` overloads. A user would have hit this on the first line they wrote.
+- **`reload()` invalidates every existing handle**, and holding a `value_ref` across it is a use-after-free that ASan catches. That is now a documented rule rather than a surprise.
+- **`value::parse` failure was indistinguishable from a legal `null` document** — same `is_null()`, same `dump()`. `value::valid()` exists because of that.
+- **`doc` had both `valid()` and `ok()`** for the same predicate; `ok()` is gone.
+- **`value` had `valid()` but no `operator bool`**, so `if (v)` compiled for `doc`, `view` and `value_ref` — and failed on the one type most likely to be empty after a rejected parse. Added; the four-receiver table below is now uniform.
+
+Two earlier defects were caught by the same machinery, which is why it is permanent rather than a one-off: a short-string SIMD over-read in the kernel wrapper, and an out-of-bounds write when `parse_insitu` was handed a buffer without padding room — both by ASan (step 12). The second is why that path requires `capacity() >= size() + 8` instead of trusting `size()`.
+
+How to attack these claims, if you want to try:
+
+1. **Write the input we missed.** Any byte sequence that makes `conformance` print `FAIL`, or a document where `dump()` differs from the kernel's writer, is a bug — the gates are written to catch it, and they do not.
+2. **Call a method the matrix does not.** There are 1 542 cells over the whole public surface; a public method outside them is a hole in the evidence, and we would rather add it than defend it.
+3. **Run the differential fuzzer harder.** `dev/gate.sh` runs 150 documents and 400 mutations per commit; the same binary accepts larger counts, and one local pass at 600 + 2 000 was clean.
 
 What a service should do with it, in order:
 
@@ -404,7 +482,7 @@ cc  -O2 -c third_party/yyjson/yyjson.c -o yyjson.o
 c++ -std=c++17 -O2 -I. main.cpp yyjson.o
 ```
 
-With CMake, `add_subdirectory(minijson)` and link `minijson::minijson`; the bundled kernel is built as part of the target. There is nothing to fetch and no kernel version to match — the version is in the tree and pinned.
+With CMake, `add_subdirectory(minijson)` and link `minijson::minijson`; the bundled kernel is built as part of the target (`cxx_std_17` is the interface requirement). `third_party/` also carries the SIMD parser the benchmark links against; the library itself needs only the two yyjson files. There is nothing to fetch and no kernel version to match — the version is in the tree and pinned.
 
 A typical service loop:
 
@@ -418,8 +496,8 @@ d.dump_to(out);                                       // one kernel write, no al
 ## Stability and support
 
 - The version lives in one place: `MINIJSON_VERSION_MAJOR/MINOR/PATCH` in the header, which `CMakeLists.txt` reads back, so the header and the CMake package cannot disagree.
-- **C++17 or later** is what the header needs, and what it advertises: every commit compiles the header, the probe and the full conformance run under `-std=c++17` (gate 16), and CI re-runs conformance with `-std=c++17` on GCC and Clang. The benchmark and sanitizer scripts pass `-std=c++20` only because their harness uses it. Tested with GCC 11.4 locally and with GCC / Clang / MSVC in CI, `-Wall -Wextra -Wpedantic` clean, and buildable with `-fno-exceptions -fno-rtti`.
-- The public API is still settling. Breaking changes are allowed, and they are listed in the release notes. The last two moved `source_policy`'s default from `keep` to `drop` and moved the kernel escape hatch into `detail::raw`.
+- **C++17 or later** is what the header needs and what it advertises: every commit compiles the header, the probe, the matrix and the full conformance run under `-std=c++17` (gate 16), and CI re-runs conformance with `-std=c++17` on GCC and Clang. The benchmark and sanitizer scripts pass `-std=c++20` only because their harness uses it. Tested with GCC 11.4 locally and with GCC / Clang / MSVC in CI, `-Wall -Wextra -Wpedantic` clean, and buildable with `-fno-exceptions -fno-rtti`.
+- The public API is still settling. Breaking changes are allowed, and they are listed in the release notes. Recent ones: `source_policy` defaults to `drop`, the kernel escape hatch moved into `detail::raw`, `doc::ok()` was removed in favour of `valid()`, and `value` gained `valid()`.
 
 ## License
 

@@ -113,7 +113,9 @@ if $CC -O1 -g -fsanitize=address -c "$YY/yyjson.c" -o "$OUT/yyjson_asan.o" 2> "$
 
 # 13. 文档契约：README 里出现的每个 API 调用都要真编得过（防文档漂移）
 step "13 文档契约（README 的 API 都存在）"
-if $CXX $COMMON -fsyntax-only "$R/dev/doc_api_probe.cpp" 2> "$OUT/probe.log"; then ok; else
+if $CXX $COMMON -fsyntax-only "$R/dev/doc_api_probe.cpp" 2> "$OUT/probe.log" &&
+   $CXX $COMMON -fsyntax-only "$R/dev/ux_probe.cpp" 2>> "$OUT/probe.log" &&
+   { [ -z "$nl_inc" ] || $CXX $COMMON -fsyntax-only -DMJ_HAVE_NLOHMANN $nl_inc "$R/dev/ux_probe.cpp" 2>> "$OUT/probe.log"; }; then ok; else
   bad; grep -m5 "error:" "$OUT/probe.log"; fi
 
 # 14. 差分模糊：结构生成 + 字节变异。三方写器（doc / 裸内核 / value）必须逐字节相同，
@@ -144,6 +146,13 @@ if $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" "$R/dev/doc_api_probe.cp
    printf '#include "minijson.h"\nint main(){return 0;}\n' > "$OUT/c17min.cpp" &&
    $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" "$OUT/c17min.cpp" 2>> "$OUT/c17.log"; then ok; else
   bad; grep -m5 "error:" "$OUT/c17.log"; fi
+
+# 17. 方法 × 句柄 × 种类矩阵：每个只读方法在 8 种 JSON 种类上、4 种句柄上各调一次。
+#     这一项治的是"某场景没测过"——不是验值，而是逼每一格都真的被执行过。
+step "17 方法×句柄×种类矩阵"
+if $CXX $COMMON -O2 -o "$OUT/matrix" "$R/dev/matrix.cpp" "$OUT/yyjson.o" 2> "$OUT/mxbuild.log" &&
+   ( cd "$R" && "$OUT/matrix" > "$OUT/mx.out" 2>&1 ); then ok; else
+  bad; tail -8 "$OUT/mx.out" 2>/dev/null; tail -6 "$OUT/mxbuild.log"; fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
