@@ -489,7 +489,11 @@ int main(int argc, char** argv) {
     // 值层：整数/浮点/无符号构造与取回
     mjs::value iv(int64_t(-42)), uv(uint64_t(42)), dv(1.25), bv(true), sv(std::string("s"));
     CHECK(iv.type() == mjs::kind::integer && iv.as<int>() == -42);
-    CHECK(uv.type() == mjs::kind::uinteger && uv.as<unsigned>() == 42u);
+    // 与 doc/view 同一口径：装得进 int64 的无符号整数报 integer（否则同一个 42
+    // 在 value 上是 uinteger、在 doc 上是 integer），装不下的才报 uinteger。
+    CHECK(uv.type() == mjs::kind::integer && uv.as<unsigned>() == 42u);
+    mjs::value ubig(uint64_t(INT64_MAX) + 1u);
+    CHECK(ubig.type() == mjs::kind::uinteger && ubig.as<uint64_t>() == uint64_t(INT64_MAX) + 1u);
     CHECK(dv.type() == mjs::kind::real && dv.as<double>() == 1.25);
     CHECK(bv.type() == mjs::kind::boolean && bv.as<bool>());
     CHECK(sv.type() == mjs::kind::string && sv.as<std::string>() == "s");
@@ -860,8 +864,8 @@ int main(int argc, char** argv) {
     // sv / find / find_path / get(ec) 在 value 上
     mjs::value sv("str");
     CHECK(sv.sv() == "str");
-    CHECK(!c1.find("zz") && c1.find("x"));
-    CHECK(c1.find_path("x[1]") && c1.find_path("x[1]")->as<int>() == 2);
+    CHECK(!c1.find("zz").valid() && c1.find("x").valid());
+    CHECK(c1.find_path("x[1]").valid() && c1.find_path("x[1]").as<int>() == 2);
     mjs::err ec = mjs::err::ok;
     CHECK(!c1.get("zz", ec) && ec == mjs::err::no_such_key);
     CHECK(!c1.get_path("x[9]", ec) && ec == mjs::err::no_such_index);
@@ -1144,8 +1148,8 @@ int main(int argc, char** argv) {
       CHECK(dd["a.b[0]"].as<int>() == 7);      // 字面键优先，不当路径
       CHECK(dd["p[q]"].as<int>() == 8);
       auto vv = dd.to_value();
-      CHECK(vv.find_path(lp)->as<int>() == 5);
-      CHECK(vv.find("a.b[0]")->as<int>() == 7);
+      CHECK(vv.find_path(lp).as<int>() == 5);
+      CHECK(vv.find("a.b[0]").as<int>() == 7);
     }
   }
 
@@ -1536,13 +1540,13 @@ int main(int argc, char** argv) {
     mjs::err ev = mjs::err::ok, ed = mjs::err::ok, ea = mjs::err::ok;
     CHECK(v.get_path("arr[1].z", ev).as<int64_t>() == 2);
     CHECK(d.get_path("arr[1].z", ed).as<int64_t>() == 2);
-    CHECK(val.get_path("arr[1].z", ea)->as<int64_t>() == 2);
+    CHECK(val.get_path("arr[1].z", ea).as<int64_t>() == 2);
     CHECK(ev == ed && ed == ea && ea == mjs::err::ok);
-    CHECK(v.find_path("arr[1].z").as<int64_t>() == val.find_path("arr[1].z")->as<int64_t>());
+    CHECK(v.find_path("arr[1].z").as<int64_t>() == val.find_path("arr[1].z").as<int64_t>());
     mjs::err e1 = mjs::err::ok, e2 = mjs::err::ok, e3 = mjs::err::ok;
     CHECK(!v.get_path("arr[9]", e1).valid() && e1 == mjs::err::no_such_index);
     CHECK(!d.get_path("arr[9]", e2).valid() && e2 == mjs::err::no_such_index);
-    CHECK(val.get_path("arr[9]", e3) == nullptr && e3 == mjs::err::no_such_index);
+    CHECK(!val.get_path("arr[9]", e3).valid() && e3 == mjs::err::no_such_index);
     mjs::err b1 = mjs::err::ok, b2 = mjs::err::ok, b3 = mjs::err::ok;
     const mjs::path bad("a..b");
     CHECK(!v.get_path(bad, b1).valid() && b1 == mjs::err::bad_path);
@@ -1562,7 +1566,7 @@ int main(int argc, char** argv) {
     CHECK(v.items().size() == val.items().size());
     std::vector<int64_t> ev2, ea2;
     for (auto c : v["arr"].elements()) ev2.push_back(c.type() == mjs::kind::integer ? c.as<int64_t>() : -1);
-    for (auto& c : val["arr"].elements()) ea2.push_back(c.type() == mjs::kind::integer ? c.as<int64_t>() : -1);
+    for (auto c : val["arr"].elements()) ea2.push_back(c.type() == mjs::kind::integer ? c.as<int64_t>() : -1);
     CHECK(ev2 == ea2);
     CHECK(v["arr"].elements().size() == val["arr"].elements().size());
 

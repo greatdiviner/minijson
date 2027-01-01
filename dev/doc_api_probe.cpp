@@ -64,12 +64,12 @@ int main() {
   std::string r10 = val.dump(); std::string r10b = val.dump(2);
   val.dump_to(out); val.dump_to(out, 2);
   (void)r10; (void)r10b;
-  const mjs::value* fp = val.find("k");
-  if (fp) (void)fp->sv();
+  mjs::value_ref fp = val.find("k");
+  if (fp.valid()) (void)fp.sv();
 
   // ---- 错误处理 ----
   if (ec != mjs::err::ok) (void)mjs::err_name(ec);
-  const mjs::value* gp = val.get("k", ec);
+  mjs::value_ref gp = val.get("k", ec);
   (void)gp;
   auto gv = root.get("k", ec);
   (void)gv;

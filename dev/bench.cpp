@@ -168,9 +168,26 @@ static void scan_v(mjs::view v, acc& a) {
   }
 }
 
+static void scan_jv(mjs::value_ref j, acc& a);
+
 static void scan_jv(const mjs::value& j, acc& a) {
+  // 顶层直接用 value 的读接口；往下走同一条 value_ref 路径（与用户代码一致）
   if (j.is_array()) {
-    for (auto& x : j.elements()) scan_jv(x, a);
+    for (auto x : j.elements()) scan_jv(x, a);
+    return;
+  }
+  if (j.is_object()) {
+    for (auto m : j.items()) scan_jv(m.second, a);
+    return;
+  }
+  if (j.is_string()) { a.s += j.sv().size(); return; }
+  if (j.is_int() || j.is_uint()) a.i += j.as<long long>();
+  else if (j.is_double()) a.d += j.as<double>();
+}
+
+static void scan_jv(mjs::value_ref j, acc& a) {
+  if (j.is_array()) {
+    for (auto x : j.elements()) scan_jv(x, a);
     return;
   }
   if (j.is_object()) {
@@ -488,6 +505,7 @@ int main(int argc, char** argv) {
           if (!j.reload(s)) return;
           acc a;
           scan_jv(j, a);
+
           g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
         },
 #if MJ_HAVE_NLOHMANN

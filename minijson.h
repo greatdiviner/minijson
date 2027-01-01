@@ -638,6 +638,7 @@ class path {
   };
   friend class view;
   friend class value;
+  friend class value_ref;
 
   size_t size() const { return toks_.size(); }
   const token& operator[](size_t i) const { return toks_[i]; }
@@ -1420,346 +1421,697 @@ template <class T> struct is_map : std::false_type {};
 template <class K, class T, class C, class A> struct is_map<std::map<K, T, C, A>> : std::true_type {};
 }  // namespace detail
 
-class value {
- private:
-  friend class view;   // 物化（view::to_value）要按原顺序追加成员，而不是走会覆盖的 operator[]
-  friend class detail::value_builder;  // 内核树 → value 的直接构建（不经 view 包装层）
+namespace detail {
+// 可变树的输出：内核写器只认 0/2/4 三档缩进；其余缩进走本库递归写器 put_mval。
+// 容量估计不再有 dat_read 可借（可变文档不记源长度），改用"上一次成功输出的长度"：
+// 同一进程反复写同一份文档时估计立即命中，大小变化时最多多试一轮。
+inline size_t& tl_last_out() {
+  static thread_local size_t v = 4096;
+  return v;
+}
 
-  // 四个遍历范围类型内部化（与 view 侧同一决定）：range-for 用 auto 接住，
-  // 调用方不必命名 citems_t / celements_t 这种"const 版加个 c 前缀"的名字。
-  struct items_t {
-    explicit items_t(value& j) : j_(j) {}
-    struct it {
-      value* b; size_t i;
-      std::pair<std::string_view, value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
-      it& operator++() { i += 2; return *this; }
-      bool operator!=(const it& o) const { return i != o.i; }
-    };
-    it begin() const { return {&j_, 0}; }
-    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
-    // 与 view 的 items_t 同形：范围自己回答"有多少"，不必回到容器上问
-    size_t size() const { return j_.k_ == kind::object ? j_.v_.size() / 2 : 0; }
-    bool empty() const { return size() == 0; }
-   private:
-    value& j_;
-  };
-  struct citems_t {
-    explicit citems_t(const value& j) : j_(j) {}
-    struct it {
-      const value* b; size_t i;
-      std::pair<std::string_view, const value&> operator*() const { return {b->v_[i].s_, b->v_[i + 1]}; }
-      it& operator++() { i += 2; return *this; }
-      bool operator!=(const it& o) const { return i != o.i; }
-    };
-    it begin() const { return {&j_, 0}; }
-    it end() const { return {&j_, j_.k_ == kind::object ? j_.v_.size() : 0}; }
-    size_t size() const { return j_.k_ == kind::object ? j_.v_.size() / 2 : 0; }
-    bool empty() const { return size() == 0; }
-   private:
-    const value& j_;
-  };
-  struct elements_t {
-    explicit elements_t(value& j) : j_(j) {}
-    value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
-    value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
-    size_t size() const { return j_.k_ == kind::array ? j_.v_.size() : 0; }
-    bool empty() const { return size() == 0; }
-   private:
-    value& j_;
-  };
-  struct celements_t {
-    explicit celements_t(const value& j) : j_(j) {}
-    const value* begin() const { return j_.k_ == kind::array ? j_.v_.data() : nullptr; }
-    const value* end() const { return begin() ? j_.v_.data() + j_.v_.size() : nullptr; }
-    size_t size() const { return j_.k_ == kind::array ? j_.v_.size() : 0; }
-    bool empty() const { return size() == 0; }
-   private:
-    const value& j_;
-  };
+inline size_t write_mut_val(char* buf, size_t cap, yyjson_mut_val* v, int indent) {
+  if (!buf || !cap || !v) return 0;
+  yyjson_write_err e{};
+  return yyjson_mut_val_write_buf(buf, cap, v, flag_for(indent), &e);
+}
 
+inline size_t write_mut_grow(yyjson_mut_val* v, int indent) {
+  // 可变文档不记源长度，没有 hint_len 可用：起点取"本线程上次成功的输出长度"，
+  // 不够就倍增。内核在容量不足时先判长度、不写内容，所以多试几轮很便宜；
+  // 轮数给到 21（4096 << 21 = 8 GB）足以覆盖任何真实文档。
+  size_t need = est_out(tl_last_out(), indent);
+  for (int i = 0; i < 21; ++i) {
+    char* b = tl_out(need);
+    if (!b) return 0;
+    const size_t n = write_mut_val(b, need, v, indent);
+    if (n) {
+      // 记历史最大而不是"上一次"：同一进程里大小文档混着写时，起点不会被
+      // 一份小文档重置回 1 KB，省掉大文档每轮都要经历的多次倍增重写。
+      if (n > tl_last_out()) tl_last_out() = n;
+      return n;
+    }
+    need = need * 2 + 4096;
+  }
+  return 0;
+}
+
+void put_mval(outbuf& o, yyjson_mut_val* v, int ind, int lvl);
+
+// 只读子树 -> 可变树：内核的 yyjson_mut_val_mut_copy 只吃可变节点，
+// 而 view 手里是只读节点，所以这一步只能逐节点搬（一次递归，不重解析）。
+inline yyjson_mut_val* mut_from_val(yyjson_mut_doc* d, yyjson_val* v) {
+  if (!v) return yyjson_mut_null(d);
+  switch (yyjson_get_type(v)) {
+    case YYJSON_TYPE_NULL: return yyjson_mut_null(d);
+    case YYJSON_TYPE_BOOL: return yyjson_mut_bool(d, yyjson_get_bool(v));
+    case YYJSON_TYPE_STR: return yyjson_mut_strncpy(d, yyjson_get_str(v), yyjson_get_len(v));
+    case YYJSON_TYPE_NUM: {
+      switch (yyjson_get_subtype(v)) {
+        case YYJSON_SUBTYPE_UINT: return yyjson_mut_uint(d, yyjson_get_uint(v));
+        case YYJSON_SUBTYPE_SINT: return yyjson_mut_sint(d, yyjson_get_sint(v));
+        default: return yyjson_mut_real(d, yyjson_get_real(v));
+      }
+    }
+    case YYJSON_TYPE_ARR: {
+      yyjson_mut_val* a = yyjson_mut_arr(d);
+      yyjson_arr_iter it;
+      yyjson_arr_iter_init(v, &it);
+      while (yyjson_val* e = yyjson_arr_iter_next(&it))
+        yyjson_mut_arr_add_val(a, mut_from_val(d, e));
+      return a;
+    }
+    case YYJSON_TYPE_OBJ: {
+      yyjson_mut_val* o = yyjson_mut_obj(d);
+      yyjson_obj_iter it;
+      yyjson_obj_iter_init(v, &it);
+      while (yyjson_val* k = yyjson_obj_iter_next(&it)) {
+        yyjson_mut_val* kn = yyjson_mut_strncpy(d, yyjson_get_str(k), yyjson_get_len(k));
+        yyjson_mut_val* vn = mut_from_val(d, yyjson_obj_iter_get_val(k));
+        // 用 insert(size) 尾插：允许重复键（与 doc 同形），且是 O(1) 追加；
+        // obj_put 会按 key 查重（重复键被折叠）并多付一次线性扫描。
+        if (kn && vn) yyjson_mut_obj_insert(o, kn, vn, yyjson_mut_obj_size(o));
+      }
+      return o;
+    }
+    default: return yyjson_mut_null(d);
+  }
+}
+
+inline void put_mval(outbuf& o, yyjson_mut_val* v, int ind, int lvl) {
+  if (!v) { o.put("null", 4); return; }
+  switch (yyjson_mut_get_type(v)) {
+    case YYJSON_TYPE_NULL: o.put("null", 4); return;
+    case YYJSON_TYPE_BOOL: {
+      const bool b = yyjson_mut_get_bool(v);
+      o.put(b ? "true" : "false", b ? 4 : 5);
+      return;
+    }
+    case YYJSON_TYPE_STR:
+      put_string(o, std::string_view(yyjson_mut_get_str(v), yyjson_mut_get_len(v)));
+      return;
+    case YYJSON_TYPE_NUM: {
+      const uint8_t st = yyjson_mut_get_subtype(v);
+      if (st == YYJSON_SUBTYPE_UINT) {
+        char b[24];
+        const auto r = std::to_chars(b, b + sizeof b, yyjson_mut_get_uint(v));
+        o.put(b, static_cast<size_t>(r.ptr - b));
+        return;
+      }
+      if (st == YYJSON_SUBTYPE_SINT) {
+        char b[24];
+        const auto r = std::to_chars(b, b + sizeof b, yyjson_mut_get_sint(v));
+        o.put(b, static_cast<size_t>(r.ptr - b));
+        return;
+      }
+      put_double(o, yyjson_mut_get_real(v));
+      return;
+    }
+    case YYJSON_TYPE_ARR: {
+      if (yyjson_mut_arr_size(v) == 0) { o.put("[]", 2); return; }
+      o.put('[');
+      bool first = true;
+      yyjson_mut_arr_iter it;
+      yyjson_mut_arr_iter_init(v, &it);
+      while (yyjson_mut_val* e = yyjson_mut_arr_iter_next(&it)) {
+        if (!first) o.put(',');
+        first = false;
+        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
+        put_mval(o, e, ind, lvl + 1);
+      }
+      if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
+      o.put(']');
+      return;
+    }
+    default: {
+      if (yyjson_mut_obj_size(v) == 0) { o.put("{}", 2); return; }
+      o.put('{');
+      bool first = true;
+      yyjson_mut_obj_iter it;
+      yyjson_mut_obj_iter_init(v, &it);
+      while (yyjson_mut_val* k = yyjson_mut_obj_iter_next(&it)) {
+        if (!first) o.put(',');
+        first = false;
+        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
+        put_string(o, std::string_view(yyjson_mut_get_str(k), yyjson_mut_get_len(k)));
+        o.put(':');
+        if (ind >= 0) o.put(' ');
+        put_mval(o, yyjson_mut_obj_iter_get_val(k), ind, lvl + 1);
+      }
+      if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
+      o.put('}');
+      return;
+    }
+  }
+}
+}  // namespace detail
+
+class value;
+
+// ============================================================================
+//  可变节点句柄：value_ref
+// ============================================================================
+// 指向可变文档（yyjson_mut_doc）里的一个节点。读操作与 view 同一套语义
+// （无效句柄读出来就是 null）；写操作就地改节点内容，所以
+//   v["a"]["b"] = 1;      // 一路链下去，不需要中间的 value 对象
+// 只有 16 字节（doc + 节点指针），按值传递。
+class value_ref {
  public:
-  // ---- 构造 ----
-  value() = default;
-  value(std::nullptr_t) {}
-  value(bool b) : k_(kind::boolean), b_(b) {}
-  value(const char* s) : k_(kind::string), s_(s ? s : "") {}
-  value(const std::string& s) : k_(kind::string), s_(s) {}
-  value(std::string&& s) : k_(kind::string), s_(std::move(s)) {}
-  value(std::string_view s) : k_(kind::string), s_(s) {}
-  value(double d) : k_(kind::real), d_(d) {}
-  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
-  value(I x) {
-    if constexpr (std::is_signed_v<I>) { k_ = kind::integer; i_ = static_cast<long long>(x); }
-    else { k_ = kind::uinteger; u_ = static_cast<unsigned long long>(x); }
-  }
-  // 单一 initializer_list 构造 + 运行期定型（同 nlohmann 的 type_deduction）：
-  // 每个元素都是 [字符串, 值] 二元组 → 建对象，否则建数组；空表 → null。
-  value(std::initializer_list<value> il) {
-    if (il.size() == 0) { k_ = kind::null; return; }
-    bool obj = true;
-    for (const auto& e : il) {
-      if (!e.is_array() || e.size() != 2 || !e[0].is_string()) { obj = false; break; }
-    }
-    if (obj) {
-      k_ = kind::object;
-      v_.reserve(il.size() * 2);
-      for (auto& e : il) { v_.push_back(std::move(e[0])); v_.push_back(std::move(e[1])); }
-    } else {
-      k_ = kind::array;
-      v_.assign(il.begin(), il.end());
-    }
-  }
-  template <class T>
-  value(const std::vector<T>& a) : k_(kind::array) { v_.reserve(a.size()); for (const auto& x : a) v_.emplace_back(value(x)); }
-  template <class K, class T>
-  value(const std::map<K, T>& m) : k_(kind::object) {
-    v_.reserve(m.size() * 2);
-    for (const auto& kv : m) { v_.emplace_back(value(kv.first)); v_.push_back(value(kv.second)); }
-  }
+  value_ref() = default;
+  value_ref(const value_ref&) = default;
+  value_ref(yyjson_mut_doc* d, yyjson_mut_val* n) : d_(d), n_(n) {}
 
-  // ---- 类型判定 ----
-  kind type() const { return k_; }
-  bool is_null() const { return k_ == kind::null; }
-  bool is_bool() const { return k_ == kind::boolean; }
-  bool is_int() const { return k_ == kind::integer; }
-  bool is_uint() const { return k_ == kind::uinteger; }
-  bool is_double() const { return k_ == kind::real; }
-  bool is_number() const { return is_int() || is_uint() || is_double(); }
-  bool is_string() const { return k_ == kind::string; }
-  bool is_array() const { return k_ == kind::array; }
-  bool is_object() const { return k_ == kind::object; }
+  // 句柄有效 = 指向一个节点。value 不需要它（value 永远代表一个值，null 也算值）。
+  bool valid() const { return n_ != nullptr; }
+  explicit operator bool() const { return n_ != nullptr; }
+
+  // ---- 类型判定（与 view/value 同一套谓词）----
+  kind type() const {
+    if (!n_) return kind::null;
+    if (yyjson_mut_is_null(n_)) return kind::null;
+    if (yyjson_mut_is_bool(n_)) return kind::boolean;
+    // 与 view 同一口径：内核把非负整数一律存成 UINT，装得进 int64 的报 integer，
+    // 装不下的才报 uinteger —— 三层对同一个数字必须给同一个 kind。
+    if (yyjson_mut_is_uint(n_))
+      return yyjson_mut_get_uint(n_) <= static_cast<uint64_t>(INT64_MAX) ? kind::integer : kind::uinteger;
+    if (yyjson_mut_is_sint(n_)) return kind::integer;
+    if (yyjson_mut_is_real(n_)) return kind::real;
+    if (yyjson_mut_is_str(n_)) return kind::string;
+    if (yyjson_mut_is_arr(n_)) return kind::array;
+    if (yyjson_mut_is_obj(n_)) return kind::object;
+    return kind::null;
+  }
+  // 全部由 type() 派生：谓词与 type() 永远自洽，也与 view/doc 逐条对齐
+  bool is_null() const { return type() == kind::null; }
+  bool is_bool() const { return type() == kind::boolean; }
+  bool is_int() const { return type() == kind::integer; }
+  bool is_uint() const { return type() == kind::uinteger; }
+  bool is_double() const { return type() == kind::real; }
+  bool is_number() const { const kind t = type(); return t == kind::integer || t == kind::uinteger || t == kind::real; }
+  bool is_string() const { return type() == kind::string; }
+  bool is_array() const { return type() == kind::array; }
+  bool is_object() const { return type() == kind::object; }
   bool is_structured() const { return is_array() || is_object(); }
-  size_t size() const { return k_ == kind::object ? v_.size() / 2 : v_.size(); }
+  size_t size() const {
+    if (!n_) return 0;
+    if (yyjson_mut_is_obj(n_)) return yyjson_mut_obj_size(n_);
+    if (yyjson_mut_is_arr(n_)) return yyjson_mut_arr_size(n_);
+    return 0;
+  }
   bool empty() const { return size() == 0; }
 
-  // ---- 读写访问 ----
-  value& operator[](std::string_view key) {
-    if (k_ == kind::null) k_ = kind::object;
-    if (k_ != kind::object) return sink();
-    const size_t p = obj_pos(key);
-    if (p != npos) return v_[p * 2 + 1];
-    v_.emplace_back(key);
-    v_.emplace_back(value());
-    obj_index_add(size_t(v_.size() / 2 - 1));
-    return v_.back();
+  // ---- 读 ----
+  std::string_view sv(std::string_view def = {}) const {
+    if (n_ && yyjson_mut_is_str(n_)) return std::string_view(yyjson_mut_get_str(n_), yyjson_mut_get_len(n_));
+    return def;
   }
-  value& operator[](size_t i) {
-    if (k_ == kind::null) k_ = kind::array;
-    if (k_ != kind::array) return sink();
-    if (i >= v_.size()) v_.resize(i + 1);
-    return v_[i];
-  }
-  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  value& operator[](I i) { return (*this)[size_t(i)]; }
-  const value& operator[](std::string_view key) const {
-    const value* p = find(key);
-    return p ? *p : null();
-  }
-  const value& operator[](size_t i) const {
-    if (k_ != kind::array || i >= v_.size()) return null();
-    return v_[i];
-  }
-  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  const value& operator[](I i) const { return (*this)[size_t(i)]; }
-  bool contains(std::string_view key) const { return find(key) != nullptr; }
-  // find 只查单个键；路径用 find_path。value 没有句柄类型，所以两侧都返回指针，
-  // 跨不过去就是 nullptr（与 view 的"无效视图"同义）。
-  const value* find(std::string_view key) const {
-    const size_t p = obj_pos(key);
-    return p == npos ? nullptr : &v_[p * 2 + 1];
-  }
-  value* find(std::string_view key) {
-    const size_t p = obj_pos(key);
-    return p == npos ? nullptr : &v_[p * 2 + 1];
-  }
-  const value* find_path(std::string_view p) const {
-    const path pp(p);
-    return pp.valid() ? find_path(pp) : nullptr;
-  }
-  value* find_path(std::string_view p) {
-    return const_cast<value*>(static_cast<const value&>(*this).find_path(p));
-  }
-  const value* find_path(const path& p) const {
-    if (!p.valid()) return nullptr;
-    const value* cur = this;
-    for (size_t i = 0; i < p.size() && cur; ++i) {
-      const path::token& t = p[i];
-      if (t.is_index) {
-        if (!cur->is_array() || t.index >= cur->v_.size()) return nullptr;
-        cur = &cur->v_[t.index];
-      } else {
-        cur = cur->find(t.key);
-      }
-    }
-    return cur;
-  }
-  value* find_path(const path& p) {
-    return const_cast<value*>(static_cast<const value&>(*this).find_path(p));
-  }
-
-  // 带原因的存在性查询。指针非空且 ec==ok 表示命中；
-  // 缺键 no_such_key，非对象 type_mismatch。与 view::get(key, ec) 同一意图，
-  // 差别只在 view 还句柄、value 还指针（value 没有句柄类型）。
-  const value* get(std::string_view key, err& ec) const {
-    if (k_ != kind::object) { ec = err::type_mismatch; return nullptr; }
-    const size_t p = obj_pos(key);
-    if (p == npos) { ec = err::no_such_key; return nullptr; }
-    ec = err::ok;
-    return &v_[p * 2 + 1];
-  }
-  const value* get_path(std::string_view p, err& ec) const {
-    const path pp(p);
-    if (!pp.valid()) { ec = err::bad_path; return nullptr; }
-    return get_path(pp, ec);
-  }
-  const value* get_path(const path& p, err& ec) const {
-    if (!p.valid()) { ec = err::bad_path; return nullptr; }
-    const value* cur = this;
-    for (size_t i = 0; i < p.size(); ++i) {
-      if (!cur) { ec = err::no_such_key; return nullptr; }
-      const path::token& t = p[i];
-      if (t.is_index) {
-        if (!cur->is_array()) { ec = err::type_mismatch; return nullptr; }
-        if (t.index >= cur->v_.size()) { ec = err::no_such_index; return nullptr; }
-        cur = &cur->v_[t.index];
-      } else {
-        if (!cur->is_object()) { ec = err::type_mismatch; return nullptr; }
-        cur = cur->find(t.key);
-        if (!cur) { ec = err::no_such_key; return nullptr; }
-      }
-    }
-    ec = err::ok;
-    return cur;
-  }
-  // ---- 工厂 ----
-  // 造空容器。带 empty_ 是为了和谓词 is_array()/is_object() 分开：
-  // 一个答"造一个空的"，一个答"是不是"。读作 value::empty_array()，不会被误认成转换。
-  static value empty_array() { value x; x.k_ = kind::array; return x; }
-  static value empty_object() { value x; x.k_ = kind::object; return x; }
-
-  // ---- 修改 ----
-  void push_back(value x) {
-    if (k_ == kind::null) k_ = kind::array;
-    if (k_ != kind::array) return;
-    v_.push_back(std::move(x));
-  }
-  bool erase(std::string_view key) {
-    if (k_ != kind::object) return false;
-    for (size_t i = 0; i < v_.size(); i += 2) {
-      if (v_[i].s_.size() == key.size() && std::memcmp(v_[i].s_.data(), key.data(), key.size()) == 0) {
-        v_.erase(v_.begin() + long(i), v_.begin() + long(i) + 2);
-        ht_.clear();
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // ---- 取值：与 view 同一套两条路（借 / 造） ----
-  std::string_view sv(std::string_view def = {}) const { return k_ == kind::string ? std::string_view(s_) : def; }
   template <class T>
   T as(T def = T{}) const {
-    if constexpr (std::is_same_v<T, std::string>) return k_ == kind::string ? s_ : def;
+    if constexpr (std::is_same_v<T, std::string>) return is_string() ? std::string(sv()) : def;
     else if constexpr (std::is_same_v<T, std::string_view>) {
       static_assert(!sizeof(T), "string_view 请用 sv(def)：它是零拷贝借用，不是转换");
     }
     else if constexpr (std::is_same_v<T, const char*>) {
       static_assert(!sizeof(T), "const char* 请用 sv() 或 as<std::string>()：生命周期无法由一个指针表达");
     }
-    else if constexpr (std::is_same_v<T, bool>) return k_ == kind::boolean ? b_ : def;
+    else if constexpr (std::is_same_v<T, bool>) return is_bool() ? yyjson_mut_get_bool(n_) : def;
     else if constexpr (std::is_integral_v<T>) {
-      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64(int64_t(def)));
-      else return static_cast<T>(u64(uint64_t(def)));
+      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64_(static_cast<int64_t>(def)));
+      else return static_cast<T>(u64_(static_cast<uint64_t>(def)));
     }
-    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(double(def)));
+    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl_(static_cast<double>(def)));
     else if constexpr (detail::is_vector<T>::value) {
       using E = typename T::value_type;
       T out;
-      if (k_ == kind::array) { out.reserve(v_.size()); for (const auto& x : v_) out.push_back(x.as<E>()); return out; }
+      if (is_array()) {
+        out.reserve(size());
+        for (auto e : elements()) out.push_back(e.template as<E>());
+        return out;
+      }
       return def;
     }
     else if constexpr (detail::is_map<T>::value) {
       using E = typename T::mapped_type;
       T out;
-      if (k_ == kind::object) { for (size_t i = 0; i < v_.size(); i += 2) out.emplace(v_[i].s_, v_[i + 1].as<E>()); return out; }
+      if (is_object()) { for (auto kv : items()) out.emplace(kv.first, kv.second.template as<E>()); return out; }
       return def;
     }
     else return def;
   }
 
-  // 物化：view/doc 上 to_value() 是"借 -> 造"，value 本身就是那棵树，直接给自身引用。
-  // 动词在三个类型上同名，泛型代码才写得出来：
-  //   template <class J> void f(const J& j) { auto v = j.to_value(); }   // 三层都能编
-  const value& to_value() const { return *this; }
+  bool contains(std::string_view key) const { return ro_key_(key).valid(); }
 
-  // ---- 比较 ----
-  bool operator==(const value& o) const {
-    if (is_number() && o.is_number()) return dbl(0.0) == o.dbl(0.0);
-    if (k_ != o.k_) return false;
-    switch (k_) {
-      case kind::null: return true;
-      case kind::boolean: return b_ == o.b_;
-      case kind::integer: return i_ == o.i_;
-      case kind::uinteger: return u_ == o.u_;
-      case kind::real: return d_ == o.d_;
-      case kind::string: return s_ == o.s_;
-      case kind::array: {
-        if (v_.size() != o.v_.size()) return false;
-        for (size_t i = 0; i < v_.size(); ++i) if (!(v_[i] == o.v_[i])) return false;
-        return true;
-      }
-      default: {
-        if (v_.size() != o.v_.size()) return false;
-        for (size_t i = 0; i < v_.size(); i += 2) {           // 对象按内容比较，与插入顺序无关
-          const value* p = o.find(v_[i].s_);
-          if (!p || !(*p == v_[i + 1])) return false;
-        }
-        return true;
+  // ---- 子节点：写路径（键/下标不存在就补一个 null 占位）----
+  value_ref operator[](std::string_view key) {
+    if (!d_ || !n_) return {};
+    if (yyjson_mut_is_null(n_)) assign_(yyjson_mut_obj(d_));
+    if (!yyjson_mut_is_obj(n_)) return {};
+    const char* kp = key.data() ? key.data() : "";
+    yyjson_mut_val* c = yyjson_mut_obj_getn(n_, kp, key.size());
+    if (!c) {
+      yyjson_mut_val* kn = yyjson_mut_strncpy(d_, kp, key.size());
+      c = yyjson_mut_null(d_);
+      if (!kn || !c || !yyjson_mut_obj_insert(n_, kn, c, yyjson_mut_obj_size(n_))) return {};
+    }
+    return value_ref(d_, c);
+  }
+  value_ref operator[](size_t i) {
+    if (!d_ || !n_) return {};
+    if (yyjson_mut_is_null(n_)) assign_(yyjson_mut_arr(d_));
+    if (!yyjson_mut_is_arr(n_)) return {};
+    while (yyjson_mut_arr_size(n_) <= i) {
+      if (!yyjson_mut_arr_add_val(n_, yyjson_mut_null(d_))) return {};
+    }
+    return value_ref(d_, yyjson_mut_arr_get(n_, i));
+  }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
+  value_ref operator[](I i) { return (*this)[size_t(i)]; }
+
+  // 只读下标：不补占位（const 的对象不该因为读一次就长出新键）
+  value_ref operator[](std::string_view key) const { return ro_key_(key); }
+  value_ref operator[](size_t i) const { return ro_idx_(i); }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
+  value_ref operator[](I i) const { return (*this)[size_t(i)]; }
+
+  value_ref find(std::string_view key) const { return ro_key_(key); }
+  value_ref find_path(std::string_view p) const {
+    const path pp(p);
+    return pp.valid() ? find_path(pp) : value_ref();
+  }
+  // 遍历只移动裸节点指针：value_ref 的 operator= 是"写节点内容"，
+  // 用它来改"当前走到哪"会把整棵树写坏。
+  value_ref find_path(const path& p) const {
+    if (!p.valid() || !n_) return {};
+    yyjson_mut_val* cur = n_;
+    for (size_t i = 0; i < p.size(); ++i) {
+      const path::token& t = p[i];
+      if (!cur) return {};
+      if (t.is_index) {
+        if (!yyjson_mut_is_arr(cur)) return {};
+        cur = yyjson_mut_arr_get(cur, t.index);
+      } else {
+        if (!yyjson_mut_is_obj(cur)) return {};
+        cur = yyjson_mut_obj_getn(cur, t.key.data() ? t.key.data() : "", t.key.size());
       }
     }
+    return value_ref(d_, cur);
   }
-  bool operator!=(const value& o) const { return !(*this == o); }
-  // 与原生类型比较走隐式构造：v == 5、v == "s"、v == true 都由 value(...) 一次转换完成，
-  // 所以不另设 operator==(const T&) —— 那是同一个意图的第二种拼写。
+  // 带原因的存在性查询：命中 ec=ok；缺键 no_such_key；非对象/非数组 type_mismatch。
+  value_ref get(std::string_view key, err& ec) const {
+    if (!n_ || !yyjson_mut_is_obj(n_)) { ec = err::type_mismatch; return {}; }
+    value_ref r = ro_key_(key);
+    ec = r.valid() ? err::ok : err::no_such_key;
+    return r;
+  }
+  value_ref get_path(std::string_view p, err& ec) const {
+    const path pp(p);
+    if (!pp.valid()) { ec = err::bad_path; return {}; }
+    return get_path(pp, ec);
+  }
+  value_ref get_path(const path& p, err& ec) const {
+    if (!p.valid()) { ec = err::bad_path; return {}; }
+    if (!n_) { ec = err::type_mismatch; return {}; }
+    yyjson_mut_val* cur = n_;
+    for (size_t i = 0; i < p.size(); ++i) {
+      const path::token& t = p[i];
+      if (t.is_index) {
+        if (!yyjson_mut_is_arr(cur)) { ec = err::type_mismatch; return {}; }
+        if (yyjson_mut_arr_size(cur) <= t.index) { ec = err::no_such_index; return {}; }
+        cur = yyjson_mut_arr_get(cur, t.index);
+      } else {
+        if (!yyjson_mut_is_obj(cur)) { ec = err::type_mismatch; return {}; }
+        cur = yyjson_mut_obj_getn(cur, t.key.data() ? t.key.data() : "", t.key.size());
+        if (!cur) { ec = err::no_such_key; return {}; }
+      }
+    }
+    ec = err::ok;
+    return value_ref(d_, cur);
+  }
 
-  // 把另一对象的成员并入本对象（同名覆盖）
-  void update(const value& o) {
-    if (!o.is_object()) return;
-    if (k_ == kind::null) k_ = kind::object;
-    if (k_ != kind::object) return;
-    for (size_t i = 0; i < o.v_.size(); i += 2) (*this)[std::string_view(o.v_[i].s_)] = o.v_[i + 1];
+  // ---- 写：就地替换节点内容（节点地址不变，父容器里的链接也不动）----
+  value_ref& operator=(std::nullptr_t) {
+    if (d_ && n_) assign_(yyjson_mut_null(d_));
+    return *this;
   }
+  value_ref& operator=(bool b) {
+    if (d_ && n_) assign_(yyjson_mut_bool(d_, b));
+    return *this;
+  }
+  value_ref& operator=(const char* s) { return *this = std::string_view(s ? s : ""); }
+  value_ref& operator=(std::string_view s) {
+    if (d_ && n_) { if (yyjson_mut_val* x = yyjson_mut_strncpy(d_, s.data() ? s.data() : "", s.size())) assign_(x); }
+    return *this;
+  }
+  value_ref& operator=(double x) {
+    if (d_ && n_) assign_(yyjson_mut_real(d_, x));
+    return *this;
+  }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+  value_ref& operator=(I x) {
+    if (d_ && n_) {
+      if constexpr (std::is_signed_v<I>) assign_(yyjson_mut_sint(d_, static_cast<int64_t>(x)));
+      else assign_(yyjson_mut_uint(d_, static_cast<uint64_t>(x)));
+    }
+    return *this;
+  }
+  value_ref& operator=(const value& x);
+  value_ref& operator=(const value_ref& x) {
+    if (this == &x) return *this;
+    if (d_ && n_ && x.n_) assign_(yyjson_mut_val_mut_copy(d_, x.n_));
+    return *this;
+  }
+  value_ref& operator=(std::initializer_list<value> il);
+  template <class T>
+  value_ref& operator=(const std::vector<T>& a) { return *this = value(a); }
+  template <class K, class T>
+  value_ref& operator=(const std::map<K, T>& m) { return *this = value(m); }
+
+  // 追加（数组）与删除（对象）
+  void push_back(const value& x);
+  bool erase(std::string_view key) {
+    if (!n_ || !yyjson_mut_is_obj(n_)) return false;
+    return yyjson_mut_obj_remove_keyn(n_, key.data() ? key.data() : "", key.size()) != nullptr;
+  }
+
+  // ---- 物化：句柄 -> 独立可写值（深拷贝，原文档之后可以自由销毁）----
+  value to_value() const;
 
   // ---- 序列化 ----
-  // 线程内复用缓冲，避免每次序列化都重新增长（大文档可省掉多次 realloc 与页故障）
   std::string dump(int indent = -1) const {
-    static thread_local std::string buf;
-    buf.clear();
-    detail::outbuf o(buf, 1024);
-    wr(o, indent, 0);
-    o.finish();
-    std::string out(buf);
-    if (buf.capacity() > (size_t(64) << 20)) std::string().swap(buf);   // 极端大文档才归还内存
+    std::string out;
+    dump_to(out, indent);
     return out;
   }
-  // 复用缓冲区序列化（高频输出时避免反复分配）
   void dump_to(std::string& out, int indent = -1) const {
     out.clear();
+    if (!n_) { out.assign("null"); return; }
+    if (detail::kernel_indent(indent)) {
+      const size_t n = detail::write_mut_grow(n_, indent);
+      if (n) out.assign(detail::tl_out(n), n); else out.clear();
+      return;
+    }
     detail::outbuf o(out, 1024);
-    wr(o, indent, 0);
+    detail::put_mval(o, n_, indent, 0);
     o.finish();
   }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
+  // ---- 遍历 ----
+  struct items_t {
+    yyjson_mut_doc* d = nullptr;
+    yyjson_mut_val* o = nullptr;
+    struct it {
+      yyjson_mut_doc* d = nullptr;
+      yyjson_mut_val* k = nullptr;
+      yyjson_mut_obj_iter iter{};
+      std::pair<std::string_view, value_ref> operator*() const {
+        return {std::string_view(yyjson_mut_get_str(k), yyjson_mut_get_len(k)),
+                value_ref(d, yyjson_mut_obj_iter_get_val(k))};
+      }
+      it& operator++() { k = yyjson_mut_obj_iter_next(&iter); return *this; }
+      bool operator!=(const it& o) const { return k != o.k; }
+    };
+    it begin() const {
+      it i;
+      i.d = d;
+      if (!o || !yyjson_mut_obj_iter_init(o, &i.iter)) return i;
+      i.k = yyjson_mut_obj_iter_next(&i.iter);
+      return i;
+    }
+    it end() const { return it{}; }
+    size_t size() const { return o ? yyjson_mut_obj_size(o) : 0; }
+    bool empty() const { return size() == 0; }
+  };
+  struct elements_t {
+    yyjson_mut_doc* d = nullptr;
+    yyjson_mut_val* a = nullptr;
+    struct it {
+      yyjson_mut_doc* d = nullptr;
+      yyjson_mut_val* p = nullptr;
+      yyjson_mut_arr_iter iter{};
+      value_ref operator*() const { return value_ref(d, p); }
+      it& operator++() { p = yyjson_mut_arr_iter_next(&iter); return *this; }
+      bool operator!=(const it& o) const { return p != o.p; }
+    };
+    it begin() const {
+      it i;
+      i.d = d;
+      if (!a || !yyjson_mut_arr_iter_init(a, &i.iter)) return i;
+      i.p = yyjson_mut_arr_iter_next(&i.iter);
+      return i;
+    }
+    it end() const { return it{}; }
+    size_t size() const { return a ? yyjson_mut_arr_size(a) : 0; }
+    bool empty() const { return size() == 0; }
+  };
+  items_t items() const { return items_t{d_, is_object() ? n_ : nullptr}; }
+  elements_t elements() const { return elements_t{d_, is_array() ? n_ : nullptr}; }
+
+  // ---- 比较 ----
+  bool operator==(const value_ref& o) const {
+    if (is_number() && o.is_number()) return dbl_(0.0) == o.dbl_(0.0);
+    if (!n_ || !o.n_) return is_null() && o.is_null();
+    return yyjson_mut_equals(n_, o.n_);
+  }
+  bool operator!=(const value_ref& o) const { return !(*this == o); }
+  bool operator==(const value& o) const;
+
+ private:
+  friend class value;
+  // 就地替换：新节点内容搬进当前节点地址，保留它在父容器链上的 next。
+  void assign_(yyjson_mut_val* src) {
+    if (!n_ || !src) return;
+    yyjson_mut_val* nx = n_->next;
+    *n_ = *src;
+    n_->next = nx;
+  }
+  value_ref ro_key_(std::string_view key) const {
+    if (!n_ || !yyjson_mut_is_obj(n_)) return {};
+    return value_ref(d_, yyjson_mut_obj_getn(n_, key.data() ? key.data() : "", key.size()));
+  }
+  value_ref ro_idx_(size_t i) const {
+    if (!n_ || !yyjson_mut_is_arr(n_)) return {};
+    return value_ref(d_, yyjson_mut_arr_get(n_, i));
+  }
+  int64_t i64_(int64_t def) const {
+    if (!n_) return def;
+    if (yyjson_mut_is_sint(n_)) return yyjson_mut_get_sint(n_);
+    if (yyjson_mut_is_uint(n_)) return static_cast<int64_t>(yyjson_mut_get_uint(n_));
+    if (yyjson_mut_is_real(n_)) return static_cast<int64_t>(yyjson_mut_get_real(n_));
+    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1 : 0;
+    return def;
+  }
+  uint64_t u64_(uint64_t def) const {
+    if (!n_) return def;
+    if (yyjson_mut_is_uint(n_)) return yyjson_mut_get_uint(n_);
+    if (yyjson_mut_is_sint(n_)) return static_cast<uint64_t>(yyjson_mut_get_sint(n_));
+    if (yyjson_mut_is_real(n_)) return static_cast<uint64_t>(yyjson_mut_get_real(n_));
+    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1u : 0u;
+    return def;
+  }
+  double dbl_(double def) const {
+    if (!n_) return def;
+    if (yyjson_mut_is_real(n_)) return yyjson_mut_get_real(n_);
+    if (yyjson_mut_is_sint(n_)) return static_cast<double>(yyjson_mut_get_sint(n_));
+    if (yyjson_mut_is_uint(n_)) return static_cast<double>(yyjson_mut_get_uint(n_));
+    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1.0 : 0.0;
+    return def;
+  }
+
+  yyjson_mut_doc* d_ = nullptr;
+  yyjson_mut_val* n_ = nullptr;
+};
+
+// ============================================================================
+//  可写值：value（独占一份 yyjson_mut_doc）
+// ============================================================================
+// 与 doc/view 的分工没变：doc 是只读整篇（零拷贝）、view 是只读子节点（借用）、
+// value 是自己持有、能改的那一份。
+// 只是"能改的那一份"内部不再有第二套树：它就是 yyjson 的可变文档（arena 分配），
+// 改一个节点、写一次序列化都走内核的同一套代码。
+class value {
+ private:
+  friend class value_ref;
+  friend class view;   // view::to_value 直接接管内核分配好的可变文档
+
+  explicit value(yyjson_mut_doc* d) : d_(d) {}
+
+ public:
+  // ---- 构造 / 拷贝 / 移动 ----
+  value() = default;
+  ~value() { yyjson_mut_doc_free(d_); }
+  // 拷贝 = 深拷贝整棵树（值语义不变：a = b 之后两者互不影响）
+  value(const value& o) : d_(o.d_ ? yyjson_mut_doc_mut_copy(o.d_, nullptr) : nullptr) {}
+  value(value&& o) noexcept : d_(o.d_) { o.d_ = nullptr; }
+  value& operator=(const value& o) {
+    if (this == &o) return *this;
+    yyjson_mut_doc* nd = o.d_ ? yyjson_mut_doc_mut_copy(o.d_, nullptr) : nullptr;
+    yyjson_mut_doc_free(d_);
+    d_ = nd;
+    return *this;
+  }
+  value& operator=(value&& o) noexcept {
+    if (this != &o) {
+      yyjson_mut_doc_free(d_);
+      d_ = o.d_;
+      o.d_ = nullptr;
+    }
+    return *this;
+  }
+
+  value(std::nullptr_t) {}
+  value(bool b) {
+    yyjson_mut_doc* d = new_doc_();
+    set_node_(yyjson_mut_bool(d, b));
+  }
+  value(const char* s) { set_str_(std::string_view(s ? s : "")); }
+  value(const std::string& s) { set_str_(s); }
+  value(std::string&& s) { set_str_(s); }
+  value(std::string_view s) { set_str_(s); }
+  value(double x) {
+    yyjson_mut_doc* d = new_doc_();
+    set_node_(yyjson_mut_real(d, x));
+  }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+  value(I x) {
+    yyjson_mut_doc* d = new_doc_();
+    if constexpr (std::is_signed_v<I>) set_node_(yyjson_mut_sint(d, static_cast<int64_t>(x)));
+    else set_node_(yyjson_mut_uint(d, static_cast<uint64_t>(x)));
+  }
+  // 单一 initializer_list 构造 + 运行期定型（同 nlohmann 的 type_deduction）：
+  // 每个元素都是 [字符串, 值] 二元组 → 建对象，否则建数组；空表 → null。
+  value(std::initializer_list<value> il) {
+    if (il.size() == 0) return;
+    bool obj = true;
+    for (const auto& e : il) {
+      if (!e.is_array() || e.size() != 2 || !e[0].is_string()) { obj = false; break; }
+    }
+    yyjson_mut_doc* d = new_doc_();
+    if (obj) {
+      yyjson_mut_val* o = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, o);
+      for (const auto& e : il) {
+        const std::string_view k = e[0].sv();
+        yyjson_mut_val* kn = yyjson_mut_strncpy(d, k.data(), k.size());
+        yyjson_mut_val* vn = clone_ref_(d, e[1]);
+        if (kn && vn) yyjson_mut_obj_insert(o, kn, vn, yyjson_mut_obj_size(o));
+      }
+    } else {
+      yyjson_mut_val* a = yyjson_mut_arr(d);
+      yyjson_mut_doc_set_root(d, a);
+      for (const auto& e : il) yyjson_mut_arr_add_val(a, clone_into_(d, e));
+    }
+  }
+  template <class T>
+  value(const std::vector<T>& a) {
+    yyjson_mut_doc* d = new_doc_();
+    yyjson_mut_val* r = yyjson_mut_arr(d);
+    yyjson_mut_doc_set_root(d, r);
+    for (const auto& x : a) yyjson_mut_arr_add_val(r, node_of_(d, x));
+  }
+  template <class K, class T>
+  value(const std::map<K, T>& m) {
+    yyjson_mut_doc* d = new_doc_();
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    for (const auto& kv : m) {
+      const std::string_view k = kv.first;
+      yyjson_mut_val* kn = yyjson_mut_strncpy(d, k.data() ? k.data() : "", k.size());
+      yyjson_mut_val* vn = node_of_(d, kv.second);
+      if (kn && vn) yyjson_mut_obj_insert(r, kn, vn, yyjson_mut_obj_size(r));
+    }
+  }
+
+  // ---- 类型判定（转发给句柄，保证三层逐条一致）----
+  kind type() const { return value_ref(d_, root_()).type(); }
+  bool is_null() const { return type() == kind::null; }
+  bool is_bool() const { return type() == kind::boolean; }
+  bool is_int() const { return type() == kind::integer; }
+  bool is_uint() const { return type() == kind::uinteger; }
+  bool is_double() const { return type() == kind::real; }
+  bool is_number() const { return value_ref(d_, root_()).is_number(); }
+  bool is_string() const { return type() == kind::string; }
+  bool is_array() const { return type() == kind::array; }
+  bool is_object() const { return type() == kind::object; }
+  bool is_structured() const { return is_array() || is_object(); }
+  size_t size() const { return read_().size(); }
+  bool empty() const { return size() == 0; }
+
+  // ---- 读写访问：返回句柄，写入就地改节点 ----
+  value_ref operator[](std::string_view key) { return write_()[key]; }
+  value_ref operator[](size_t i) { return write_()[i]; }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
+  value_ref operator[](I i) { return (*this)[size_t(i)]; }
+  value_ref operator[](std::string_view key) const { const value_ref r = read_(); return r[key]; }
+  value_ref operator[](size_t i) const { const value_ref r = read_(); return r[i]; }
+  template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
+  value_ref operator[](I i) const { return (*this)[size_t(i)]; }
+
+  bool contains(std::string_view key) const { const value_ref r = read_(); return r.contains(key); }
+  value_ref find(std::string_view key) const { const value_ref r = read_(); return r[key]; }
+  value_ref find_path(std::string_view p) const { const value_ref r = read_(); return r.find_path(p); }
+  value_ref find_path(const path& p) const { const value_ref r = read_(); return r.find_path(p); }
+  value_ref get(std::string_view key, err& ec) const { const value_ref r = read_(); return r.get(key, ec); }
+  value_ref get_path(std::string_view p, err& ec) const { const value_ref r = read_(); return r.get_path(p, ec); }
+  value_ref get_path(const path& p, err& ec) const { const value_ref r = read_(); return r.get_path(p, ec); }
+
+  // ---- 工厂 ----
+  static value empty_array() {
+    value x;
+    yyjson_mut_doc* d = x.new_doc_();
+    yyjson_mut_doc_set_root(d, yyjson_mut_arr(d));
+    return x;
+  }
+  static value empty_object() {
+    value x;
+    yyjson_mut_doc* d = x.new_doc_();
+    yyjson_mut_doc_set_root(d, yyjson_mut_obj(d));
+    return x;
+  }
+
+  // ---- 修改 ----
+  void push_back(const value& x) { write_().push_back(x); }
+  bool erase(std::string_view key) { return read_().erase(key); }
+  // 把另一对象的成员并入本对象（同名覆盖）
+  void update(const value& o) {
+    if (!o.is_object()) return;
+    for (auto kv : o.items()) (*this)[kv.first] = kv.second;
+  }
+
+  // ---- 取值 ----
+  std::string_view sv(std::string_view def = {}) const { return read_().sv(def); }
+  template <class T>
+  T as(T def = T{}) const { return read_().template as<T>(def); }
+
+  // value 自己就是那棵树，to_value 返回自身（动词在三个类型上同名）
+  const value& to_value() const { return *this; }
+
+  // ---- 比较 ----
+  bool operator==(const value& o) const {
+    if (is_number() && o.is_number())
+      return read_().as<double>() == o.read_().as<double>();   // 1 == 1.0
+    const yyjson_mut_val* a = root_();
+    const yyjson_mut_val* b = o.root_();
+    if (!a || !b) return is_null() && o.is_null();
+    return yyjson_mut_equals(a, b);
+  }
+  bool operator!=(const value& o) const { return !(*this == o); }
+  bool operator==(const value_ref& o) const { return o == *this; }
+
+  // ---- 序列化 ----
+  std::string dump(int indent = -1) const {
+    std::string out;
+    dump_to(out, indent);
+    return out;
+  }
+  void dump_to(std::string& out, int indent = -1) const { read_().dump_to(out, indent); }
+  void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
+
   // ---- 解析 ----
-  // 与 doc 完全对称的两个意图：造新值 parse(...)，复用自身 reload(...)。
-  //   parse(s) / parse(s, ec)      新值（失败得 null / 给 bad_syntax）
-  //   reload(s) / reload(s, ec)    覆盖自身（失败时内容不变），与 doc::reload 同名同义
   static value parse(std::string_view s, comments c = comments::reject) {
     value t;
-    // 不能写成 `return ok ? t : value();`：三元表达式把 t 当左值，会多拷贝整棵树
     if (!parse_impl(s, t, c)) return value();
-    return t;   // NRVO
+    return t;
   }
   static value parse(std::string_view s, err& ec, comments c = comments::reject) {
     value t;
@@ -1774,283 +2126,141 @@ class value {
     return r;
   }
 
-  // 对象成员遍历：for (auto [k, v] : o.items())，kv.first / kv.second（与 std 容器一致）
-  auto items() { return items_t(*this); }
-  auto items() const { return citems_t(*this); }
-
-  // 数组元素遍历：for (auto& x : o.elements())
-  auto elements() { return elements_t(*this); }
-  auto elements() const { return celements_t(*this); }
+  // ---- 遍历（与 value_ref 共用同一套范围类型）----
+  value_ref::items_t items() const { const value_ref r = read_(); return r.items(); }
+  value_ref::elements_t elements() const { const value_ref r = read_(); return r.elements(); }
 
  private:
-  // 解析实现：先解析进临时值，成功才覆盖目标 —— 失败时内容不变
   static bool parse_impl(std::string_view s, value& out, comments c);
 
-  // as<T> 的取值原语：数值三种存储互相兜底（与 view 侧同一套规则）
-  int64_t i64(int64_t def) const {
-    switch (k_) {
-      case kind::integer: return i_;
-      case kind::uinteger: return static_cast<int64_t>(u_);
-      case kind::real: return static_cast<int64_t>(d_);
-      case kind::boolean: return b_ ? 1 : 0;
-      default: return def;
-    }
+  yyjson_mut_doc* new_doc_() {
+    if (!d_) d_ = yyjson_mut_doc_new(nullptr);
+    return d_;
   }
-  uint64_t u64(uint64_t def) const {
-    switch (k_) {
-      case kind::uinteger: return u_;
-      case kind::integer: return static_cast<uint64_t>(i_);
-      case kind::real: return static_cast<uint64_t>(d_);
-      case kind::boolean: return b_ ? 1u : 0u;
-      default: return def;
-    }
+  void set_node_(yyjson_mut_val* n) {
+    if (n && d_) yyjson_mut_doc_set_root(d_, n);
   }
-  double dbl(double def) const {
-    switch (k_) {
-      case kind::integer: return double(i_);
-      case kind::uinteger: return double(u_);
-      case kind::real: return d_;
-      case kind::boolean: return b_ ? 1.0 : 0.0;
-      default: return def;
+  void set_str_(std::string_view s) {
+    yyjson_mut_doc* d = new_doc_();
+    if (yyjson_mut_val* n = yyjson_mut_strncpy(d, s.data() ? s.data() : "", s.size())) set_node_(n);
+  }
+  yyjson_mut_val* root_() const { return d_ ? yyjson_mut_doc_get_root(d_) : nullptr; }
+  // 只读句柄（const 访问不走插入占位那条路）
+  value_ref read_() const { return value_ref(d_, root_()); }
+  // 写路径：null 值先长成一个 null 根，再由下标决定变成对象还是数组
+  value_ref write_() {
+    if (!d_) {
+      yyjson_mut_doc* d = new_doc_();
+      yyjson_mut_doc_set_root(d, yyjson_mut_null(d));
+    }
+    return value_ref(d_, root_());
+  }
+
+  // 把一个 value 的子树拷进 d（null 的 value 拷成 null 节点）
+  static yyjson_mut_val* clone_into_(yyjson_mut_doc* d, const value& x) {
+    return x.d_ ? yyjson_mut_val_mut_copy(d, x.root_()) : yyjson_mut_null(d);
+  }
+  static yyjson_mut_val* clone_ref_(yyjson_mut_doc* d, const value_ref& r) {
+    return r.n_ ? yyjson_mut_val_mut_copy(d, r.n_) : yyjson_mut_null(d);
+  }
+  // 直接按类型造节点，避免为"往里 push 一个标量"再开一份文档
+  template <class T>
+  static yyjson_mut_val* node_of_(yyjson_mut_doc* d, const T& x) {
+    using U = std::decay_t<T>;
+    if constexpr (std::is_same_v<U, bool>) return yyjson_mut_bool(d, x);
+    else if constexpr (std::is_integral_v<U>) {
+      if constexpr (std::is_signed_v<U>) return yyjson_mut_sint(d, static_cast<int64_t>(x));
+      else return yyjson_mut_uint(d, static_cast<uint64_t>(x));
+    }
+    else if constexpr (std::is_floating_point_v<U>) return yyjson_mut_real(d, static_cast<double>(x));
+    else if constexpr (std::is_convertible_v<U, std::string_view>) {
+      const std::string_view s = x;
+      return yyjson_mut_strncpy(d, s.data() ? s.data() : "", s.size());
+    }
+    else if constexpr (std::is_same_v<U, value>) return clone_into_(d, x);
+    else {
+      const value t(x);
+      return clone_into_(d, t);
     }
   }
 
-  static constexpr size_t npos = ~size_t(0);
-  static uint64_t hsh(std::string_view s) {
-    uint64_t h = 1469598103934665603ull;                       // FNV-1a
-    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
-    return h ^ (h >> 29);
-  }
-  // 对象成员：<=8 个成员线性扫；更多才建一次开放寻址表，之后 O(1)
-  size_t obj_pos(std::string_view key) const {
-    if (k_ != kind::object) return npos;
-    const size_t n = v_.size() / 2;
-    if (n == 0) return npos;
-    if (n <= 8) {
-      for (size_t i = 0; i < n; ++i)
-        if (v_[i * 2].s_.size() == key.size() && std::memcmp(v_[i * 2].s_.data(), key.data(), key.size()) == 0) return i;
-      return npos;
-    }
-    if (ht_.empty()) obj_rehash(next_pow2(n * 2));
-    const size_t m = ht_.size() - 1;
-    size_t j = size_t(hsh(key)) & m;
-    while (ht_[j]) {
-      const size_t p = ht_[j] - 1;
-      if (v_[p * 2].s_.size() == key.size() && std::memcmp(v_[p * 2].s_.data(), key.data(), key.size()) == 0) return p;
-      j = (j + 1) & m;
-    }
-    return npos;
-  }
-  void obj_index_add(size_t p) {
-    const size_t n = v_.size() / 2;
-    if (ht_.empty()) {
-      if (n <= 8) return;
-      obj_rehash(next_pow2(n * 2));
-      return;
-    }
-    if (n * 10 > ht_.size() * 7) { obj_rehash(ht_.size() * 2); return; }
-    const size_t m = ht_.size() - 1;
-    size_t j = size_t(hsh(v_[p * 2].s_)) & m;
-    while (ht_[j]) j = (j + 1) & m;
-    ht_[j] = uint32_t(p + 1);
-  }
-  void obj_rehash(size_t cap) const {
-    std::vector<uint32_t>& t = const_cast<std::vector<uint32_t>&>(ht_);
-    t.assign(cap, 0u);
-    const size_t m = cap - 1;
-    for (size_t i = 0; i < v_.size(); i += 2) {
-      size_t j = size_t(hsh(v_[i].s_)) & m;
-      while (t[j]) j = (j + 1) & m;
-      t[j] = uint32_t(i / 2 + 1);
-    }
-  }
-  static size_t next_pow2(size_t x) {
-    size_t c = 16;
-    while (c < x) c <<= 1;
-    return c;
-  }
-
-  static value& sink() { static thread_local value s; s = value(); return s; }
-  static const value& null() { static const value n; return n; }
-
-  void wr(detail::outbuf& o, int ind, int lvl) const {
-    switch (k_) {
-      case kind::null: o.put("null", 4); return;
-      case kind::boolean: o.put(b_ ? "true" : "false", b_ ? 4 : 5); return;
-      case kind::integer: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, i_); o.put(b, static_cast<size_t>(r.ptr - b)); return; }
-      case kind::uinteger: { char b[24]; const auto r = std::to_chars(b, b + sizeof b, u_); o.put(b, static_cast<size_t>(r.ptr - b)); return; }
-      case kind::real: detail::put_double(o, d_); return;
-      // 解析时一个反斜杠都没出现过的串，内容里必然既没有 '"' 也没有 <0x20 的字节
-      // （写层解析器两样都拒），因此整段直接搬，不再跑一遍转义扫描。
-      case kind::string:
-        if (no_esc_) { o.put('"'); o.put(s_.data(), s_.size()); o.put('"'); }
-        else { detail::put_string(o, s_); }
-        return;
-      case kind::array: {
-        if (v_.empty()) { o.put("[]", 2); return; }
-        o.put('[');
-        for (size_t i = 0; i < v_.size(); ++i) {
-          if (i) o.put(',');
-          if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
-          v_[i].wr(o, ind, lvl + 1);
-        }
-        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
-        o.put(']');
-        return;
-      }
-      default: {
-        if (v_.empty()) { o.put("{}", 2); return; }
-        o.put('{');
-        for (size_t i = 0; i < v_.size(); i += 2) {
-          if (i) o.put(',');
-          if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl + 1) * size_t(ind)); }
-          const value& k = v_[i];
-          if (k.no_esc_) { o.put('"'); o.put(k.s_.data(), k.s_.size()); o.put('"'); }
-          else { detail::put_string(o, k.s_); }
-          o.put(':');
-          if (ind >= 0) o.put(' ');
-          v_[i + 1].wr(o, ind, lvl + 1);
-        }
-        if (ind >= 0) { o.put('\n'); o.put_repeat(' ', size_t(lvl) * size_t(ind)); }
-        o.put('}');
-        return;
-      }
-    }
-  }
-
-  kind k_ = kind::null;
-  bool b_ = false;
-  // 字符串节点：解析时没遇到任何反斜杠（因此内容里既无 '"' 也无控制字符），
-  // dump 时可以整段搬运。用户直接赋进来的串一律保守置 false。
-  mutable bool no_esc_ = false;
-  union { long long i_ = 0; unsigned long long u_; double d_; };
-  std::string s_;
-  std::vector<value> v_;
-  mutable std::vector<uint32_t> ht_;   // 对象成员的开放寻址索引（存 配对序号+1，0=空），懒建
+  yyjson_mut_doc* d_ = nullptr;
 };
+
+// ---- value_ref 中需要 value 完整定义的部分 ----
+inline value_ref& value_ref::operator=(const value& x) {
+  if (!d_ || !n_) return *this;
+  assign_(value::clone_into_(d_, x));
+  return *this;
+}
+inline value_ref& value_ref::operator=(std::initializer_list<value> il) {
+  if (!d_ || !n_) return *this;
+  const value tmp(il);
+  assign_(yyjson_mut_val_mut_copy(d_, tmp.root_()));
+  return *this;
+}
+inline void value_ref::push_back(const value& x) {
+  if (!d_ || !n_) return;
+  if (yyjson_mut_is_null(n_)) assign_(yyjson_mut_arr(d_));
+  if (!yyjson_mut_is_arr(n_)) return;
+  yyjson_mut_arr_add_val(n_, value::clone_into_(d_, x));
+}
+inline value value_ref::to_value() const {
+  if (!n_) return value();
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  if (!d) return value();
+  yyjson_mut_val* r = yyjson_mut_val_mut_copy(d, n_);
+  if (!r) {
+    yyjson_mut_doc_free(d);
+    return value();
+  }
+  yyjson_mut_doc_set_root(d, r);
+  return value(d);
+}
+inline bool value_ref::operator==(const value& o) const {
+  if (o.is_number() && is_number()) return dbl_(0.0) == o.read_().as<double>();
+  if (!n_) return o.is_null();
+  const yyjson_mut_val* b = o.root_();
+  if (!b) return is_null();
+  return yyjson_mut_equals(n_, b);
+}
 
 // ============================================================================
 //  视图 -> 可写值：只读查询用 doc（零拷贝、零损耗），确需修改时才付这一次转换
 // ============================================================================
-namespace detail {
-
-// 从内核树直接构可写树：一次遍历、容器按内核已知大小预设容量、字符串一次 assign。
-// 走 yyjson 的 C 结构而不是 view 封装层：每节点省掉一次 view 构造与一次 items()/
-// elements() 包装。深度上限与旧的递归下降构建器一致（512），超过即判解析失败，
-// 而不是让递归在更深的地方爆栈。
-inline constexpr int max_build_depth = 512;
-
-class value_builder {
- public:
-  static bool build(yyjson_val* v, value& out, int depth) {
-    if (!v) { out = value(); return true; }
-    if (depth > max_build_depth) return false;
-    switch (yyjson_get_type(v)) {
-      case YYJSON_TYPE_NULL:
-        out = value();
-        return true;
-      case YYJSON_TYPE_BOOL:
-        out = value(yyjson_get_bool(v));
-        return true;
-      case YYJSON_TYPE_STR:
-        out.k_ = kind::string;
-        out.s_.assign(yyjson_get_str(v), yyjson_get_len(v));
-        return true;
-      case YYJSON_TYPE_ARR: {
-        out.k_ = kind::array;
-        out.v_.clear();
-        out.v_.reserve(yyjson_arr_size(v));
-        yyjson_arr_iter it;
-        yyjson_arr_iter_init(v, &it);
-        while (yyjson_val* el = yyjson_arr_iter_next(&it)) {
-          // 直接在槽位上构造：省掉 tmp value 的一次移动 + 一次析构
-          out.v_.emplace_back();
-          if (!build(el, out.v_.back(), depth + 1)) return false;
-        }
-        return true;
-      }
-      case YYJSON_TYPE_OBJ: {
-        out.k_ = kind::object;
-        out.v_.clear();
-        out.v_.reserve(yyjson_obj_size(v) * 2);
-        yyjson_obj_iter it;
-        yyjson_obj_iter_init(v, &it);
-        while (yyjson_val* key = yyjson_obj_iter_next(&it)) {
-          yyjson_val* val = yyjson_obj_iter_get_val(key);
-          // 按原顺序追加键值对：重复键在这里保留，与内核的成员数一致
-          out.v_.emplace_back(std::string_view(yyjson_get_str(key), yyjson_get_len(key)));
-          out.v_.emplace_back();
-          if (!build(val, out.v_.back(), depth + 1)) return false;
-        }
-        out.ht_.clear();
-        return true;
-      }
-      case YYJSON_TYPE_NUM: {
-        // 一次取 subtype 分派，避免 is_uint/is_sint/is_real 三次判断
-        const uint8_t st = yyjson_get_subtype(v);
-        if (st == YYJSON_SUBTYPE_UINT) { out.k_ = kind::uinteger; out.u_ = v->uni.u64; return true; }
-        if (st == YYJSON_SUBTYPE_SINT) { out.k_ = kind::integer; out.i_ = v->uni.i64; return true; }
-        out.k_ = kind::real; out.d_ = v->uni.f64;
-        return true;
-      }
-      default:
-        out = value();
-        return true;
-    }
-  }
-};
-
-}  // namespace detail
-
+// 内核自带只读→可变深拷贝（yyjson_doc_mut_copy / yyjson_mut_val_mut_copy），
+// 一次递归搬完整棵 arena，不重解析、也不走本库的节点逐个构造。
 inline value view::to_value() const {
-  if (!valid()) return value();
-  switch (type()) {
-    case kind::object: {
-      // 直接按顺序追加键值对，不走 operator[]：后者同名覆盖，会把重复键折成一个，
-      // 于是 d.to_value() 的成员数与 dump() 对不上（value::parse 本身是保留重复的）。
-      value o = value::empty_object();
-      o.v_.reserve(size() * 2);
-      for (auto kv : items()) {
-        o.v_.push_back(value(kv.first));
-        o.v_.push_back(kv.second.to_value());
-      }
-      o.ht_.clear();     // 索引表按新布局懒重建（obj_pos 发现为空就自己 rehash）
-      return o;
-    }
-    case kind::array: {
-      value a = value::empty_array();
-      for (auto el : elements()) a.push_back(el.to_value());
-      return a;
-    }
-    case kind::boolean: return value(as<bool>());
-    case kind::integer: return value(as<int64_t>());
-    case kind::uinteger: return value(as<uint64_t>());
-    case kind::real: return value(as<double>());
-    case kind::string: return value(sv());
-    default: return value();
+  if (!v_) return value();
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  if (!d) return value();
+  yyjson_mut_val* r = detail::mut_from_val(d, v_);
+  if (!r) {
+    yyjson_mut_doc_free(d);
+    return value();
   }
+  yyjson_mut_doc_set_root(d, r);
+  return value(d);
 }
 
 inline value doc::to_value() const { return root().to_value(); }
 
 inline bool value::parse_impl(std::string_view s, value& out, comments c) {
   // 与 doc 侧同一套入口：BOM 先跳过（内核默认拒绝 BOM），注释只在显式允许时放行。
-  // 解析交给内核（与 doc/view 同一个解析器、同样的数字与 UTF-8 规则），再一遍遍历
-  // 直接构 value —— 比"先建 view 句柄链、再 to_value()"少一层包装，实测快 1.3×–1.4×。
+  // 解析交给内核，再把只读树一次性拷成可变树（yyjson_doc_mut_copy：不重解析、
+  // 不经过 view 包装层、一次 arena 批量分配）。
   const char* p = s.data();
   size_t n = s.size();
   skip_bom(p, n);
   const yyjson_read_flag flg = c == comments::allow ? YYJSON_READ_ALLOW_COMMENTS : 0;
   yyjson_doc* d = yyjson_read_opts(const_cast<char*>(p), n, flg, nullptr, nullptr);
   if (!d) return false;
-  value tmp;
-  const bool ok = detail::value_builder::build(yyjson_doc_get_root(d), tmp, 0);
+  yyjson_mut_doc* m = yyjson_doc_mut_copy(d, nullptr);
   yyjson_doc_free(d);
-  if (!ok) return false;
-  out = std::move(tmp);
+  if (!m) return false;
+  out = value(m);   // 接管：旧内容随旧 doc 一起释放
   return true;
 }
-
 }  // namespace mjs
 
 #endif  // MINIJSON_H

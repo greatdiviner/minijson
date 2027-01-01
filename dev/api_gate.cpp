@@ -264,17 +264,17 @@ int main() {
   ck(!v.get("zz", ec) && ec == mjs::err::no_such_key, "value::get(key,ec) 缺键");
   const mjs::value nonobj;
   ck(!nonobj.get("x", ec) && ec == mjs::err::type_mismatch, "value::get(key,ec) 非对象");
-  ck(v.get_path("a.b", ec) && ec == mjs::err::ok && v.get_path("a.b", ec)->as<int64_t>() == 2, "value::get_path 命中");
-  ck(v.get_path("a.zz", ec) == nullptr && ec == mjs::err::no_such_key, "value::get_path 缺键");
-  ck(v.get_path("t[9]", ec) == nullptr && ec == mjs::err::no_such_index, "value::get_path 越界");
-  ck(v.get_path("n.x", ec) == nullptr && ec == mjs::err::type_mismatch, "value::get_path 撞标量");
-  ck(v.get_path("a..b", ec) == nullptr && ec == mjs::err::bad_path, "value::get_path 路径写错");
+  ck(v.get_path("a.b", ec) && ec == mjs::err::ok && v.get_path("a.b", ec).as<int64_t>() == 2, "value::get_path 命中");
+  ck(!v.get_path("a.zz", ec).valid() && ec == mjs::err::no_such_key, "value::get_path 缺键");
+  ck(!v.get_path("t[9]", ec).valid() && ec == mjs::err::no_such_index, "value::get_path 越界");
+  ck(!v.get_path("n.x", ec).valid() && ec == mjs::err::type_mismatch, "value::get_path 撞标量");
+  ck(!v.get_path("a..b", ec).valid() && ec == mjs::err::bad_path, "value::get_path 路径写错");
 
   // ---- 9. find / find_path 在 value 上也分开 --------------------------
-  ck(v.find("a.b") && v.find("a.b")->as<int64_t>() == 1, "value::find 键语义");
-  ck(v.find_path("a.b") && v.find_path("a.b")->as<int64_t>() == 2, "value::find_path 路径语义");
-  ck(v.find_path("a.zz") == nullptr, "value::find_path 死路给 nullptr");
-  ck(v.find("zz") == nullptr, "value::find 缺键给 nullptr");
+  ck(v.find("a.b").valid() && v.find("a.b").as<int64_t>() == 1, "value::find 键语义");
+  ck(v.find_path("a.b").valid() && v.find_path("a.b").as<int64_t>() == 2, "value::find_path 路径语义");
+  ck(!v.find_path("a.zz").valid(), "value::find_path 死路给 nullptr");
+  ck(!v.find("zz").valid(), "value::find 缺键给 nullptr");
 
   // ---- 10. 物化只有一条路：成员 to_value() ----------------------------
   ck(d.to_value() == v, "doc::to_value() 与 root().to_value() 同答案");
@@ -328,7 +328,7 @@ int main() {
     ck(td.dump() == tv.dump() && tv.dump() == tval.dump(), "三层 dump() 逐字节一致");
     ck(td.dump(2) == tval.dump(2), "三层 dump(indent) 逐字节一致");
     ck(td.size() == tval.size() && td.contains("k") == tval.contains("k"), "三层 size()/contains() 一致");
-    ck(td.find_path("k[1].z").as<int64_t>() == tval.find_path("k[1].z")->as<int64_t>(), "三层 find_path 同值");
+    ck(td.find_path("k[1].z").as<int64_t>() == tval.find_path("k[1].z").as<int64_t>(), "三层 find_path 同值");
     // 物化：三层同一个动词，结果可互换
     ck(td.to_value().dump() == tv.to_value().dump() && tv.to_value().dump() == tval.to_value().dump(),
        "三层 to_value() 结果一致（value 上返回自身）");
