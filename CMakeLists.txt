@@ -30,7 +30,7 @@ project(minijson
         VERSION ${MINIJSON_VERSION_MAJOR}.${MINIJSON_VERSION_MINOR}.${MINIJSON_VERSION_PATCH}
         DESCRIPTION "Single-header JSON: yyjson-speed parse and write, nlohmann-style API"
         HOMEPAGE_URL "https://github.com/greatdiviner/minijson"
-        LANGUAGES CXX)
+        LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(MINIJSON_IS_TOP_LEVEL ON)
@@ -39,7 +39,8 @@ else()
 endif()
 
 option(MINIJSON_BUILD_TESTS "构建门禁程序（view_gate / value_gate / api_gate）与基准程序" ${MINIJSON_IS_TOP_LEVEL})
-option(MINIJSON_USE_VENDORED_SIMDJSON "编译并链接仓库内附带的 simdjson；关闭时由调用方提供 simdjson" ON)
+option(MINIJSON_USE_VENDORED_YYJSON "编译并链接仓库内附带的 yyjson 内核；关闭时由调用方提供 yyjson 实现" ON)
+option(MINIJSON_USE_VENDORED_SIMDJSON "仅基准用：编译仓库内附带的 simdjson（对比列，不是库依赖）" ON)
 
 # ---------------------------------------------------------------------------
 #  唯一的公开头
@@ -53,9 +54,29 @@ target_include_directories(minijson INTERFACE
 target_compile_features(minijson INTERFACE cxx_std_17)
 
 # ---------------------------------------------------------------------------
-#  simdjson 实现：解析内核，必须被编译一次（头只声明）
+#  yyjson 内核：解析与写出的实现，必须被编译一次（头只声明）
 # ---------------------------------------------------------------------------
-if(MINIJSON_USE_VENDORED_SIMDJSON)
+if(MINIJSON_USE_VENDORED_YYJSON)
+  add_library(minijson_yyjson STATIC third_party/yyjson/yyjson.c)
+  add_library(minijson::yyjson ALIAS minijson_yyjson)
+  target_include_directories(minijson_yyjson
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson>
+           $<INSTALL_INTERFACE:include>)
+  set_target_properties(minijson_yyjson PROPERTIES
+    C_STANDARD 99
+    POSITION_INDEPENDENT_CODE ON)
+  if(MSVC)
+    target_compile_options(minijson_yyjson PRIVATE /W0)
+  else()
+    target_compile_options(minijson_yyjson PRIVATE -w)
+  endif()
+  target_link_libraries(minijson INTERFACE minijson_yyjson)
+endif()
+
+# ---------------------------------------------------------------------------
+#  simdjson 实现：只给基准的对比列用，不是库依赖
+# ---------------------------------------------------------------------------
+if(MINIJSON_BUILD_TESTS AND MINIJSON_USE_VENDORED_SIMDJSON)
   add_library(minijson_simdjson STATIC third_party/simdjson/simdjson.cpp)
   add_library(minijson::simdjson ALIAS minijson_simdjson)
   target_include_directories(minijson_simdjson
@@ -70,7 +91,6 @@ if(MINIJSON_USE_VENDORED_SIMDJSON)
   else()
     target_compile_options(minijson_simdjson PRIVATE -w)
   endif()
-  target_link_libraries(minijson INTERFACE minijson_simdjson)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -118,6 +138,9 @@ if(MINIJSON_BUILD_TESTS)
   # 基准必须和 dev/bench.sh 用同一套优化开关，否则 CMake 路径跑出来的数字不可比
   add_executable(mj_bench dev/bench.cpp)
   target_link_libraries(mj_bench PRIVATE minijson::minijson)
+  if(MINIJSON_USE_VENDORED_SIMDJSON)
+    target_link_libraries(mj_bench PRIVATE minijson_simdjson)
+  endif()
   if(MSVC)
     target_compile_options(mj_bench PRIVATE /O2)
   else()
@@ -143,8 +166,8 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 set(_mj_targets minijson)
-if(MINIJSON_USE_VENDORED_SIMDJSON)
-  list(APPEND _mj_targets minijson_simdjson)
+if(MINIJSON_USE_VENDORED_YYJSON)
+  list(APPEND _mj_targets minijson_yyjson)
 endif()
 
 install(TARGETS ${_mj_targets} EXPORT minijsonTargets
@@ -152,9 +175,9 @@ install(TARGETS ${_mj_targets} EXPORT minijsonTargets
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES minijson.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-if(MINIJSON_USE_VENDORED_SIMDJSON)
-  install(FILES third_party/simdjson/simdjson.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-  install(FILES third_party/simdjson/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/minijson)
+if(MINIJSON_USE_VENDORED_YYJSON)
+  install(FILES third_party/yyjson/yyjson.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES third_party/yyjson/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/minijson)
 endif()
 install(EXPORT minijsonTargets
         FILE minijsonTargets.cmake
