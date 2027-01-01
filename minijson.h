@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 3
+#define MINIJSON_VERSION_PATCH 4
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -32,6 +32,7 @@
   MINIJSON_DETAIL_STRINGIFY(MINIJSON_VERSION_MINOR) "."          \
   MINIJSON_DETAIL_STRINGIFY(MINIJSON_VERSION_PATCH)
 
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -52,6 +53,29 @@
 #endif
 
 #include "simdjson.h"
+
+// ---- 编译器适配：只在这里出现编译器名字，其余代码不认编译器 ----
+// MSVC 没有 __attribute__ / __builtin_ctz，这两处是它唯一编不过的原因。
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define MJ_NOINLINE __declspec(noinline)
+#define MJ_ALWAYS_INLINE __forceinline
+#else
+#define MJ_NOINLINE __attribute__((noinline))
+#define MJ_ALWAYS_INLINE inline __attribute__((always_inline))
+#endif
+
+namespace mjs {
+namespace detail {
+#if defined(_MSC_VER) && !defined(__clang__)
+inline unsigned ctz32(unsigned v) { unsigned long r = 0; _BitScanForward(&r, v); return static_cast<unsigned>(r); }
+inline unsigned ctz64(unsigned long long v) { unsigned long r = 0; _BitScanForward64(&r, v); return static_cast<unsigned>(r); }
+#else
+inline unsigned ctz32(unsigned v) { return static_cast<unsigned>(__builtin_ctz(v)); }
+inline unsigned ctz64(unsigned long long v) { return static_cast<unsigned>(__builtin_ctzll(v)); }
+#endif
+}  // namespace detail
+}  // namespace mjs
 
 namespace mjs {
 
@@ -112,7 +136,7 @@ struct spec_tab {
 };
 inline constexpr spec_tab k_spec{};
 
-__attribute__((noinline)) void dump_string(std::string& o, std::string_view s) {
+MJ_NOINLINE void dump_string(std::string& o, std::string_view s) {
   const char* p = s.data();
   const size_t len = s.size();
   o.push_back('"');
@@ -129,7 +153,7 @@ __attribute__((noinline)) void dump_string(std::string& o, std::string_view s) {
       const __m256i hit = _mm256_or_si256(low, _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')),
                                                            _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\'))));
       if (!_mm256_movemask_epi8(hit)) { j += 32; continue; }
-      j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm256_movemask_epi8(hit))));
+      j += static_cast<size_t>(detail::ctz32(static_cast<unsigned>(_mm256_movemask_epi8(hit))));
       goto found;
     }
 #endif
@@ -139,7 +163,7 @@ __attribute__((noinline)) void dump_string(std::string& o, std::string_view s) {
       const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_lim), _mm_setzero_si128());
       const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q), _mm_cmpeq_epi8(v, v_b)));
       if (!_mm_movemask_epi8(hit)) { j += 16; continue; }
-      j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm_movemask_epi8(hit))));
+      j += static_cast<size_t>(detail::ctz32(static_cast<unsigned>(_mm_movemask_epi8(hit))));
       goto found;
     }
 #endif
@@ -283,12 +307,7 @@ inline uint64_t swar_special(uint64_t v) {
        | swar_zero(v ^ 0x5C5C5C5C5C5C5C5Cull)      // '\\'
        | ((v - 0x2020202020202020ull) & ~v & 0x8080808080808080ull);   // < 0x20
 }
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((always_inline))
-#elif defined(__clang__)
-__attribute__((always_inline))
-#endif
-inline void put_escaped_byte(outbuf& o, unsigned char u) {
+MJ_ALWAYS_INLINE void put_escaped_byte(outbuf& o, unsigned char u) {
   switch (u) {
     case '"':  o.put("\\\"", 2); break;
     case '\\': o.put("\\\\", 2); break;
@@ -326,7 +345,7 @@ inline void put_string(outbuf& o, std::string_view s) {
       const __m256i hit = _mm256_or_si256(low, _mm256_or_si256(_mm256_cmpeq_epi8(v, v_q32),
                                                               _mm256_cmpeq_epi8(v, v_b32)));
       if (!_mm256_movemask_epi8(hit)) { j += 32; continue; }
-      j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm256_movemask_epi8(hit))));
+      j += static_cast<size_t>(detail::ctz32(static_cast<unsigned>(_mm256_movemask_epi8(hit))));
       goto esc;
     }
 #endif
@@ -337,7 +356,7 @@ inline void put_string(outbuf& o, std::string_view s) {
         const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl), _mm_setzero_si128());
         const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q), _mm_cmpeq_epi8(v, v_b)));
         if (!_mm_movemask_epi8(hit)) { j += 16; continue; }
-        j += static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(_mm_movemask_epi8(hit))));
+        j += static_cast<size_t>(detail::ctz32(static_cast<unsigned>(_mm_movemask_epi8(hit))));
         goto esc;
       }
     }
@@ -348,7 +367,7 @@ inline void put_string(outbuf& o, std::string_view s) {
       std::memcpy(&v, p + j, 8);
       const uint64_t hit = swar_special(v);
       if (!hit) { j += 8; continue; }
-      j += static_cast<size_t>(__builtin_ctzll(hit) >> 3);
+      j += static_cast<size_t>(detail::ctz64(hit) >> 3);
       goto esc;
     }
     while (j < len && !k_spec[static_cast<unsigned char>(p[j])]) ++j;
@@ -788,18 +807,18 @@ class doc {
   // 的存储里（实测 element 的 tape 指针指向 parser 所在栈帧），parser 一换地址，
   // 之前拿到的所有 element / view 立即悬垂（裸 simdjson 上同样 SEGV）。
   // 于是这里保留"搬缓冲"的零拷贝，代价是一次 parse —— 换来移动后的 doc 完全可用。
-  doc(doc&& o) noexcept : buf_(std::move(o.buf_)), no_esc_(o.no_esc_) {
+  doc(doc&& o) noexcept : buf_(std::move(o.buf_)), no_esc_(o.no_esc_.load(std::memory_order_relaxed)) {
     ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
     o.ok_ = false;
-    o.no_esc_ = -1;
+    o.no_esc_.store(-1, std::memory_order_relaxed);
   }
   doc& operator=(doc&& o) noexcept {
     if (this != &o) {
       buf_ = std::move(o.buf_);
-      no_esc_ = o.no_esc_;
+      no_esc_.store(o.no_esc_.load(std::memory_order_relaxed), std::memory_order_relaxed);
       ok_ = o.ok_ && parser_.parse(buf_).get(elem_) == simdjson::SUCCESS;
       o.ok_ = false;
-      o.no_esc_ = -1;
+      o.no_esc_.store(-1, std::memory_order_relaxed);
     }
     return *this;
   }
@@ -902,16 +921,24 @@ class doc {
   // 整篇源码里有没有反斜杠 —— 只在第一次 dump 时扫一遍，之后复用结果。
   // 没有反斜杠就意味着没有任何串需要转义（JSON 里引号和控制字符都必须靠反斜杠出现），
   // 于是所有字符串都可以整段搬运，省掉逐串转义扫描（串密集场景约占 dump 时间的一半）。
+  // 用原子缓存，而不是普通 mutable 字节：dump() 是 const，但两个线程同时 dump
+  // 同一个 doc 时都会写这条缓存 —— 普通字节在 TSan 下就是 data race（已实测复现）。
+  // 读侧一次 acquire load、写侧一次 release store，且只在首次 dump 时算一遍，
+  // 对每篇文档只发生一次，不在每节点热路径上，实测性能不变。
   bool no_esc() const {
-    if (no_esc_ < 0) no_esc_ = std::memchr(buf_.data(), '\\', buf_.size()) ? 0 : 1;
-    return no_esc_ != 0;
+    signed char c = no_esc_.load(std::memory_order_acquire);
+    if (c < 0) {
+      c = std::memchr(buf_.data(), '\\', buf_.size()) ? 0 : 1;
+      no_esc_.store(c, std::memory_order_release);
+    }
+    return c != 0;
   }
 
   simdjson::padded_string buf_;   // 必须与 elem_ 同生共死
   simdjson::dom::parser parser_;
   simdjson::dom::element elem_{};
   bool ok_ = false;
-  mutable signed char no_esc_ = -1;   // -1 未判定 / 0 有转义 / 1 无转义
+  mutable std::atomic<signed char> no_esc_{-1};   // -1 未判定 / 0 有转义 / 1 无转义（原子：并发 dump 安全）
 };
 
 namespace detail {

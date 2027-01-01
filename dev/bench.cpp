@@ -1,4 +1,4 @@
-// 三方对比基准：minijson（view 只读层 / value 可写层）/ simdjson / nlohmann
+// 六方对比基准：minijson（view 只读层 / value 可写层）/ simdjson / nlohmann / yyjson / RapidJSON
 //
 // 四个维度，全部在同一进程、同一 TU、同一语料上跑：
 //   parse        纯解析
@@ -16,6 +16,21 @@
 #define MJ_HAVE_NLOHMANN 1
 #else
 #define MJ_HAVE_NLOHMANN 0
+#endif
+#if __has_include(<yyjson.h>)
+#include <yyjson.h>
+#define MJ_HAVE_YYJSON 1
+#else
+#define MJ_HAVE_YYJSON 0
+#endif
+#if __has_include(<rapidjson/document.h>)
+#include <rapidjson/document.h>
+#include <rapidjson/prettywriter.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+#define MJ_HAVE_RAPIDJSON 1
+#else
+#define MJ_HAVE_RAPIDJSON 0
 #endif
 
 #include <charconv>
@@ -155,6 +170,52 @@ static void scan_nl(const njson& j, acc& a) {
   }
   if (j.is_object()) {
     for (auto it = j.begin(); it != j.end(); ++it) scan_nl(it.value(), a);
+  }
+}
+#endif
+
+#if MJ_HAVE_YYJSON
+static void scan_yy(yyjson_val* v, acc& a) {
+  if (!v) return;
+  switch (yyjson_get_type(v)) {
+    case YYJSON_TYPE_NUM:
+      switch (yyjson_get_subtype(v)) {
+        case YYJSON_SUBTYPE_UINT: a.i += static_cast<long long>(yyjson_get_uint(v)); return;
+        case YYJSON_SUBTYPE_SINT: a.i += yyjson_get_sint(v); return;
+        case YYJSON_SUBTYPE_REAL: a.d += yyjson_get_real(v); return;
+        default: return;
+      }
+    case YYJSON_TYPE_STR: a.s += yyjson_get_len(v); return;
+    case YYJSON_TYPE_ARR: {
+      size_t idx, max;
+      yyjson_val* x;
+      yyjson_arr_foreach(v, idx, max, x) scan_yy(x, a);
+      return;
+    }
+    case YYJSON_TYPE_OBJ: {
+      size_t idx, max;
+      yyjson_val *k, *x;
+      yyjson_obj_foreach(v, idx, max, k, x) scan_yy(x, a);
+      return;
+    }
+    default: return;
+  }
+}
+#endif
+
+#if MJ_HAVE_RAPIDJSON
+static void scan_rj(const rapidjson::Value& v, acc& a) {
+  if (v.IsString()) { a.s += v.GetStringLength(); return; }
+  if (v.IsUint64()) { a.i += static_cast<long long>(v.GetUint64()); return; }
+  if (v.IsInt64()) { a.i += v.GetInt64(); return; }
+  if (v.IsDouble()) { a.d += v.GetDouble(); return; }
+  if (v.IsArray()) {
+    const auto& ar = v.GetArray();
+    for (rapidjson::SizeType i = 0; i < ar.Size(); i++) scan_rj(ar[i], a);
+    return;
+  }
+  if (v.IsObject()) {
+    for (auto it = v.MemberBegin(); it != v.MemberEnd(); ++it) scan_rj(it->value, a);
   }
 }
 #endif
@@ -299,7 +360,18 @@ int main(int argc, char** argv) {
 #else
   printf("nlohmann (absent)");
 #endif
-  printf("  |  simdjson %s  |  minijson %s\n", SIMDJSON_VERSION, MINIJSON_VERSION_STRING);
+  printf("  |  simdjson %s  |  minijson %s", SIMDJSON_VERSION, MINIJSON_VERSION_STRING);
+#if MJ_HAVE_YYJSON
+  printf("  |  yyjson %s", YYJSON_VERSION_STRING);
+#else
+  printf("  |  yyjson (absent)");
+#endif
+#if MJ_HAVE_RAPIDJSON
+  printf("  |  rapidjson %d.%d.%d\n", RAPIDJSON_MAJOR_VERSION, RAPIDJSON_MINOR_VERSION,
+         RAPIDJSON_PATCH_VERSION);
+#else
+  printf("  |  rapidjson (absent)\n");
+#endif
 
   for (int ai = 2; ai < argc; ai++) {
     const std::string s = slurp(argv[ai]);
@@ -326,6 +398,21 @@ int main(int argc, char** argv) {
     t_nl_p = best(N, [&] {
       auto j = njson::parse(s);
       g_sink += j.is_array() ? 1 : 0;
+    });
+#endif
+    double t_yy_p = 0, t_rj_p = 0;
+#if MJ_HAVE_YYJSON
+    t_yy_p = best(N, [&] {
+      yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
+      g_sink += yd ? 1 : 0;
+      yyjson_doc_free(yd);
+    });
+#endif
+#if MJ_HAVE_RAPIDJSON
+    t_rj_p = best(N, [&] {
+      rapidjson::Document rd;
+      rd.Parse(s.data(), s.size());
+      g_sink += rd.IsObject() || rd.IsArray() ? 1 : 0;
     });
 #endif
 
@@ -362,6 +449,26 @@ int main(int argc, char** argv) {
       g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
     });
 #endif
+    double t_yy_n = 0, t_rj_n = 0;
+#if MJ_HAVE_YYJSON
+    t_yy_n = best(N, [&] {
+      yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
+      if (!yd) return;
+      acc a;
+      scan_yy(yyjson_doc_get_root(yd), a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+      yyjson_doc_free(yd);
+    });
+#endif
+#if MJ_HAVE_RAPIDJSON
+    t_rj_n = best(N, [&] {
+      rapidjson::Document rd;
+      rd.Parse(s.data(), s.size());
+      acc a;
+      scan_rj(rd, a);
+      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+    });
+#endif
 
     // ---------------- 序列化（解析在计时外）----------------
     const auto d = mjs::doc::parse(s);
@@ -392,6 +499,39 @@ int main(int argc, char** argv) {
     t_nl_c = best(N, [&] { auto o = nj.dump(); g_sink += (long long)o.size(); });
     t_nl_i = best(N, [&] { auto o = nj.dump(2); g_sink += (long long)o.size(); });
 #endif
+    double t_yy_c = 0, t_yy_i = 0, t_rj_c = 0, t_rj_i = 0;
+#if MJ_HAVE_YYJSON
+    yyjson_doc* ydc = yyjson_read(s.data(), s.size(), 0);
+    t_yy_c = best(N, [&] {
+      size_t len = 0;
+      char* o = yyjson_write(ydc, YYJSON_WRITE_NOFLAG, &len);
+      g_sink += (long long)len;
+      free(o);
+    });
+    t_yy_i = best(N, [&] {
+      size_t len = 0;
+      char* o = yyjson_write(ydc, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
+      g_sink += (long long)len;
+      free(o);
+    });
+#endif
+#if MJ_HAVE_RAPIDJSON
+    rapidjson::Document rdc;
+    rdc.Parse(s.data(), s.size());
+    t_rj_c = best(N, [&] {
+      rapidjson::StringBuffer sb;
+      rapidjson::Writer<rapidjson::StringBuffer> w(sb);
+      rdc.Accept(w);
+      g_sink += (long long)sb.GetSize();
+    });
+    t_rj_i = best(N, [&] {
+      rapidjson::StringBuffer sb;
+      rapidjson::PrettyWriter<rapidjson::StringBuffer> w(sb);
+      w.SetIndent(' ', 2);
+      rdc.Accept(w);
+      g_sink += (long long)sb.GetSize();
+    });
+#endif
 
     // ---------------- 输出一致性 ----------------
     const std::string oc = d.dump();
@@ -405,20 +545,56 @@ int main(int argc, char** argv) {
       if (!simdjson::minify(s.data(), s.size(), out.data(), n)) mc.assign(out.data(), n);
     }
 
+    std::string yyc, yyi, rjc, rji;
+#if MJ_HAVE_YYJSON
+    if (ydc) {
+      size_t len = 0;
+      char* o = yyjson_write(ydc, YYJSON_WRITE_NOFLAG, &len);
+      yyc.assign(o, len);
+      free(o);
+      o = yyjson_write(ydc, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
+      yyi.assign(o, len);
+      free(o);
+    }
+#endif
+#if MJ_HAVE_RAPIDJSON
+    if (!rdc.HasParseError()) {
+      rapidjson::StringBuffer sb;
+      rapidjson::Writer<rapidjson::StringBuffer> w(sb);
+      rdc.Accept(w);
+      rjc.assign(sb.GetString(), sb.GetSize());
+      rapidjson::StringBuffer sb2;
+      rapidjson::PrettyWriter<rapidjson::StringBuffer> w2(sb2);
+      w2.SetIndent(' ', 2);
+      rdc.Accept(w2);
+      rji.assign(sb2.GetString(), sb2.GetSize());
+    }
+#endif
+    auto sem = [](const std::string& x, const std::string& ref) -> const char* {
+      if (x.empty()) return "-";
+      return mjs::doc::parse(x).dump() == ref ? "yes" : "NO";
+    };
+
     printf("\n== %s  %.2f MB ==\n", argv[ai], mb);
-    printf("%-12s %9s %9s %9s %9s   %8s %8s\n", "ms", "view", "value", "simdjson", "nlohmann", "view/sj", "view/nl");
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse", t_v_p, t_val_p, t_sj_p, t_nl_p,
-           100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "parse+scan", t_v_n, t_val_n, t_sj_n, t_nl_n,
-           100.0 * (t_v_n / t_sj_n - 1), t_nl_n / t_v_n);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser compact", t_v_c, t_val_c, t_raw_c, t_nl_c,
-           100.0 * (t_v_c / t_raw_c - 1), t_nl_c / t_v_c);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx\n", "ser indent2", t_v_i, t_val_i, t_raw_i, t_nl_i,
-           100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i);
-    printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f\n",
-           t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p);
-    printf("  identical  compact %s  indent2 %s  minify==view %s\n",
-           oc == rc ? "yes" : "NO", oi == ri ? "yes" : "NO", mc == oc ? "yes" : "NO");
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %8s %8s %8s\n", "ms", "view", "value", "simdjson",
+           "nlohmann", "yyjson", "rapidjson", "v/sj", "v/nl", "v/yy");
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "parse",
+           t_v_p, t_val_p, t_sj_p, t_nl_p, t_yy_p, t_rj_p,
+           100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p, t_yy_p / t_v_p);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "parse+scan",
+           t_v_n, t_val_n, t_sj_n, t_nl_n, t_yy_n, t_rj_n,
+           100.0 * (t_v_n / t_sj_n - 1), t_nl_n / t_v_n, t_yy_n / t_v_n);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "ser compact",
+           t_v_c, t_val_c, t_raw_c, t_nl_c, t_yy_c, t_rj_c,
+           100.0 * (t_v_c / t_raw_c - 1), t_nl_c / t_v_c, t_yy_c / t_v_c);
+    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "ser indent2",
+           t_v_i, t_val_i, t_raw_i, t_nl_i, t_yy_i, t_rj_i,
+           100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i, t_yy_i / t_v_i);
+    printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f  yyjson %.2f  rapidjson %.2f\n",
+           t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p, t_yy_p ? mb / t_yy_p : 0, t_rj_p ? mb / t_rj_p : 0);
+    printf("  identical  compact %s  indent2 %s  minify==view %s   semantic yyjson %s  rapidjson %s\n",
+           oc == rc ? "yes" : "NO", oi == ri ? "yes" : "NO", mc == oc ? "yes" : "NO",
+           sem(yyc, oc), sem(rjc, oc));
   }
   printf("\n(sink=%lld)\n", g_sink);
   return 0;

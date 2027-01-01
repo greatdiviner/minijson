@@ -4,7 +4,11 @@ set -u
 R="$(cd "$(dirname "$0")/.." && pwd)"
 SIMD="$R/third_party/simdjson"
 CXX="${CXX:-g++}"
-COMMON="-std=c++23 -march=native -I$R -I$SIMD -Wno-unused-result"
+# 架构相关优化开关：x86 用 -march=native，arm64 用 -mcpu=native（clang/gcc 都不接受前者的 arm 形式）
+ARCH="$(uname -m)"
+if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then NATIVE="-mcpu=native"; else NATIVE="-march=native"; fi
+JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+COMMON="-std=c++20 $NATIVE -I$R -I$SIMD -Wno-unused-result"
 OUT="${TMPDIR:-/tmp}/mjgate"
 mkdir -p "$OUT"
 fail=0
@@ -68,7 +72,7 @@ if cmake -S "$R" -B "$cm" -DMINIJSON_BUILD_TESTS=ON > "$OUT/cmake.log" 2>&1; the
   ver_cm=$(sed -n 's/^set(PACKAGE_VERSION "\(.*\)")$/\1/p' "$cm/minijsonConfigVersion.cmake" | head -1)
   if [ "$ver_cm" = "$ver_hdr" ] && [ -n "$ver_hdr" ]; then ok; else bad; echo "    头 $ver_hdr ≠ CMake $ver_cm"; fi
   if [ "${MJ_GATE_CMAKE:-0}" = "1" ]; then
-    cmake --build "$cm" -j "$(nproc)" > "$OUT/cmakebuild.log" 2>&1 && ( cd "$cm" && ctest --output-on-failure > "$OUT/ctest.log" 2>&1 )
+    cmake --build "$cm" -j "$JOBS" > "$OUT/cmakebuild.log" 2>&1 && ( cd "$cm" && ctest --output-on-failure > "$OUT/ctest.log" 2>&1 )
     step "9b CMake 全量构建 + ctest"
     if [ $? -eq 0 ]; then ok; else bad; tail -15 "$OUT/ctest.log" "$OUT/cmakebuild.log" 2>/dev/null; fi
   fi
@@ -85,6 +89,11 @@ nl_inc=""
 [ -n "${NLOHMANN_INC:-}" ] && nl_inc="-I$NLOHMANN_INC"
 if $CXX $COMMON -O2 $nl_inc -o "$OUT/conformance" "$R/dev/conformance.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/cf.log" &&
    ( cd "$R" && "$OUT/conformance" > "$OUT/cf.out" 2>&1 ); then ok; else bad; tail -20 "$OUT/cf.out" 2>/dev/null; sed -n '1,10p' "$OUT/cf.log"; fi
+
+# 11. 并发契约：同一个 doc 跨线程并发 dump 不得有 data race（TSan），且结果与单线程一致
+step "11 并发契约（TSan）"
+if $CXX $COMMON -O1 -g -fno-omit-frame-pointer -fsanitize=thread -o "$OUT/tsan" "$R/dev/tsan.cpp" "$SIMD/simdjson.cpp" 2> "$OUT/tsanbuild.log" &&
+   ( TSAN_OPTIONS=halt_on_error=1 "$OUT/tsan" > "$OUT/tsan.out" 2>&1 ); then ok; else bad; tail -15 "$OUT/tsan.out" 2>/dev/null; sed -n '1,8p' "$OUT/tsanbuild.log"; fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi

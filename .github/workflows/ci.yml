@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / ${{ matrix.cxx }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    cc: gcc,   cxx: g++ }
+          - { os: ubuntu-latest,    cc: clang, cxx: clang++ }
+          - { os: ubuntu-24.04-arm, cc: gcc,   cxx: g++ }
+          - { os: macos-latest,     cc: clang, cxx: clang++ }
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DMINIJSON_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel 2
+
+      - name: ctest
+        run: cd build && ctest --output-on-failure
+
+      # 与本地同一套 11 项门禁：自包含、零告警、-fno-exceptions、两层黄金对拍、
+      # 单头检查、命名契约、CMake 版本单一来源、conformance、TSan 并发契约
+      - name: Gates
+        run: bash dev/gate.sh
+
+  sanitizers:
+    name: asan + ubsan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Corpora
+        run: python3 dev/gen_data.py > /dev/null
+      - name: Build and run
+        run: |
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined \
+              -I. -Ithird_party/simdjson -Wno-unused-result \
+              dev/conformance.cpp third_party/simdjson/simdjson.cpp -o conf_san
+          ASAN_OPTIONS=detect_leaks=1 ./conf_san
+
+  msvc:
+    name: windows / msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DMINIJSON_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
