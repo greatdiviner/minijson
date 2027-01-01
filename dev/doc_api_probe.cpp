@@ -6,6 +6,14 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+// MJS_FIELDS 生成的是一个成员模板，所以带它的类型必须在命名空间作用域（局部类不许有成员模板）
+struct Person {
+  std::string name;
+  int age = 0;
+  MJS_FIELDS(name, age)
+};
+
 int main() {
   std::string s = R"({"a":{"b":"x"},"k":7,"arr":[1,2]})";
   std::string body = s;
@@ -107,5 +115,61 @@ int main() {
   std::ostringstream os;
   d.dump_to(os); root.dump_to(os); val.dump_to(os); fp.dump_to(os);
   d.dump_to(os, 2);
+
+  // ---- README §写 的整段代码（逐行真编）----
+  mjs::value v2;                                    // owns one mutable document
+  v2["id"] = 42;                                     // overwrite in place
+  v2["tags"].push_back("fast");                      // scalar overload
+  mjs::value_ref item = v2["items"].emplace_back();  // append one empty node
+  item["sku"] = "SKU-001";
+  v2.add("created_at", "2027-01-01");                 // O(1) append
+  v2["items"][0]["qty"] = 2;
+  v2.merge_patch(v2);                                 // RFC 7396
+  for (auto& kv : v2.items()) kv.second = nullptr;    // iterate by reference
+  Person p2{"alice", 31};
+  v2["user"] = p2;
+  Person back2 = v2["user"].as<Person>();
+  std::string dumped2 = v2.dump();
+  (void)item; (void)back2; (void)dumped2;
+
+  // ---- README 写动词整表 ----
+  mjs::value w2;
+  w2["k"] = 1;                 // operator[] = x
+  w2[0] = 1.5;                 // operator[](i) = x
+  w2.push_back(1);             // push_back
+  w2.push_back(std::string("s"));
+  mjs::value_ref slot = w2.emplace_back();
+  slot = nullptr;
+  w2.add("k2", 2);             // add
+  w2.insert(0, 3);             // insert
+  w2.erase(size_t(0));         // erase(i)
+  w2.erase("k2");              // erase(key)
+  w2.clear();                  // clear
+  w2.update(w2);               // update
+  w2.merge_patch(w2);          // merge_patch
+  w2["inner"] = std::vector<int>{1, 2};
+  w2["inner2"] = std::map<std::string, int>{{"a", 1}};
+  (void)w2.as<std::vector<int>>();
+  (void)w2.as<std::map<std::string, int>>();
+  (void)w2.dump_view();
+  std::string s2;
+  w2.dump_to(s2);
+  char buf2[64];
+  (void)w2.dump_to(buf2, sizeof buf2);
+  (void)w2.dump_to(buf2, sizeof buf2, 2);
+
+  // ---- 带错误位置与流解析（README §生产就绪 提到 bad_pos）----
+  mjs::err ec2{};
+  size_t bad2 = 0;
+  (void)mjs::doc::parse(std::string_view(s), ec2, bad2);
+  (void)mjs::value::parse(std::string_view(s), ec2, bad2);
+  std::istringstream is2(s);
+  (void)mjs::doc::parse(is2);
+  (void)mjs::value::parse(is2);
+  // ---- 路径四种写法 ----
+  (void)d.find_path("a.b[2].c");
+  (void)d.find_path("$.a.b[0].c");
+  (void)d.find_path("$['a b'][0]");
+  (void)d.find_path("$['$x'].y");
   return 0;
 }

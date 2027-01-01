@@ -154,6 +154,15 @@ if $CXX $COMMON -O2 -o "$OUT/matrix" "$R/dev/matrix.cpp" "$OUT/yyjson.o" 2> "$OU
    ( cd "$R" && "$OUT/matrix" > "$OUT/mx.out" 2>&1 ); then ok; else
   bad; tail -8 "$OUT/mx.out" 2>/dev/null; tail -6 "$OUT/mxbuild.log"; fi
 
+# 18. 写口行为：就地赋值（地址不变、类型可换）、push_back 全类型、emplace_back、
+#     add/insert/erase/clear、RFC 7396 merge_patch 全表、MJS_FIELDS 结构体映射、
+#     dump_view 四层一致与自定义 sink、流解析与 bad_pos、引用遍历、路径四种写法。
+#     api_gate 管"名字该不该有"，这一项管"有的东西行为对不对"。
+step "18 write_api（写口行为）"
+if $CXX $COMMON -O2 -o "$OUT/write_api" "$R/dev/write_api_test.cpp" "$OUT/yyjson.o" 2> "$OUT/wa.log" &&
+   ( cd "$R" && "$OUT/write_api" > "$OUT/wa.out" 2>&1 ); then ok; else
+  bad; tail -20 "$OUT/wa.out" 2>/dev/null; sed -n '1,10p' "$OUT/wa.log"; fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"

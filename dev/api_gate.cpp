@@ -53,11 +53,21 @@ MJS_HAS(has_str, std::declval<const T&>().str());
 MJS_HAS(has_file_sink, std::declval<const T&>().dump_to(static_cast<std::FILE*>(nullptr)));
 MJS_HAS(has_string_sink, std::declval<const T&>().dump_to(std::declval<std::string&>()));
 MJS_HAS(has_ostream_sink, std::declval<const T&>().dump_to(std::declval<std::ostream&>()));
+// 零分配出口：四层都必须能从同一个 verb 写进调用方缓冲（返回值是字节数）
+MJS_HAS(has_cbuf_sink, std::declval<const T&>().dump_to(std::declval<char*>(), std::declval<size_t>()));
+MJS_HAS(has_cbuf_sink_i, std::declval<const T&>().dump_to(std::declval<char*>(), std::declval<size_t>(), 2));
+MJS_HAS(has_dump_view_i, std::declval<const T&>().dump_view(2));
 MJS_HAS(has_emplace_back, std::declval<T&>().emplace_back(1));
 MJS_HAS(has_shl, std::declval<std::ostream&>() << std::declval<const T&>());
 MJS_HAS(has_shr, std::declval<std::istream&>() >> std::declval<T&>());
 MJS_HAS(has_key_index, std::declval<const T&>().key(size_t(0)));
 MJS_HAS(has_clear, std::declval<T&>().clear());
+MJS_HAS(has_emplace_back0, std::declval<T&>().emplace_back());
+MJS_HAS(has_add, std::declval<T&>().add(std::declval<std::string_view>(), 1));
+MJS_HAS(has_insert, std::declval<T&>().insert(size_t(0), 1));
+MJS_HAS(has_erase_index, std::declval<T&>().erase(size_t(0)));
+MJS_HAS(has_merge_patch, std::declval<T&>().merge_patch(std::declval<T>()));
+MJS_HAS(has_dump_view, std::declval<const T&>().dump_view());
 MJS_HAS(has_to_value, std::declval<const T&>().to_value());
 MJS_HAS(has_raw_member, std::declval<const T&>().raw());
 MJS_HAS(has_ok_member, std::declval<const T&>().ok());
@@ -131,11 +141,25 @@ static_assert(!has_str<mjs::view>::value && !has_str<mjs::doc>::value && !has_st
 static_assert(!has_file_sink<mjs::view>::value && !has_file_sink<mjs::doc>::value && !has_file_sink<mjs::value>::value, "FILE* sink 已删");
 static_assert(has_string_sink<mjs::view>::value && has_string_sink<mjs::doc>::value && has_string_sink<mjs::value>::value, "string sink 三个类型都要有");
 static_assert(has_ostream_sink<mjs::view>::value && has_ostream_sink<mjs::doc>::value && has_ostream_sink<mjs::value>::value, "ostream sink 三个类型都要有");
+static_assert(has_cbuf_sink<mjs::view>::value && has_cbuf_sink<mjs::doc>::value &&
+              has_cbuf_sink<mjs::value>::value && has_cbuf_sink<mjs::value_ref>::value,
+              "四层都要有 dump_to(char*, cap)：这是 0 分配的出口，少一层用户就得先 dump 成 string");
+static_assert(has_cbuf_sink_i<mjs::view>::value && has_cbuf_sink_i<mjs::doc>::value &&
+              has_cbuf_sink_i<mjs::value>::value && has_cbuf_sink_i<mjs::value_ref>::value,
+              "四层的 dump_to(char*, cap, indent) 都要在");
+static_assert(has_dump_view_i<mjs::view>::value && has_dump_view_i<mjs::doc>::value &&
+              has_dump_view_i<mjs::value>::value && has_dump_view_i<mjs::value_ref>::value,
+              "四层都要有 dump_view(indent)");
 static_assert(!has_shl<mjs::value>::value && !has_shl<mjs::view>::value, "value/view 不该有 operator<<（dump_to(os) 已是唯一出路）");
 static_assert(!has_shr<mjs::value>::value, "value 不该有 operator>>（reload 已是唯一入口）");
 // 解析入口在 doc 与 value 上完全对称：造新值 parse，覆盖自身 reload；不带 out 形参
 static_assert(!has_parse_into<mjs::value>::value, "value::parse_into 已并入 reload");
-static_assert(!has_emplace_back<mjs::value>::value, "value::emplace_back 已并入 push_back");
+// 往数组里"加一个"是两个意图：push_back(x) 追加一个已有的值；emplace_back() 先长一个空位、
+// 把句柄交出来就地填。两个都要——只有前者时，建数组元素必须先造一份完整 value 再深拷
+// （实测 18.6×）。带值调 emplace_back(x) 仍是第二拼写，保持不存在。
+static_assert(!has_emplace_back<mjs::value>::value, "emplace_back(x) 不存在，值走 push_back");
+static_assert(has_emplace_back0<mjs::value>::value && has_emplace_back0<mjs::value_ref>::value,
+              "value/value_ref 都要有 emplace_back()");
 // 物化只有一个入口，而且是成员：调用方手上只有句柄，成员能被补全提示看到。
 // 三个类型同名词：view/doc 是"借 -> 造"，value 是"自身"，于是泛型代码三层通吃。
 static_assert(has_to_value<mjs::view>::value && has_to_value<mjs::doc>::value &&
@@ -144,7 +168,21 @@ static_assert(std::is_same_v<decltype(std::declval<const mjs::value&>().to_value
               "value::to_value() 必须返回自身引用（零成本），不能是拷贝");
 // key(i) 没有配对的"按下标取值"，是半个 API；clear() 在三种 kind 上是三种意思 —— 都删
 static_assert(!has_key_index<mjs::value>::value, "value::key(i) 已删");
-static_assert(!has_clear<mjs::value>::value, "value::clear() 已删");
+// clear() 只有一个意思：把本节点承载的容器内容清空（数组 / 对象），标量不动。
+static_assert(has_clear<mjs::value>::value && has_clear<mjs::value_ref>::value,
+              "value/value_ref 都要有 clear()");
+// 写口动词表：append(push_back / emplace_back)、insert(index, x)、add(key, x)（O(1) 追加不查重）、
+// erase(key) / erase(index)、clear、merge_patch（RFC 7396）、update（成员并入）—— 一个意图一种拼写
+static_assert(has_add<mjs::value>::value && has_add<mjs::value_ref>::value, "add(key, x) 两个写类型都要有");
+static_assert(has_insert<mjs::value>::value && has_insert<mjs::value_ref>::value, "insert(index, x) 要有");
+static_assert(has_erase_index<mjs::value>::value && has_erase_index<mjs::value_ref>::value, "erase(index) 要有");
+static_assert(has_merge_patch<mjs::value>::value && has_merge_patch<mjs::value_ref>::value,
+              "merge_patch 要有：REST 的 PATCH 语义不能靠用户自己写递归");
+// dump 有四个出口、语义各不同：dump() 造一份、dump_to(string&) 复用容量、dump_to(char*,cap) 零分配、
+// dump_view() 零拷贝。四层（view/doc/value/value_ref）都要有 dump_view。
+static_assert(has_dump_view<mjs::view>::value && has_dump_view<mjs::doc>::value &&
+              has_dump_view<mjs::value>::value && has_dump_view<mjs::value_ref>::value,
+              "dump_view 四层都要有");
 // path 的公开面只剩构造 + valid()/operator bool
 static_assert(!has_path_size<mjs::path>::value, "path::size() 已删");
 static_assert(!has_path_empty<mjs::path>::value, "path::empty() 已删");
