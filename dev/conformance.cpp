@@ -1289,6 +1289,25 @@ int main(int argc, char** argv) {
   }
 
   // =========================================================================
+  // ---- 随机 double：最短表示必须位级往返（整值、超大整值、-0.0 都在里面）----
+  {
+    std::mt19937_64 g(20270101u);
+    long long bad = 0, n = 0;
+    for (int i = 0; i < 3000; ++i) {
+      const std::uint64_t bits = g();
+      double x;
+      std::memcpy(&x, &bits, 8);
+      if (!std::isfinite(x)) continue;
+      ++n;
+      const std::string s = mjs::value(x).dump();
+      const mjs::value back = mjs::value::parse(s);
+      const double got = back.is_double() ? back.as<double>() : 0.0;
+      if (!back.is_double() || std::memcmp(&got, &x, 8) != 0) ++bad;
+    }
+    CHECK(n > 2500);
+    CHECK(bad == 0);
+  }
+
   section("R value 修改与 as<T> 全类型：跨类型取值、默认值、容器转换、合并");
   // =========================================================================
   {

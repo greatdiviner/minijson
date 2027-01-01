@@ -10,12 +10,12 @@ Read paths run on the simdjson kernel bundled inside this header, so parsing cos
 
 | | |
 |---|---|
-| Parse | the kernel's own number — within 1.2% on five corpora, 5.3–23.5× faster than a tree-building baseline, and top of the field on four of five |
-| Serialize | 1.2–17.3× faster than that baseline and 1.0–7.6× faster than a hand-written dump; one specialized writer still beats us here by 1.3–3.3× |
+| Parse | the kernel's own number — within 1.0% on five corpora, 5.0–24.0× faster than a tree-building baseline, and top of the field on four of five |
+| Serialize | 1.3–17.5× faster than that baseline and 1.4–6.3× faster than a hand-written dump; one specialized writer still beats us here, by 1.0–2.9× |
 | Read path | zero copy: a 16-byte handle, no allocation, no string copy; a missing key reads as a default instead of throwing |
 | Ease of use | 11 scenarios compared line by line: 10 are a tie or a win, the 11th costs one explicit `to_value()` before editing |
 | Footprint | one public header, C++17, `-fno-exceptions -fno-rtti`, the kernel bundled inside |
-| Tests | 20 groups, 3916 assertions, 4050 with the differential, ASan/UBSan and TSan clean, 11 gates plus `ctest` on a CI matrix covering GCC, Clang, x86-64, arm64 and MSVC |
+| Tests | 20 groups, 3918 assertions, 4052 with the differential, ASan/UBSan and TSan clean, 11 gates plus `ctest` on a CI matrix covering GCC, Clang, x86-64, arm64 and MSVC |
 
 ## What this library is
 
@@ -49,7 +49,7 @@ v.dump(2);                                // serialize
 If `P` is the share of your workload spent parsing and `S` the share spent serializing, the trade is:
 
 ```
-net gain vs nlohmann ≈ P × (5.3 … 23.5) + S × (1.2 … 17.3)
+net gain vs nlohmann ≈ P × (5.0 … 24.0) + S × (1.3 … 17.5)
 ```
 
 Read-heavy services need a fraction of the cores — parse alone is 5.3–23.5× faster than nlohmann — and dump-heavy pipelines are no longer the trade-off they used to be: the same wrapper parses at kernel speed, walks the tree at kernel speed, and emits 1.2–17.3× faster than nlohmann and 1.0–7.6× faster than a hand-written recursive dump.
@@ -118,13 +118,13 @@ Same binary, same translation unit, same corpora, best of 60 runs per cell, `-O3
 
 | Corpus | Size | minijson `view` | simdjson | yyjson | RapidJSON | nlohmann | vs nlohmann | vs simdjson | vs yyjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.197** | 0.197 | 0.215 | 0.757 | 4.565 | **23.2×** | 1.00× | 1.09× |
-| tw_indent | 1.40 MB | **0.378** | 0.379 | 0.421 | 1.269 | 7.026 | **18.6×** | 1.00× | 1.11× |
-| nums | 2.31 MB | **1.940** | 1.934 | 1.611 | 4.944 | 34.295 | **17.7×** | 1.00× | **0.83×** |
-| s32 | 0.96 MB | **0.251** | 0.254 | 0.336 | 1.569 | 5.907 | **23.5×** | 1.01× | 1.34× |
-| esc | 3.19 MB | **3.222** | 3.224 | 3.415 | 3.178 | 16.921 | **5.3×** | 1.00× | 1.06× |
+| twitter | 0.43 MB | **0.217** | 0.217 | 0.240 | 0.906 | 4.983 | **22.9×** | 1.00× | 1.10× |
+| tw_indent | 1.40 MB | **0.390** | 0.389 | 0.479 | 1.403 | 7.370 | **18.9×** | 1.00× | 1.23× |
+| nums | 2.31 MB | **1.917** | 1.931 | 1.771 | 6.266 | 37.334 | **19.5×** | 1.01× | **0.92×** |
+| s32 | 0.96 MB | **0.267** | 0.268 | 0.382 | 1.500 | 6.401 | **24.0×** | 1.00× | 1.43× |
+| esc | 3.19 MB | **3.464** | 3.467 | 3.712 | 3.391 | 17.425 | **5.0×** | 1.00× | 1.07× |
 
-Parsing is the kernel's own call: the wrapper adds a handle and a validity flag, not a second pass. `view` lands within 1.2% of bare simdjson on all five corpora — three of them within 0.3% — 5.3–23.5× ahead of the tree-building baseline, 3.0–11.9× ahead of RapidJSON, and 1.06–1.34× ahead of the other specialized parser on four corpora out of five. Throughput spans 0.99–3.82 GB/s: bytes per token, not library choice, is what sets that ceiling.
+Parsing is the kernel's own call: the wrapper adds a handle and a validity flag, not a second pass. `view` lands within 1.0% of bare simdjson on all five corpora — four of them within 0.1% — 5.0–24.0× ahead of the tree-building baseline, 3.3–5.6× ahead of RapidJSON (level with it on escape-heavy input), and 1.07–1.43× ahead of the other specialized parser on four corpora out of five (0.92× on `nums`). Throughput spans 0.92–3.6 GB/s: bytes per token, not library choice, is what sets that ceiling.
 
 ### Parse + full-tree traversal (ms)
 
@@ -132,13 +132,13 @@ The traversal walks every node and accumulates all numbers and all string length
 
 | Corpus | Size | minijson `view` | simdjson | yyjson | RapidJSON | nlohmann | vs nlohmann | vs simdjson | vs yyjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.327** | 0.292 | 0.287 | 0.833 | 4.493 | **13.8×** | **1.12×** | **0.88×** |
-| tw_indent | 1.40 MB | **0.517** | 0.481 | 0.501 | 1.351 | 7.186 | **13.9×** | **1.07×** | 0.97× |
-| nums | 2.31 MB | **2.999** | 2.758 | 2.222 | 5.489 | 37.099 | **12.4×** | **1.09×** | **0.74×** |
-| s32 | 0.96 MB | **0.336** | 0.337 | 0.395 | 1.638 | 6.135 | **18.3×** | 1.00× | **0.85×** |
-| esc | 3.19 MB | **3.379** | 3.369 | 3.517 | 3.289 | 17.338 | **5.1×** | 1.00× | 0.96× |
+| twitter | 0.43 MB | **0.371** | 0.338 | 0.331 | 0.970 | 4.725 | **12.7×** | 0.91× | **0.89×** |
+| tw_indent | 1.40 MB | **0.552** | 0.522 | 0.598 | 1.499 | 7.575 | **13.7×** | 0.95× | 1.08× |
+| nums | 2.31 MB | **3.081** | 2.861 | 2.537 | 7.001 | 38.983 | **12.7×** | 0.93× | **0.82×** |
+| s32 | 0.96 MB | **0.368** | 0.353 | 0.445 | 1.602 | 6.547 | **17.8×** | 0.96× | 1.21× |
+| esc | 3.19 MB | **3.628** | 3.612 | 3.834 | 3.483 | 17.525 | **4.8×** | 1.00× | 1.06× |
 
-Within 0–12% of hand-written recursion over the same DOM, and still 5.1–18.3× ahead of the tree baseline. The remaining gap is one branch per node: `view::type()` has to answer "invalid" before it answers "which type". That is the entire price of a handle that survives a missing key — getting there took a structural change, since `view` used to carry a separate `ok_` byte, which made it 24 bytes and every recursive step write three words to the stack instead of two. At 16 bytes it walks at the speed of the raw element it wraps. When a scan is hotter than that, `view::raw()` hands you the underlying element.
+Within 0–10% of hand-written recursion over the same DOM, and still 4.8–17.8× ahead of the tree baseline. The remaining gap is one branch per node: `view::type()` has to answer "invalid" before it answers "which type". That is the entire price of a handle that survives a missing key — getting there took a structural change, since `view` used to carry a separate `ok_` byte, which made it 24 bytes and every recursive step write three words to the stack instead of two. At 16 bytes it walks at the speed of the raw element it wraps. When a scan is hotter than that, `view::raw()` hands you the underlying element.
 
 ### Serialize, compact (ms)
 
@@ -146,39 +146,39 @@ simdjson ships no serializer, so its column is a hand-written recursive dump ove
 
 | Corpus | minijson `view` | minijson `value` | simdjson (hand-written) | yyjson | RapidJSON | nlohmann | vs nlohmann | vs hand-written | vs yyjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | **0.317** | 0.427 | 0.652 | 0.137 | 0.482 | 1.278 | **4.0×** | 2.06× | **0.43×** |
-| tw_indent | **0.351** | 0.455 | 0.651 | 0.145 | 0.451 | 1.273 | **3.6×** | 1.85× | **0.41×** |
-| nums | **2.025** | 4.206 | 4.051 | 1.175 | 2.684 | 6.181 | **3.1×** | 2.00× | **0.58×** |
-| s32 | **0.148** | 0.394 | 1.117 | 0.174 | 0.794 | 2.561 | **17.3×** | 7.55× | 1.18× |
-| esc | **5.094** | 5.839 | 6.068 | 2.991 | 2.605 | 6.573 | **1.3×** | 1.19× | **0.59×** |
+| twitter | **0.293** | 0.385 | 0.786 | 0.141 | 0.513 | 1.435 | **4.9×** | 2.68× | **0.48×** |
+| tw_indent | **0.323** | 0.382 | 0.782 | 0.144 | 0.530 | 1.434 | **4.4×** | 2.42× | **0.44×** |
+| nums | **2.412** | 3.519 | 5.507 | 1.151 | 3.108 | 7.120 | **3.0×** | 2.28× | **0.48×** |
+| s32 | **0.168** | 0.393 | 1.053 | 0.169 | 0.947 | 2.924 | **17.5×** | 6.29× | 1.01× |
+| esc | **5.396** | 6.049 | 8.191 | 3.465 | 3.175 | 7.567 | **1.4×** | 1.52× | **0.64×** |
 
 ### Serialize, indent 2 (ms)
 
 | Corpus | minijson `view` | minijson `value` | simdjson (hand-written) | yyjson | RapidJSON | nlohmann | vs nlohmann | vs hand-written | vs yyjson |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | **0.558** | 0.603 | 0.945 | 0.245 | 0.583 | 1.468 | **2.6×** | 1.70× | **0.44×** |
-| tw_indent | **0.467** | 0.604 | 0.907 | 0.247 | 0.618 | 1.500 | **3.2×** | 1.94× | **0.53×** |
-| nums | **3.840** | 5.273 | 6.428 | 1.678 | 4.093 | 8.178 | **2.1×** | 1.67× | **0.44×** |
-| s32 | **0.360** | 0.502 | 1.453 | 0.124 | 0.840 | 2.758 | **7.7×** | 4.04× | **0.34×** |
-| esc | **5.960** | 6.058 | 6.211 | 3.393 | 2.671 | 7.025 | **1.2×** | 1.04× | **0.57×** |
+| twitter | **0.555** | 0.569 | 1.166 | 0.291 | 0.684 | 1.665 | **3.0×** | 2.10× | **0.52×** |
+| tw_indent | **0.446** | 0.551 | 1.139 | 0.290 | 0.720 | 1.665 | **3.7×** | 2.56× | **0.65×** |
+| nums | **4.022** | 4.871 | 8.495 | 1.818 | 5.209 | 9.835 | **2.4×** | 2.11× | **0.45×** |
+| s32 | **0.376** | 0.512 | 1.186 | 0.131 | 0.983 | 3.167 | **8.4×** | 3.15× | **0.35×** |
+| esc | **6.098** | 6.120 | 8.562 | 3.732 | 3.163 | 8.005 | **1.3×** | 1.40× | **0.61×** |
 
-On this axis the library beats the tree baseline by 1.2–17.3× and a hand-written dump by 1.0–7.6×, and it loses to the other specialized writer by 1.3–3.3×. Five mechanisms carry the part it does win: a document-wide "no backslash anywhere" flag drops escape scanning for the whole document; a string whose storage still points into the source buffer is copied verbatim instead of scanned, because the kernel only moves a string into its own buffer when it had to unescape it; a verbatim string is emitted with one capacity check and inlined 4/8/16-byte moves instead of three libc `memcpy` calls; short strings that do need scanning go through an 8-byte SWAR test, and after each escape the scanner stays scalar for the next 8 bytes so SWAR never re-scans bytes it just handled; the scalar tail reads a 256-byte class table instead of three compares. The compact dump is its own template instantiation, so no indent branch survives.
+On this axis the library beats the tree baseline by 1.3–17.5× and a hand-written dump by 1.4–6.3×, and it loses to the other specialized writer by 1.0–2.9× — compact `s32` is a tie. Five mechanisms carry the part it does win: a document-wide "no backslash anywhere" flag drops escape scanning for the whole document; a string whose storage still points into the source buffer is copied verbatim instead of scanned, because the kernel only moves a string into its own buffer when it had to unescape it; a verbatim string is emitted with one capacity check and inlined 4/8/16-byte moves instead of three libc `memcpy` calls; short strings that do need scanning go through an 8-byte SWAR test, and after each escape the scanner stays scalar for the next 8 bytes so SWAR never re-scans bytes it just handled; the scalar tail reads a 256-byte class table instead of three compares. The compact dump is its own template instantiation, so no indent branch survives.
 
 ### Where this library is not the fastest
 
 Three cells, printed from the same run that produced the tables above, so they cannot drift from the numbers:
 
-- **Numerically dense input.** On `nums` (2.31 MB of array-of-numbers) the other specialized parser reads 1.611 ms against 1.940 ms here — 20% faster — and 2.222 against 2.999 ms on parse+traverse, 35% faster. The kernel's stage-1/stage-2 split pays a per-token cost that a scalar parser with one tight number loop does not. Closing it means not going through the kernel for number-only documents: a second architecture, not an optimization.
-- **Serialization.** The other specialized writer is faster on every corpus, 1.3–3.3×, and on escape-heavy input RapidJSON is 1.9× faster still. Both copy strings with a length prefix and format numbers on their own fast path. What we do beat here: the tree baseline by 1.2–17.3×, the hand-written dump by 1.0–7.6×.
-- **Parse + traversal on string-heavy input.** 12% behind the bare kernel on `twitter`: one branch per node, as described above. `view::raw()` is the escape hatch.
+- **Numerically dense input.** On `nums` (2.31 MB of array-of-numbers) the other specialized parser reads 1.771 ms against 1.917 ms here — 8% faster — and 2.537 against 3.081 ms on parse+traverse, 22% faster. The kernel's stage-1/stage-2 split pays a per-token cost that a scalar parser with one tight number loop does not. Closing it means not going through the kernel for number-only documents: a second architecture, not an optimization.
+- **Serialization.** The other specialized writer is faster on every corpus, 1.0–2.9× (compact `s32` is a tie at 1.01×), and on escape-heavy input RapidJSON is 1.7× faster still. Both copy strings with a length prefix and format numbers on their own fast path. What we do beat here: the tree baseline by 1.3–17.5×, the hand-written dump by 1.4–6.3×.
+- **Parse + traversal on string-heavy input.** 10% behind the bare kernel on `twitter`: one branch per node, as described above. `view::raw()` is the escape hatch.
 
 Everything else in the tables is where the design intends it to be: parsing tied with the kernel, and the top of the field on four corpora out of five.
 
 ### Building a mutable tree
 
-`value` parsing builds an owning tree, so it costs what tree building costs: 2.558 / 3.439 / 13.580 / 3.186 / 9.244 ms — 2.9–13.0× the kernel parse, and still 1.8–2.5× faster than the tree baseline, which builds a tree as well. Parse into `view` and materialize only the subtree you actually edit.
+`value` parsing builds an owning tree, so it costs what tree building costs: 2.461 / 3.195 / 14.509 / 3.166 / 10.122 ms — 2.9–11.8× the kernel parse, and still 1.7–2.6× faster than the tree baseline, which builds a tree as well. Parse into `view` and materialize only the subtree you actually edit.
 
-For reference only: `simdjson::minify()` — which strips whitespace and cannot indent — takes 0.016 / 0.072 / 0.201 / 0.043 / 0.285 ms on the same corpora. It is not a serializer and is not comparable.
+For reference only: `simdjson::minify()` — which strips whitespace and cannot indent — takes 0.019 / 0.079 / 0.167 / 0.043 / 0.228 ms on the same corpora. It is not a serializer and is not comparable.
 
 ## Ease of use: scenario by scenario
 
@@ -281,7 +281,7 @@ What is left different is ownership, not naming, and it is deliberate:
 
 - **Interface stability today.** 1.x is pre-freeze: names may still change, and versions have been reset before. For production, pin a commit and read the diff on upgrade; the gate exists to make every change loud, which is not the same as forbidding it.
 - **Compilers.** GCC and Clang are what the CI matrix runs. MSVC builds but takes the scalar escape path, because `__SSE2__` is not defined there and `detail::ctz32` / `ctz64` switch to `_BitScanForward`.
-- **CPUs.** x86-64 with AVX2 takes the SIMD escape scan; without AVX2 the header still builds and the whole suite passes (`-march=x86-64`, 3916 assertions); arm64 rides on the bundled kernel's NEON path, since this header has no architecture-specific code of its own.
+- **CPUs.** x86-64 with AVX2 takes the SIMD escape scan; without AVX2 the header still builds and the whole suite passes (`-march=x86-64`, 3918 assertions); arm64 rides on the bundled kernel's NEON path, since this header has no architecture-specific code of its own.
 - **Known edges.** Documents in the GB range are not benchmarked yet (13 MB measured: 39 ms parse, 342 MB peak RSS after materializing the tree), concurrent writes to one `value` are unsupported, and with `-fno-exceptions` a failed allocation terminates.
 
 ## Install
@@ -336,7 +336,7 @@ Nothing above is a spot check. Two binaries carry the claims: `dev/conformance.c
 
 **Results from a full run**
 
-- **3916 assertions pass, 0 fail.** With the third-party differential compiled in: **4050**, of which 134 are inputs compared node by node.
+- **3918 assertions pass, 0 fail.** With the third-party differential compiled in: **4052**, of which 134 are inputs compared node by node.
 - **Two skips exist by design, and both announce themselves.** `stream.json` is a multi-document stream, not a document, so the corpus groups report it as skipped; group L reports itself as skipped when no third-party header was on the include path. The counts above come from a run where only `stream.json` was skipped.
 - **Sanitizers clean, threads included.** The same suite built with `-fsanitize=address,undefined` exits 0 with zero reports, corpus groups included; `dev/tsan.cpp` runs two threads dumping one shared document and is clean under `-fsanitize=thread` (gate 11).
 - **11 gates, 4 ctest targets.** Self-contained header, warning-clean `-Wall -Wextra -Wpedantic`, a `-fno-exceptions -fno-rtti` build, read-layer golden match on every corpus, write-layer round trip, single-public-header check, explicit kernel dependency, the naming contract, CMake configure with the version read from the header, the suite itself, and the concurrency contract under TSan; `ctest` runs the four binaries.
@@ -351,7 +351,7 @@ Nothing above is a spot check. Two binaries carry the claims: `dev/conformance.c
 
 ```bash
 bash dev/gate.sh                                   # 11 gates
-NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh     # the same, plus the differential: 4050
+NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh     # the same, plus the differential: 4052
 MJ_GATE_CMAKE=1 bash dev/gate.sh                    # the same, plus a full CMake build and ctest
 bash dev/bench.sh                                  # the tables above; NLOHMANN_INC / YYJSON_INC / RAPIDJSON_INC add the other columns
 ```

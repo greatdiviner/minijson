@@ -24,7 +24,7 @@
 
 #define MINIJSON_VERSION_MAJOR 1
 #define MINIJSON_VERSION_MINOR 5
-#define MINIJSON_VERSION_PATCH 4
+#define MINIJSON_VERSION_PATCH 5
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
 #define MINIJSON_DETAIL_STRINGIFY(x) MINIJSON_DETAIL_STRINGIFY_HELPER(x)
 #define MINIJSON_VERSION_STRING                                   \
@@ -215,6 +215,18 @@ inline const char k2[] =
     "40414243444546474849""50515253545556575859""60616263646566676869""70717273747576777879"
     "80818283848586878889""90919293949596979899";
 
+// 小段拷贝（长度是编译期常量，内联成定长装载）。outbuf::put 与域名写出共用。
+inline void copy_bytes_inline(char* dst, const char* src, size_t n) {
+  if (n >= 16) { std::memcpy(dst, src, 16); std::memcpy(dst + n - 16, src + n - 16, 16); return; }
+  if (n >= 8) { std::memcpy(dst, src, 8); std::memcpy(dst + n - 8, src + n - 8, 8); return; }
+  if (n >= 4) { std::memcpy(dst, src, 4); std::memcpy(dst + n - 4, src + n - 4, 4); return; }
+  if (n) {
+    dst[0] = src[0];
+    if (n >= 2) dst[1] = src[1];
+    if (n >= 3) dst[2] = src[2];
+  }
+}
+
 class outbuf {
  public:
   outbuf(std::string& s, size_t extra) : s_(s) {
@@ -237,7 +249,10 @@ class outbuf {
   }
   void put(const char* d, size_t n) {
     if (static_cast<size_t>(end_ - p_) < n) reserve_more(n);
-    std::memcpy(p_, d, n);
+    // 转义密集的文档每命中一次只写出 2~6 字节；可变长 memcpy 每次都走 libc 调用
+    // （~3-5ns），实测这是转义侧的主要成本。定长装载能内联成 1~2 条指令。
+    if (n <= 16) copy_bytes_inline(p_, d, n);
+    else std::memcpy(p_, d, n);
     p_ += n;
   }
   // 0..99：一位数单字节、两位数一次两字节写（表按 2*v 取，末字节即个位）
@@ -282,6 +297,31 @@ inline void copy_bytes(char* dst, const char* src, size_t n) {
   }
 }
 
+// 对象成员一次写出："key":  或 "key":"value"（两边都不用转义时）。
+// 逐段写要 3~5 次容量检查 + 5 次 store，合并后一次检查、一次连续 store —
+// yyjson 写对象用的就是这个形状的常量串。
+inline void put_key_verbatim(outbuf& o, const char* d, size_t n) {
+  o.maybe_grow(n + 4);
+  char* p = o.cur();
+  p[0] = '"';
+  copy_bytes(p + 1, d, n);
+  p[n + 1] = '"';
+  p[n + 2] = ':';
+  o.advance(n + 3);
+}
+inline void put_pair_verbatim(outbuf& o, const char* k, size_t kn, const char* v, size_t vn) {
+  o.maybe_grow(kn + vn + 6);
+  char* p = o.cur();
+  p[0] = '"';
+  copy_bytes(p + 1, k, kn);
+  p[kn + 1] = '"';
+  p[kn + 2] = ':';
+  p[kn + 3] = '"';
+  copy_bytes(p + kn + 4, v, vn);
+  p[kn + 4 + vn] = '"';
+  o.advance(kn + vn + 5);
+}
+
 inline void put_verbatim(outbuf& o, const char* d, size_t n) {
   o.maybe_grow(n + 2);
   char* p = o.cur();
@@ -291,10 +331,8 @@ inline void put_verbatim(outbuf& o, const char* d, size_t n) {
   o.advance(n + 2);
 }
 
-inline const char* hex_digits() {
-  static const char t[] = "0123456789abcdef";
-  return t;
-}
+inline constexpr char k_hexd[] = "0123456789abcdef";
+inline const char* hex_digits() { return k_hexd; }
 
 // 8 字节 SWAR：一次判 8 个字节里有没有 '"'、'\\'、<0x20。
 // 短串（多数键名、标签）占字符串的大头，而 SSE/AVX 定长装载在 <32 字节时取不到收益，
@@ -326,12 +364,27 @@ MJ_ALWAYS_INLINE void put_escaped_byte(outbuf& o, unsigned char u) {
 inline void put_string(outbuf& o, std::string_view s) {
   const char* p = s.data();
   const size_t len = s.size();
+#if defined(__SSE2__)
+  // 判定用的常量集中构造一次：短串分支与主循环共用，避免每串重复生成。
+  const __m128i v_q16 = _mm_set1_epi8('"'), v_b16 = _mm_set1_epi8('\\'), v_ctl16 = _mm_set1_epi8(0x1F);
+#endif
+  if (len == 0) { put_verbatim(o, p, 0); return; }
+#if defined(__SSE2__)
+  // 短串（键名、枚举值、短文本占字符串的绝大多数）先做一次 16 字节定长判定：
+  // 整串没有待转义字节就一次定长拷贝走人，省掉逐字节查表（实测这是短串的大头）。
+  // len<16 时会读到缓冲尾部，底层 padded 缓冲有 64 字节余量；多读的字节由掩码裁掉。
+  if (len <= 16) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl16), _mm_setzero_si128());
+    const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q16), _mm_cmpeq_epi8(v, v_b16)));
+    const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(hit)) & ((1u << len) - 1u);
+    if (!m) { put_verbatim(o, p, len); return; }
+  }
+#endif
   o.put('"');
   size_t k = 0;
   size_t scalar_until = 0;   // 上一次命中后先走一段标量，避免转义密集串里 SWAR 白扫
-#if defined(__SSE2__)
-  const __m128i v_q = _mm_set1_epi8('"'), v_b = _mm_set1_epi8('\\'), v_ctl = _mm_set1_epi8(0x1F);
-#endif
+  size_t hits = 0;           // 累计命中次数：密集转义串直接改标量走到底
 #if defined(__AVX2__)
   const __m256i v_q32 = _mm256_set1_epi8('"'), v_b32 = _mm256_set1_epi8('\\');
   const __m256i v_ctl32 = _mm256_set1_epi8(0x1F), v_zero32 = _mm256_setzero_si256();
@@ -353,8 +406,8 @@ inline void put_string(outbuf& o, std::string_view s) {
     if (len - j >= 16) {
       while (len - j >= 16) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + j));
-        const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl), _mm_setzero_si128());
-        const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q), _mm_cmpeq_epi8(v, v_b)));
+        const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl16), _mm_setzero_si128());
+        const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q16), _mm_cmpeq_epi8(v, v_b16)));
         if (!_mm_movemask_epi8(hit)) { j += 16; continue; }
         j += static_cast<size_t>(detail::ctz32(static_cast<unsigned>(_mm_movemask_epi8(hit))));
         goto esc;
@@ -372,43 +425,93 @@ inline void put_string(outbuf& o, std::string_view s) {
     }
     while (j < len && !k_spec[static_cast<unsigned char>(p[j])]) ++j;
   esc:
-    if (j > k) o.put(p + k, j - k);
-    if (j >= len) break;
+    if (j >= len) { if (j > k) o.put(p + k, j - k); break; }
     {
       const unsigned char u = static_cast<unsigned char>(p[j]);
-      if (u == '"') o.put("\\\"", 2);
-      else if (u == '\\') o.put("\\\\", 2);
-      else if (u == '\n') o.put("\\n", 2);
-      else if (u == '\t') o.put("\\t", 2);
-      else if (u == '\r') o.put("\\r", 2);
-      else if (u == '\b') o.put("\\b", 2);
-      else if (u == '\f') o.put("\\f", 2);
-      else if (u < 0x20) {
-        const char* hx = hex_digits();
-        const char e[6] = {'\\', 'u', '0', '0', hx[u >> 4], hx[u & 0xF]};
-        o.put(e, 6);
-      } else {                              // SWAR 误报：当普通字节搬走
-        o.put(p + j, 1);
-        ++j;
+      const size_t seg = j - k;
+      // 一段原文 + 至多 6 字节转义，一次余量检查、连续写；
+      // 逐段各查一次余量在转义密集串上要付两倍的分支与调用。
+      o.maybe_grow(seg + 24);
+      char* q = o.cur();
+      char* const q0 = q;
+      if (seg) {
+        if (seg <= 16) copy_bytes_inline(q, p + k, seg);
+        else std::memcpy(q, p + k, seg);
+        q += seg;
       }
+      if (u == '"') { *q++ = '\\'; *q++ = '"'; }
+      else if (u == '\\') { *q++ = '\\'; *q++ = '\\'; }
+      else if (u >= 0x20) { *q++ = p[j]; }          // SWAR 误报：当普通字节搬走
+      else {
+        char e2 = 0;
+        switch (u) {
+          case '\n': e2 = 'n'; break;
+          case '\t': e2 = 't'; break;
+          case '\r': e2 = 'r'; break;
+          case '\b': e2 = 'b'; break;
+          case '\f': e2 = 'f'; break;
+          default: break;
+        }
+        if (e2) { *q++ = '\\'; *q++ = e2; }
+        else { q[0] = '\\'; q[1] = 'u'; q[2] = '0'; q[3] = '0'; q[4] = k_hexd[u >> 4]; q[5] = k_hexd[u & 0xF]; q += 6; }
+      }
+      o.advance(static_cast<size_t>(q - q0));
       k = j + 1;
-      scalar_until = j + 8;
+      // 每 8 字节一次命中时，SIMD/SWAR 的装载与掩码全白付；连续命中 3 次就
+      // 认定这是转义密集串，剩余部分用查表逐字节走完（实测比反复重扫快）。
+      scalar_until = (++hits >= 3) ? len : j + 8;
     }
   }
   o.put('"');
 }
 
-inline void put_double(outbuf& o, double v) {
+// 慢路径（非整值、超大整值、NaN/Inf）：不在热路径里，单独一个函数，
+// 免得主路径被它撑大后丢掉内联与寄存器分配。
+MJ_NOINLINE void put_double_slow(outbuf& o, double v) {
   char tmp[32];
   const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
   size_t n = static_cast<size_t>(r.ptr - tmp);
-  bool typed = false;
-  for (size_t i = 0; i < n; ++i) {
-    const char c = tmp[i];
-    if (c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'i') { typed = true; break; }
+  // 整值但超出整数快路径（>=9e15）：最短表示可能是纯整数（-4234297123347926016）
+  // 也可能带指数（1e+16），按形状决定补不补 ".0"，否则往返会退化成整数。
+  if (std::isfinite(v) && v == std::trunc(v)) {
+    bool typed = false;
+    for (size_t i = 0; i < n; ++i) {
+      const char c = tmp[i];
+      if (c == '.' || c == 'e' || c == 'E') { typed = true; break; }
+    }
+    if (!typed && n + 2 <= sizeof tmp) { tmp[n] = '.'; tmp[n + 1] = '0'; n += 2; }
   }
-  if (!typed && n + 2 <= sizeof tmp) { tmp[n] = '.'; tmp[n + 1] = '0'; n += 2; }
+  // 非整值：to_chars 的输出必然带 '.' 或 'e'，不用扫
   o.put(tmp, n);
+}
+
+inline void put_double(outbuf& o, double v) {
+  // 整值 double（计数、坐标、金额、下标里最常见的一类）走整数输出 + ".0"。
+  // 判定不用 trunc()：那是一次 libm/roundsd 调用，用 cvttsd2si + 回比较更便宜，
+  // 而这一步对随机小数也要付一次。|v|>=9e15 交给慢路径。
+  if (v == 0.0) {                                   // 含 -0.0：符号必须保留
+    if (std::signbit(v)) o.put("-0.0", 4); else o.put("0.0", 3);
+    return;
+  }
+  if (std::fabs(v) < 9e15) {
+    const long long iv = static_cast<long long>(v);
+    if (static_cast<double>(iv) == v) {
+      char t[24];
+      const auto r = std::to_chars(t, t + sizeof t, iv);
+      const size_t n = static_cast<size_t>(r.ptr - t);
+      o.maybe_grow(n + 3);
+      char* q = o.cur();
+      std::memcpy(q, t, n);
+      q[n] = '.'; q[n + 1] = '0';
+      o.advance(n + 2);
+      return;
+    }
+    char tmp[32];
+    const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
+    o.put(tmp, static_cast<size_t>(r.ptr - tmp));
+    return;
+  }
+  put_double_slow(o, v);
 }
 
 }  // namespace detail
@@ -746,7 +849,7 @@ class view {
   }
 
   // ---- 序列化 ----
-  std::string dump(int indent = -1) const { return dump_reserve(indent, 1024, false); }
+  std::string dump(int indent = -1) const { return dump_reserve(indent, 8192, false); }
   // 两种 sink：写进现成 string（最快）、或交给任意 ostream（文件 / socket 都覆盖）
   void dump_to(std::string& out, int indent = -1) const { out = dump(indent); }
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
@@ -904,7 +1007,12 @@ class doc {
   // 无缩进时输出规模与输入同量级（成员保序、不重排），预分配一次即可
   std::string dump(int indent = -1) const {
     if (!valid()) { std::string out = "null"; return out; }
-    return detail::dump_dom(elem_, indent, buf_.size() + 32, no_esc(), buf_.data(),
+    // 紧凑输出常常比输入略大（整值 double 补 ".0"、少量转义扩张），差一点点就要
+    // 整段 realloc + 重拷；多预留 6% 换掉那一次拷贝很划算。缩进输出无法预估，
+    // 给足也没用（每层缩进是 O(深度×节点)），保持与实际输入同量级即可 ——
+    // 预留本身要 memset，预留过量在小文档上是净亏。
+    const size_t rsv = buf_.size() + 32;
+    return detail::dump_dom(elem_, indent, rsv, no_esc(), buf_.data(),
                             buf_.data() + buf_.size());
   }
 
@@ -968,8 +1076,10 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
       return;
     }
     case et::UINT64: {
+      const uint64_t uv = e.get_uint64().value_unsafe();
+      if (uv < 100) { o.put2(static_cast<unsigned>(uv)); return; }
       char t[24];
-      const auto r = std::to_chars(t, t + sizeof t, e.get_uint64().value_unsafe());
+      const auto r = std::to_chars(t, t + sizeof t, uv);
       o.put(t, static_cast<size_t>(r.ptr - t));
       return;
     }
@@ -1012,15 +1122,23 @@ inline void put_elem(outbuf& o, simdjson::dom::element e, int indent, int level,
         if (!first) { o.put(','); if (Pretty) o.put('\n'); }
         first = false;
         if (Pretty) o.put_repeat(' ', static_cast<size_t>(indent * (level + 1)));
-        {
-          const char* kd = kv.key.data();
-          if (no_esc || (src_lo != nullptr && kd >= src_lo && kd < src_hi)) {
-            put_verbatim(o, kd, kv.key.size());
-          } else put_string(o, kv.key);
+        const char* kd = kv.key.data();
+        const bool kverb = no_esc || (src_lo != nullptr && kd >= src_lo && kd < src_hi);
+        bool wrote_value = false;
+        if (!Pretty && kverb && kv.value.is_string()) {
+          // 最常见的一格："key":"value"，两边都可原样搬时一次写出
+          const std::string_view vs = kv.value.get_string().value_unsafe();
+          if (no_esc || (src_lo != nullptr && vs.data() >= src_lo && vs.data() < src_hi)) {
+            put_pair_verbatim(o, kd, kv.key.size(), vs.data(), vs.size());
+            wrote_value = true;
+          }
         }
-        o.put(':');
-        if (Pretty) o.put(' ');
-        put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc, src_lo, src_hi);
+        if (!wrote_value) {
+          if (kverb) put_key_verbatim(o, kd, kv.key.size());
+          else { put_string(o, kv.key); o.put(':'); }
+          if (Pretty) o.put(' ');
+          put_elem<Pretty>(o, kv.value, indent, level + 1, no_esc, src_lo, src_hi);
+        }
       }
       if (Pretty) {
         o.put('\n');
