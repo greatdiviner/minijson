@@ -34,12 +34,15 @@
 #define MJ_HAVE_RAPIDJSON 0
 #endif
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
+#include <utility>
 
 using namespace simdjson;
 #if MJ_HAVE_NLOHMANN
@@ -65,6 +68,41 @@ template <class F> static double best(int iters, F&& f) {
     auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (ms < b) b = ms;
+  }
+  return b;
+}
+
+// 交替取最小 + 正逆序交替：所有参与方在同一轮里轮流跑一遍。
+//
+// 为什么必须交替：一列一列地顺序测，先测的一方会把堆焐成自己合适的样子，
+// 后测的同源内核吃到坏状态 —— 实测能造出「C++ 封装比它所封装的内核快 29%」这种不可能的数。
+//
+// 为什么还要正逆序交替：单纯交替时相邻关系是固定的（cyclic 顺序下每个参与方的邻居永不变），
+// 邻居的分配行为仍会稳定偏置它。偶数轮正序、奇数轮逆序，每个参与方在两种邻居关系下各测一半。
+template <bool Rev, class Tuple, std::size_t N, std::size_t... I>
+static void alt_round(Tuple& t, std::array<double, N>& b, std::index_sequence<I...>) {
+  (([&] {
+     constexpr std::size_t k = Rev ? (N - 1 - I) : I;
+     auto t0 = std::chrono::steady_clock::now();
+     std::get<k>(t)();
+     auto t1 = std::chrono::steady_clock::now();
+     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+     if (ms < b[k]) b[k] = ms;
+   }()),
+   ...);
+}
+
+template <class... F>
+static std::array<double, sizeof...(F)> best_alt(int iters, F&&... f) {
+  constexpr std::size_t N = sizeof...(F);
+  auto tup = std::make_tuple(std::forward<F>(f)...);
+  std::array<double, N> b;
+  b.fill(1e18);
+  for (int i = 0; i < iters; i++) {
+    if (i & 1)
+      alt_round<true>(tup, b, std::make_index_sequence<N>{});
+    else
+      alt_round<false>(tup, b, std::make_index_sequence<N>{});
   }
   return b;
 }
@@ -380,96 +418,116 @@ int main(int argc, char** argv) {
     const size_t cap = s.size() + s.size() / 2 + 64;
 
     // ---------------- 解析 ----------------
-    const auto t_sj_p = best(N, [&] {
-      padded_string pad(s);
-      dom::parser p;
-      dom::element e;
-      (void)!p.parse(pad).get(e);
-    });
-    const auto t_v_p = best(N, [&] {
-      auto d = mjs::doc::parse(s, mjs::source_policy::drop);
-      g_sink += d ? 1 : 0;
-    });
-    const auto t_val_p = best(N, [&] {
-      mjs::value v;
-      if (v.reload(s)) g_sink += 1;
-    });
-    double t_nl_p = 0;
+    const auto pa = best_alt(
+        N, [&] {
+          padded_string pad(s);
+          dom::parser p;
+          dom::element e;
+          (void)!p.parse(pad).get(e);
+        },
+        [&] {
+          auto dd = mjs::doc::parse(s, mjs::source_policy::drop);
+          g_sink += dd ? 1 : 0;
+        },
+        [&] {
+          mjs::value vv;
+          if (vv.reload(s)) g_sink += 1;
+        },
 #if MJ_HAVE_NLOHMANN
-    t_nl_p = best(N, [&] {
-      auto j = njson::parse(s);
-      g_sink += j.is_array() ? 1 : 0;
-    });
+        [&] {
+          auto j = njson::parse(s);
+          g_sink += j.is_array() ? 1 : 0;
+        },
+#else
+        [&] {},
 #endif
-    double t_yy_p = 0, t_rj_p = 0;
 #if MJ_HAVE_YYJSON
-    t_yy_p = best(N, [&] {
-      yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
-      g_sink += yd ? 1 : 0;
-      yyjson_doc_free(yd);
-    });
+        [&] {
+          yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
+          g_sink += yd ? 1 : 0;
+          yyjson_doc_free(yd);
+        },
+#else
+        [&] {},
 #endif
 #if MJ_HAVE_RAPIDJSON
-    t_rj_p = best(N, [&] {
-      rapidjson::Document rd;
-      rd.Parse(s.data(), s.size());
-      g_sink += rd.IsObject() || rd.IsArray() ? 1 : 0;
-    });
+        [&] {
+          rapidjson::Document rd;
+          rd.Parse(s.data(), s.size());
+          g_sink += rd.IsObject() || rd.IsArray() ? 1 : 0;
+        }
+#else
+        [&] {}
 #endif
+    );
+    double t_sj_p = pa[0], t_v_p = pa[1], t_val_p = pa[2];
+    double t_nl_p = MJ_HAVE_NLOHMANN ? pa[3] : 0.0;
+    double t_yy_p = MJ_HAVE_YYJSON ? pa[4] : 0.0;
+    double t_rj_p = MJ_HAVE_RAPIDJSON ? pa[5] : 0.0;
 
     // ---------------- 解析 + 全树遍历 ----------------
-    const auto t_sj_n = best(N, [&] {
-      padded_string pad(s);
-      dom::parser p;
-      dom::element e;
-      if (p.parse(pad).get(e)) return;
-      acc a;
-      scan_sj(e, a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-    });
-    const auto t_v_n = best(N, [&] {
-      auto d = mjs::doc::parse(s, mjs::source_policy::drop);
-      if (!d) return;
-      acc a;
-      scan_v(d.root(), a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-    });
-    const auto t_val_n = best(N, [&] {
-      mjs::value j;
-      if (!j.reload(s)) return;
-      acc a;
-      scan_jv(j, a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-    });
-    double t_nl_n = 0;
+    const auto sn = best_alt(
+        N, [&] {
+          padded_string pad(s);
+          dom::parser p;
+          dom::element e;
+          if (p.parse(pad).get(e)) return;
+          acc a;
+          scan_sj(e, a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+        },
+        [&] {
+          auto dd = mjs::doc::parse(s, mjs::source_policy::drop);
+          if (!dd) return;
+          acc a;
+          scan_v(dd.root(), a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+        },
+        [&] {
+          mjs::value j;
+          if (!j.reload(s)) return;
+          acc a;
+          scan_jv(j, a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+        },
 #if MJ_HAVE_NLOHMANN
-    t_nl_n = best(N, [&] {
-      auto j = njson::parse(s);
-      acc a;
-      scan_nl(j, a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-    });
+        [&] {
+          auto j = njson::parse(s);
+          acc a;
+          scan_nl(j, a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+        },
+#else
+        [&] {},
 #endif
-    double t_yy_n = 0, t_rj_n = 0;
 #if MJ_HAVE_YYJSON
-    t_yy_n = best(N, [&] {
-      yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
-      if (!yd) return;
-      acc a;
-      scan_yy(yyjson_doc_get_root(yd), a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-      yyjson_doc_free(yd);
-    });
+        [&] {
+          yyjson_doc* yd = yyjson_read(s.data(), s.size(), 0);
+          if (!yd) return;
+          acc a;
+          scan_yy(yyjson_doc_get_root(yd), a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+          yyjson_doc_free(yd);
+        },
+#else
+        [&] {},
 #endif
 #if MJ_HAVE_RAPIDJSON
-    t_rj_n = best(N, [&] {
-      rapidjson::Document rd;
-      rd.Parse(s.data(), s.size());
-      acc a;
-      scan_rj(rd, a);
-      g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
-    });
+        [&] {
+          rapidjson::Document rd;
+          rd.Parse(s.data(), s.size());
+          acc a;
+          scan_rj(rd, a);
+          g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
+        }
+#else
+        [&] {}
 #endif
+    );
+    double t_sj_n = sn[0], t_v_n = sn[1], t_val_n = sn[2];
+    double t_nl_n = MJ_HAVE_NLOHMANN ? sn[3] : 0.0;
+    double t_yy_n = MJ_HAVE_YYJSON ? sn[4] : 0.0;
+    double t_rj_n = MJ_HAVE_RAPIDJSON ? sn[5] : 0.0;
 
     // ---------------- 序列化（解析在计时外）----------------
     const auto d = mjs::doc::parse(s, mjs::source_policy::drop);
@@ -481,58 +539,94 @@ int main(int argc, char** argv) {
       fprintf(stderr, "%s: parse failed\n", argv[ai]);
       continue;
     }
+#if MJ_HAVE_NLOHMANN
+    const auto nj = njson::parse(s);
+#endif
+#if MJ_HAVE_YYJSON
+    yyjson_doc* ydc = yyjson_read(s.data(), s.size(), 0);
+#endif
+#if MJ_HAVE_RAPIDJSON
+    rapidjson::Document rdc;
+    rdc.Parse(s.data(), s.size());
+#endif
 
-    const auto t_v_c = best(N, [&] { std::string o = d.dump(); g_sink += (long long)o.size(); });
-    const auto t_val_c = best(N, [&] { std::string o = value.dump(); g_sink += (long long)o.size(); });
-    const auto t_raw_c = best(N, [&] { std::string o = raw::dump(re, -1, cap); g_sink += (long long)o.size(); });
+    // 十二路交替：紧凑六列 + 缩进六列，同处一个时间窗口。
+    const auto sr = best_alt(
+        N,
+        [&] { std::string o = d.dump(); g_sink += (long long)o.size(); },
+        [&] { std::string o = value.dump(); g_sink += (long long)o.size(); },
+        [&] { std::string o = raw::dump(re, -1, cap); g_sink += (long long)o.size(); },
+#if MJ_HAVE_NLOHMANN
+        [&] { auto o = nj.dump(); g_sink += (long long)o.size(); },
+#else
+        [&] {},
+#endif
+#if MJ_HAVE_YYJSON
+        [&] {
+          size_t len = 0;
+          char* o = yyjson_write(ydc, YYJSON_WRITE_NOFLAG, &len);
+          g_sink += (long long)len;
+          free(o);
+        },
+#else
+        [&] {},
+#endif
+#if MJ_HAVE_RAPIDJSON
+        [&] {
+          rapidjson::StringBuffer sb;
+          rapidjson::Writer<rapidjson::StringBuffer> w(sb);
+          rdc.Accept(w);
+          g_sink += (long long)sb.GetSize();
+        },
+#else
+        [&] {},
+#endif
+        [&] { std::string o = d.dump(2); g_sink += (long long)o.size(); },
+        [&] { std::string o = value.dump(2); g_sink += (long long)o.size(); },
+        [&] { std::string o = raw::dump(re, 2, cap); g_sink += (long long)o.size(); },
+#if MJ_HAVE_NLOHMANN
+        [&] { auto o = nj.dump(2); g_sink += (long long)o.size(); },
+#else
+        [&] {},
+#endif
+#if MJ_HAVE_YYJSON
+        [&] {
+          size_t len = 0;
+          char* o = yyjson_write(ydc, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
+          g_sink += (long long)len;
+          free(o);
+        },
+#else
+        [&] {},
+#endif
+#if MJ_HAVE_RAPIDJSON
+        [&] {
+          rapidjson::StringBuffer sb;
+          rapidjson::PrettyWriter<rapidjson::StringBuffer> w(sb);
+          w.SetIndent(' ', 2);
+          rdc.Accept(w);
+          g_sink += (long long)sb.GetSize();
+        }
+#else
+        [&] {}
+#endif
+    );
+    double t_v_c = sr[0], t_val_c = sr[1], t_raw_c = sr[2];
+    double t_nl_c = MJ_HAVE_NLOHMANN ? sr[3] : 0.0;
+    double t_yy_c = MJ_HAVE_YYJSON ? sr[4] : 0.0;
+    double t_rj_c = MJ_HAVE_RAPIDJSON ? sr[5] : 0.0;
+    double t_v_i = sr[6], t_val_i = sr[7], t_raw_i = sr[8];
+    double t_nl_i = MJ_HAVE_NLOHMANN ? sr[9] : 0.0;
+    double t_yy_i = MJ_HAVE_YYJSON ? sr[10] : 0.0;
+    double t_rj_i = MJ_HAVE_RAPIDJSON ? sr[11] : 0.0;
+
+    // minify 只对 simdjson 有意义（只有去空白、只能产紧凑），单独测，不参与交替
     const auto t_min_c = best(N, [&] {
       padded_string out(s.size() + 64);
       size_t n = s.size();
       (void)simdjson::minify(s.data(), s.size(), out.data(), n);
       g_sink += (long long)n;
     });
-    const auto t_v_i = best(N, [&] { std::string o = d.dump(2); g_sink += (long long)o.size(); });
-    const auto t_val_i = best(N, [&] { std::string o = value.dump(2); g_sink += (long long)o.size(); });
-    const auto t_raw_i = best(N, [&] { std::string o = raw::dump(re, 2, cap); g_sink += (long long)o.size(); });
-    double t_nl_c = 0, t_nl_i = 0;
-#if MJ_HAVE_NLOHMANN
-    const auto nj = njson::parse(s);
-    t_nl_c = best(N, [&] { auto o = nj.dump(); g_sink += (long long)o.size(); });
-    t_nl_i = best(N, [&] { auto o = nj.dump(2); g_sink += (long long)o.size(); });
-#endif
-    double t_yy_c = 0, t_yy_i = 0, t_rj_c = 0, t_rj_i = 0;
-#if MJ_HAVE_YYJSON
-    yyjson_doc* ydc = yyjson_read(s.data(), s.size(), 0);
-    t_yy_c = best(N, [&] {
-      size_t len = 0;
-      char* o = yyjson_write(ydc, YYJSON_WRITE_NOFLAG, &len);
-      g_sink += (long long)len;
-      free(o);
-    });
-    t_yy_i = best(N, [&] {
-      size_t len = 0;
-      char* o = yyjson_write(ydc, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
-      g_sink += (long long)len;
-      free(o);
-    });
-#endif
-#if MJ_HAVE_RAPIDJSON
-    rapidjson::Document rdc;
-    rdc.Parse(s.data(), s.size());
-    t_rj_c = best(N, [&] {
-      rapidjson::StringBuffer sb;
-      rapidjson::Writer<rapidjson::StringBuffer> w(sb);
-      rdc.Accept(w);
-      g_sink += (long long)sb.GetSize();
-    });
-    t_rj_i = best(N, [&] {
-      rapidjson::StringBuffer sb;
-      rapidjson::PrettyWriter<rapidjson::StringBuffer> w(sb);
-      w.SetIndent(' ', 2);
-      rdc.Accept(w);
-      g_sink += (long long)sb.GetSize();
-    });
-#endif
 
     // ---------------- 输出一致性 ----------------
     const std::string oc = d.dump();
