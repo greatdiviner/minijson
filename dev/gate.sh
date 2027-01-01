@@ -87,7 +87,7 @@ else
   tail -15 "$OUT/cmake.log"
 fi
 
-# 10. conformance：A–S 十九组正向正确性（解析接受/拒绝、取值、序列化黄金值、
+# 10. conformance：A–U 二十一组正向正确性（解析接受/拒绝、取值、序列化黄金值、
 #     与裸 simdjson 及 nlohmann 的差分、随机树往返、深度规模、数值字节保真、修改与互转）
 #     设置 NLOHMANN_INC=<含 nlohmann/json.hpp 的目录> 时额外跑一遍与 nlohmann 的差分
 step "10 conformance（全面正确性）"

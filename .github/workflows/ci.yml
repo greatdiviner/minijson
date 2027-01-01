@@ -38,7 +38,7 @@ jobs:
       - name: ctest
         run: cd build && ctest --output-on-failure -C Release
 
-      # 13 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
+      # 15 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
       # 自包含、零告警、-fno-exceptions、两层黄金对拍、单头检查、命名契约、
       # CMake 版本单一来源、conformance、TSan、ASan、文档契约
       - name: Gates
