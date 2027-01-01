@@ -24,6 +24,7 @@ if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then NATIVE="-mcpu=native";
 OUT="${TMPDIR:-/tmp}/mjperf"
 mkdir -p "$OUT"
 REPORT="${PERF_REPORT:-$OUT/report.txt}"
+mkdir -p "$(dirname "$REPORT")"            # PERF_REPORT 可能指向一个还不存在的目录（CI 就是）
 
 if [ ! -f "$R/data/twitter.json" ]; then
   echo "    语料缺失，生成中…"
