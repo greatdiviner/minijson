@@ -3,11 +3,11 @@
 # 三条用法，按需要挑一条：
 #   add_subdirectory(minijson)              # 源码内嵌
 #   find_package(minijson CONFIG REQUIRED)  # 已安装
-#   g++ -I. -Ithird_party/simdjson ...      # 完全不用 CMake，直接编译
+#   g++ -I. -Ithird_party/yyjson ...        # 完全不用 CMake，直接编译
 #
 # 消费方只需要链接一个目标：minijson::minijson
 #   target_link_libraries(app PRIVATE minijson::minijson)
-# 它同时带来 include 路径、C++ 标准下限，以及随仓库附带的 simdjson 实现。
+# 它同时带来 include 路径、C++ 标准下限，以及随仓库附带的 yyjson 内核实现。
 cmake_minimum_required(VERSION 3.16)
 
 # 版本单一来源：从 minijson.h 里的宏读，不在这里再写一遍数字

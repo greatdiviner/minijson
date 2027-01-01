@@ -89,3 +89,31 @@ for i in range(125):
     with open(os.path.join(fz, "f%03d.json" % i), "w", encoding="utf-8") as f:
         json.dump(rand_val(), f, ensure_ascii=False)
 print("fuzz/            125 份")
+
+# 6) utf8：多字节密集（4000 项，中文 text + 嵌套 user）
+zh = ("状态性能时间评论微博中文测试用户转发", "转发评论状态微博性能时间测试中文用户状态",
+      "性能时间状态评论转发微博用户中文测试状态", "微博用户转发评论状态性能时间中文测试用户")
+utf8 = {"items": [
+    {"id": i, "text": (zh[i % 4] * (1 + i % 3))[:64], "user": {"name": "测试%d" % i}, "n": i}
+    for i in range(4000)
+]}
+print("utf8.json       ", dump("utf8.json", utf8))
+
+# 7) floats：30000 个六位小数（浮点往返与 kind 判定）
+floats = {"vals": [round((rnd.random() - 0.5) * 2e6, 6) for _ in range(30000)]}
+print("floats.json     ", dump("floats.json", floats))
+
+# 8) deep：200 层嵌套对象，最内层是 1（给 depth / 递归路径用）
+deep = 1
+for _ in range(200):
+    deep = {"a": deep}
+print("deep.json       ", dump("deep.json", deep))
+
+# 9) longstr：一个 2MB 的单字符串（长串拷贝、转义扫描、长度边界）
+print("longstr.json    ", dump("longstr.json", {"s": "x" * 2000000, "n": 1}))
+
+# 10) stream：20000 行 NDJSON（逐行解析，不拼成数组）
+with open(os.path.join(OUT, "stream.json"), "w", encoding="utf-8") as f:
+    for i in range(20000):
+        f.write('{"id": %d, "v": %r, "t": "abc%d"}\n' % (i, round(rnd.random(), 17), i))
+print("stream.json     20000 行 NDJSON")

@@ -1,8 +1,8 @@
 // minijson 全面一致性测试（conformance）：只验证正确性，不做性能。
 //
 // 用法：
-//   g++ -std=c++17 -O2 -I. -Ithird_party/simdjson dev/conformance.cpp \
-//       third_party/simdjson/simdjson.cpp -o conformance
+//   gcc -O2 -c third_party/yyjson/yyjson.c -o yyjson.o
+//   g++ -std=c++20 -O2 -I. -Ithird_party/yyjson dev/conformance.cpp yyjson.o -o conformance
 //   ./conformance [data_dir]        # 默认 ./data
 //   设置 NLOHMANN_INC 编译时带上 nlohmann/json.hpp，会额外跑一遍与它的差分。
 //
@@ -17,6 +17,7 @@
 #endif
 
 #include <cmath>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
