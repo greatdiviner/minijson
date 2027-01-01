@@ -304,6 +304,7 @@ MJ_NOINLINE void dump_string(std::string& o, std::string_view s) {
 // 浮点输出：to_chars 对整值 double 会输出 "1"、对负零输出 "-0"，
 // 重新解析就变成整数并丢掉负零符号。补上小数位，保证往返仍是 double。
 inline void dump_double(std::string& o, double v) {
+  if (!std::isfinite(v)) { o += "null"; return; }   // JSON 没有 NaN/Inf，见 put_double_slow
   char tmp[32];
   const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
   const size_t n = static_cast<size_t>(r.ptr - tmp);
@@ -584,6 +585,9 @@ inline void put_string(outbuf& o, std::string_view s) {
 // 慢路径（非整值、超大整值、NaN/Inf）：不在热路径里，单独一个函数，
 // 免得主路径被它撑大后丢掉内联与寄存器分配。
 MJ_NOINLINE void put_double_slow(outbuf& o, double v) {
+  // JSON 里没有 NaN/Inf。写 "nan"/"inf" 会产出任何标准解析器都读不回的非法文档，
+  // 所以这里统一落成 null（与 nlohmann 的选择一致），内存里的值仍原样保留。
+  if (!std::isfinite(v)) { o.put("null", 4); return; }
   char tmp[32];
   const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
   size_t n = static_cast<size_t>(r.ptr - tmp);
