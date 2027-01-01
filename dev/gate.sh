@@ -98,6 +98,21 @@ step "11 并发契约（TSan）"
 if $CXX $COMMON -O1 -g -fno-omit-frame-pointer -fsanitize=thread -o "$OUT/tsan" "$R/dev/tsan.cpp" "$OUT/yyjson.o" 2> "$OUT/tsanbuild.log" &&
    ( TSAN_OPTIONS=halt_on_error=1 "$OUT/tsan" > "$OUT/tsan.out" 2>&1 ); then ok; else bad; tail -15 "$OUT/tsan.out" 2>/dev/null; sed -n '1,8p' "$OUT/tsanbuild.log"; fi
 
+# 12. 内存安全：ASan 全量跑 conformance。本轮的两条真实缺陷（短串 SIMD 越界读、
+#    insitu 缺 padding 的越界写）都是这一步抓到的，所以它必须是常设门禁。
+step "12 内存安全（ASan）"
+if $CC -O1 -g -fsanitize=address -c "$YY/yyjson.c" -o "$OUT/yyjson_asan.o" 2> "$OUT/asan_cc.log" &&
+   $CXX $COMMON -O1 -g -fno-omit-frame-pointer -fsanitize=address $nl_inc -o "$OUT/asan" \
+     "$R/dev/conformance.cpp" "$OUT/yyjson_asan.o" 2> "$OUT/asanbuild.log" &&
+   ( cd "$R" && ASAN_OPTIONS=halt_on_error=1 "$OUT/asan" > "$OUT/asan.out" 2>&1 ); then ok; else
+  bad; grep -m1 -A10 "ERROR: AddressSanitizer" "$OUT/asan.out" 2>/dev/null; tail -5 "$OUT/asanbuild.log"; fi
+
+
+# 13. 文档契约：README 里出现的每个 API 调用都要真编得过（防文档漂移）
+step "13 文档契约（README 的 API 都存在）"
+if $CXX $COMMON -fsyntax-only "$R/dev/doc_api_probe.cpp" 2> "$OUT/probe.log"; then ok; else
+  bad; grep -m5 "error:" "$OUT/probe.log"; fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"

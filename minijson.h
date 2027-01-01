@@ -186,6 +186,22 @@ inline size_t write_val_grow(yyjson_val* v, int indent, size_t in_len) {
   return 0;
 }
 
+// 写进调用方缓冲的统一步骤。先试零拷贝直写；但内核的空间预估偏保守 ——
+// 实测需要输出之外再加 40~225 字节（终止符与少量预留），调用方按输出长度
+// 给缓冲就会失败。此时不再要求调用方猜更大的容量：退回线程缓冲再拷一次，
+// 只要 cap 装得下输出加终止符就成功。于是契约变成稳定的「cap >= 输出长度+1」，
+// 而容量真的够时仍然一个字节都不多搬。
+inline size_t write_to_caller(char* buf, size_t cap, yyjson_val* v, int indent, size_t in_len) {
+  if (!buf || !cap) return 0;
+  const size_t direct = write_val(buf, cap, v, indent);
+  if (direct) return direct;
+  const size_t n = write_val_grow(v, indent, in_len);
+  if (!n || n + 1 > cap) return 0;
+  std::memcpy(buf, tl_out(n), n);
+  buf[n] = '\0';
+  return n;
+}
+
 // 冷路径（非标准缩进）：把本库写器的结果搬进同一个线程缓冲，语义与内核路径统一
 inline std::string_view to_tl(const std::string& s) {
   char* b = tl_out(s.size() + 1);
@@ -446,9 +462,13 @@ inline void put_string(outbuf& o, std::string_view s) {
 #if defined(__SSE2__)
   // 短串（键名、枚举值、短文本占字符串的绝大多数）先做一次 16 字节定长判定：
   // 整串没有待转义字节就一次定长拷贝走人，省掉逐字节查表（实测这是短串的大头）。
-  // len<16 时会读到缓冲尾部，底层 padded 缓冲有 64 字节余量；多读的字节由掩码裁掉。
+  // 不能假设源串尾部有 padding：内核把短字符串紧贴内存池块尾存放，读满 16 字节就是
+  // 越界读（ASan 抓到的实测案例：7 字节字符串落在 7 字节块尾）。先落到本地 16 字节
+  // 再判定 —— 编译期就一两条 mov，短串本来就小，这点代价远低于越界的风险。
   if (len <= 16) {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    alignas(16) char tmp[16];
+    std::memcpy(tmp, p, len);
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tmp));
     const __m128i low = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctl16), _mm_setzero_si128());
     const __m128i hit = _mm_or_si128(low, _mm_or_si128(_mm_cmpeq_epi8(v, v_q16), _mm_cmpeq_epi8(v, v_b16)));
     const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(hit)) & ((1u << len) - 1u);
@@ -1081,13 +1101,28 @@ class doc {
   // 代价是输入会被改写（转义就地解开），因此 source() 不再提供原文。
   static doc parse_insitu(std::string&& s) {
     doc dd;
-    dd.in_len_ = s.size();
-    dd.src_ok_ = false;
+    const size_t n0 = s.size();
+    dd.in_len_ = n0;
     dd.src_ = std::move(s);
     char* p = dd.src_.data();
-    size_t n = dd.src_.size();
+    size_t n = n0;
     skip_bom(p, n);
-    dd.d_ = yyjson_read_opts(p, n, YYJSON_READ_INSITU, nullptr, nullptr);
+    // 内核的 INSITU 模式要求输入末尾至少有 YYJSON_PADDING_SIZE 字节**可写**，
+    // 它会往里写（含 memset）。std::string 的 capacity 通常恰好等于 size，
+    // 直接交出去就是越界写（ASan 实测抓到的堆破坏）。所以分两种情况：
+    const bool room = dd.src_.capacity() >= n0 + YYJSON_PADDING_SIZE;
+    if (room) {
+      // 有尾部余量：真就地解析，源被改写，source() 不再提供原文（零拷贝）
+      dd.src_.resize(n0 + YYJSON_PADDING_SIZE);
+      dd.src_ok_ = false;
+      dd.d_ = yyjson_read_opts(p, n, YYJSON_READ_INSITU, nullptr, nullptr);
+    } else {
+      // 没有尾部余量：不为了 padding 去重分配调用方的缓冲（那等于又拷一遍，
+      // 实测比让内核自持一份更贵），直接走内核自持拷贝 —— 比 keep 少一次接口层拷贝，
+      // 且 source() 仍然可用。想要真就地解析，调用方 body.reserve(size + 64) 即可。
+      dd.src_ok_ = true;
+      dd.d_ = yyjson_read(p, n, 0);
+    }
     return dd;
   }
 
@@ -1196,11 +1231,12 @@ class doc {
     return std::string_view(detail::tl_out(n), n);
   }
 
-  // 零分配：直接写进调用方缓冲；返回写入字节数，容量不足返回 0
+  // 零分配：直接写进调用方缓冲；返回写入字节数（不含终止符），cap 装不下返回 0。
+  // cap 只需 >= 输出长度 + 1 即可成功，不必猜内核的额外余量。
   size_t dump_to(char* buf, size_t cap, int indent = -1) const {
     if (!d_) return 0;
     if (!detail::kernel_indent(indent)) return root().dump_to(buf, cap, indent);
-    return detail::write_val(buf, cap, yyjson_doc_get_root(d_), indent);
+    return detail::write_to_caller(buf, cap, yyjson_doc_get_root(d_), indent, in_len_);
   }
 
   // 复用 out 已有容量：容量够时零分配
@@ -1351,7 +1387,7 @@ inline size_t view::dump_to(char* buf, size_t cap, int indent) const {
     buf[s.size()] = '\0';
     return s.size();
   }
-  return detail::write_val(buf, cap, v_, indent);
+  return detail::write_to_caller(buf, cap, v_, indent, hint_len(8192));
 }
 
 inline void view::dump_to(std::string& out, int indent) const {

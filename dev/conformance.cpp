@@ -1589,6 +1589,174 @@ int main(int argc, char** argv) {
   }
 
   // =========================================================================
+  section("U 源文本策略与四条输出路径：keep/drop/adopt/insitu、dump_view、dump_to(char*)、dump_to(string&)");
+  // =========================================================================
+  {
+    std::vector<std::string> samples;
+    samples.emplace_back(
+        R"({"s":"a\"b\\c\u00e9","n":-3,"big":18446744073709551615,"arr":[1,2,{"k":[]}],"b":true,"nil":null})");
+    samples.emplace_back("[1,2,3]");
+    samples.emplace_back("  { \"pad\" : [ 1 , 2 ] }  ");
+    samples.emplace_back("null");
+    samples.emplace_back(R"("just a string with \n and \t")");
+    if (file_exists(data)) {
+      for (const auto& name : {"twitter.json", "tw_indent.json", "esc.json", "nums.json", "s32.json",
+                               "utf8.json", "longstr.json"}) {
+        if (file_exists(data / name)) samples.push_back(slurp(data / name));
+      }
+    }
+    size_t ran = 0;
+
+    for (const auto& text : samples) {
+      auto dk = mjs::doc::parse(text, mjs::source_policy::keep);
+      auto dp = mjs::doc::parse(text, mjs::source_policy::drop);
+      auto da = mjs::doc::adopt(std::string(text));
+      std::string body = text;
+      auto di = mjs::doc::parse_insitu(std::move(body));
+      CHECK(dk.valid());
+      CHECK(dp.valid());
+      CHECK(da.valid());
+      CHECK(di.valid());
+      if (!dk.valid()) continue;
+      ++ran;
+      const std::string ref = dk.dump();
+
+      // 1) 四条解析路径产出同一棵树 → 同一份字节
+      CHECK_STR(dp.dump(), ref);
+      CHECK_STR(da.dump(), ref);
+      CHECK_STR(di.dump(), ref);
+
+      // 2) source() 语义：keep/adopt 保留原文，drop/insitu 为空
+      CHECK(!dk.source().empty());
+      CHECK(dp.source().empty());
+      CHECK(!da.source().empty());
+      CHECK_STR(std::string(da.source()), text);
+      // insitu 的两条分支：给足尾部余量就真就地（源被改写、无原文可回放）；
+      // 没给余量则库不重分配调用方缓冲，退回内核自持（原文仍可用）。
+      {
+        std::string pb = text;
+        pb.reserve(pb.size() + 64);
+        auto dpad = mjs::doc::parse_insitu(std::move(pb));
+        CHECK(dpad.valid());
+        CHECK_STR(dpad.dump(), ref);
+        CHECK(dpad.source().empty());
+      }
+
+      // 3) drop 的关键安全属性：源缓冲被覆写、释放后，文档仍然自持且输出不变
+      {
+        std::string tmp(text);
+        auto dd = mjs::doc::parse(std::string_view(tmp), mjs::source_policy::drop);
+        if (!tmp.empty()) std::memset(tmp.data(), 'x', tmp.size());
+        tmp.clear();
+        tmp.shrink_to_fit();
+        CHECK_STR(dd.dump(), ref);
+      }
+
+      // 4) dump_view 与 dump 同字节（先拷出来：ptr 只活到本线程下一次输出）
+      const std::string rv0(di.dump_view());
+      const std::string rv2(di.dump_view(2));
+      CHECK_STR(rv0, ref);
+      CHECK_STR(rv2, di.dump(2));
+      CHECK_STR(std::string(di.root().dump_view()), ref);
+
+      // 5) dump_to(char*, cap)：契约是「cap >= 输出长度 + 1」，不加任何额外余量也必须成功
+      //    （内核直写失败时库内部退回线程缓冲再拷一次），写得少一个字节则返回 0。
+      std::vector<char> tight(ref.size() + 1, '\x7f');
+      const size_t n1 = di.dump_to(tight.data(), tight.size());
+      CHECK(n1 == ref.size());
+      CHECK_STR(std::string_view(tight.data(), n1), ref);
+      CHECK(tight[n1] == '\0');
+      {
+        std::vector<char> exact(ref.size(), '\x00');
+        CHECK(di.dump_to(exact.data(), exact.size()) == 0);
+      }
+      {
+        std::vector<char> roomy(ref.size() + 512, '\x7f');
+        CHECK(di.dump_to(roomy.data(), roomy.size()) == ref.size());
+        CHECK_STR(std::string_view(roomy.data(), ref.size()), ref);
+        CHECK(roomy[ref.size()] == '\0');
+      }
+      if (ref.size() > 4) {
+        std::vector<char> small(ref.size() + 8, '\x7f');
+        const size_t n2 = di.dump_to(small.data(), ref.size() / 2);
+        CHECK(n2 == 0);
+        for (size_t i = ref.size() / 2; i < small.size(); ++i) CHECK(small[i] == '\x7f');
+      }
+
+      // 6) dump_to(string&)：内容一致，且容量足够时复用同一块缓冲（零分配）
+      std::string out;
+      out.reserve(ref.size() + 1024);
+      di.dump_to(out);
+      CHECK_STR(out, ref);
+      const char* p = out.data();
+      di.dump_to(out);                 // 同尺寸重写：容量足够，必须复用同一块缓冲
+      CHECK_STR(out, ref);
+      CHECK(out.data() == p);
+      di.dump_to(out, 2);
+      CHECK_STR(out, di.dump(2));
+
+      // 7) 非标准缩进走手写路径，输出仍能解析回同一棵树
+      const std::string i3 = di.dump(3);
+      auto rt = mjs::doc::parse(i3, mjs::source_policy::drop);
+      CHECK(rt.valid());
+      CHECK_STR(rt.dump(), ref);
+
+      // 8) 任意子树都走内核写器：三条出口互相一致
+      if (auto sub = di["arr"]; sub.valid()) {
+        const std::string s1(sub.dump());
+        CHECK_STR(std::string(sub.dump_view()), s1);
+        std::vector<char> b2(s1.size() + 1, '\x7f');
+        CHECK(sub.dump_to(b2.data(), b2.size()) == s1.size());
+        CHECK_STR(std::string_view(b2.data(), s1.size()), s1);
+        std::string o2;
+        o2.reserve(s1.size() + 64);
+        sub.dump_to(o2);
+        CHECK_STR(o2, s1);
+      }
+    }
+    std::printf("  (%zu 份样本走完四条解析路径与四条输出路径)\n", ran);
+
+    // 8b) 没有尾部余量的 insitu：不重分配调用方的缓冲，source() 仍然可用
+    {
+      const std::string want = R"({"a":[1,2,3],"b":"x","c":{"d":true}})";
+      std::string tight(want);
+      tight.shrink_to_fit();
+      if (tight.capacity() < tight.size() + 64) {
+        auto dp = mjs::doc::parse_insitu(std::move(tight));
+        CHECK(dp.valid());
+        CHECK_STR(dp.dump(), want);
+        CHECK(!dp.source().empty());
+        CHECK_STR(std::string(dp.source()), want);
+      }
+    }
+
+    // 9) 错误输入：drop / insitu 同样给出无效 doc，出口退回 "null" 而不是崩
+    for (auto bad_text : {"", "{", "[1,", "{\"a\":}", "tru"}) {
+      auto d1 = mjs::doc::parse(std::string_view(bad_text), mjs::source_policy::drop);
+      std::string b2(bad_text);
+      auto d2 = mjs::doc::parse_insitu(std::move(b2));
+      CHECK(!d1.valid());
+      CHECK(!d2.valid());
+      CHECK(d1.source().empty());
+      CHECK(d2.source().empty());
+      CHECK_STR(d1.dump(), "null");
+      CHECK_STR(d1.dump_view(), "null");
+    }
+
+    // 10) 空 doc 的四条出口
+    {
+      mjs::doc empty;
+      CHECK_STR(empty.dump_view(), "null");
+      std::string o;
+      empty.dump_to(o);
+      CHECK_STR(o, "null");
+      char cb[8];
+      CHECK(empty.dump_to(cb, sizeof cb) == 0);   // 没有内核文档就不写
+    }
+  }
+
+
+  // =========================================================================
   std::printf("\n---------- 汇总 ----------\n通过 %d 项，失败 %d 项（%s）\n", pass(), fail(),
               fail() == 0 ? "全部一致" : "有失败，见上方 FAIL 行");
   return fail() == 0 ? 0 : 1;
