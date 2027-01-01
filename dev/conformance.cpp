@@ -1740,8 +1740,10 @@ int main(int argc, char** argv) {
         auto dp = mjs::doc::parse_insitu(std::move(tight));
         CHECK(dp.valid());
         CHECK_STR(dp.dump(), want);
-        CHECK(!dp.source().empty());
-        CHECK_STR(std::string(dp.source()), want);
+        // 两条分支都是契约内的合法结果：尾部余量够就真就地（源被改写、source() 为空），
+        // 否则内核自持一份（source() 等于原文）。到底走哪条取决于 STL 的容量策略
+        // ——MSVC 的 shrink_to_fit 不承诺把 capacity 收到 size，所以不能断言只有一种。
+        if (!dp.source().empty()) { CHECK_STR(std::string(dp.source()), want); }
       }
     }
 
