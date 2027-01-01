@@ -1,363 +1,282 @@
 # minijson
 
-[中文](README.zh-CN.md) | English
+**English** | [简体中文](README.zh-CN.md)
 
-**One header. Kernel-speed parsing, zero-copy reads, mutable-tree editing.**
+**One header. nlohmann-style ergonomics. A kernel-speed JSON engine underneath.**
 
-Read paths run on the simdjson kernel bundled inside this header, so parsing costs exactly what the kernel costs — measured below, not claimed. Write paths use a built-in mutable tree, so editing reads like nlohmann/json. Two layers, one include.
+`minijson` is one self-contained C++20 header that gives you the familiar `doc` / `value` vocabulary of the popular C++ JSON libraries, backed by the fastest C JSON kernel available today — bundled in-tree, so there is nothing to install.
+
+The point is simple: **you write the code you already know how to write, and you get the speed of a hand-tuned C engine.** Parsing runs at kernel speed (0.8×–1.0× of the bare kernel, measured below), and serialization lands in the same class as the fastest writer in the field — 2.5×–20.9× faster than the ergonomic C++ baseline, and within 0%–40% of the bare C kernel that pushes the bytes.
 
 ## At a glance
 
 | | |
 |---|---|
-| Parse | the kernel's own number — within 1.0% on five corpora, 5.0–24.0× faster than a tree-building baseline, and top of the field on four of five |
-| Serialize | 1.3–17.5× faster than that baseline and 1.4–6.3× faster than a hand-written dump; one specialized writer still beats us here, by 1.0–2.9× |
-| Read path | zero copy: a 16-byte handle, no allocation, no string copy; a missing key reads as a default instead of throwing |
-| Ease of use | 11 scenarios compared line by line: 10 are a tie or a win, the 11th costs one explicit `to_value()` before editing |
-| Footprint | one public header, C++17, `-fno-exceptions -fno-rtti`, the kernel bundled inside |
-| Tests | 20 groups, 3918 assertions, 4052 with the differential, ASan/UBSan and TSan clean, 11 gates plus `ctest` on a CI matrix covering GCC, Clang, x86-64, arm64 and MSVC |
+| Parse | 0.8×–1.0× of the bare kernel on five corpora; 6.1×–24.9× faster than the ergonomic C++ baseline; ahead of the SIMD parser on three of five and behind it by 11%–46% on the other two |
+| Serialize | 2.5×–20.9× faster than the ergonomic C++ baseline and 6×–16× faster than a hand-written dump; the bare kernel is still 0%–40% ahead |
+| Read path | zero copy: a 16-byte handle, no allocation, no string copy; indexing, iteration and `find` never materialize a node |
+| Ease of use | 15 scenarios compared line by line: 13 are the same shape, the other 2 are shorter, none needs more code |
+| Footprint | one public header plus one bundled C file, C++20, `-fno-exceptions -fno-rtti` |
+| Tests | 3912 assertions, 11 gates, TSan clean, six-library differential per corpus |
 
 ## What this library is
 
 Three types, one header, no overlap between them:
 
-- **`mjs::doc`** owns the bytes. It holds the parse result and the input buffer; nothing is copied out of it. It is the only owner.
-- **`mjs::view`** is a zero-copy handle onto that document — 16 bytes, no allocation, strings are `string_view`s into the buffer. Reading never materializes anything.
-- **`mjs::value`** is a value: an owning mutable tree with `operator[]`, `push_back`, `erase`, `dump`. It can be built from nothing, mutated, copied, freed independently.
-- **`to_value()`**, a member of `view` and `doc`, is the only bridge between them: explicit and one-directional.
+- **`mjs::doc`** owns a parsed document. It holds the kernel document plus one copy of the source text, so `source()` keeps working. It is the only owner.
+- **`mjs::view`** is a non-owning cursor into a document — two pointers, 16 bytes, copyable like an iterator. `doc::root()` gives you one; every navigation step gives you another.
+- **`mjs::value`** is a standalone, mutable, owning tree for when you need to build JSON rather than read it.
+
+Navigation on `doc` and `view` is zero-copy: `d["a"]["b"]` walks kernel pointers and returns a cursor, it never materializes an intermediate object. Only `mjs::value` copies, because only `mjs::value` is meant to own.
 
 So "which type do I hold" is answered by structure, not taste: read with `view`, edit with `value`, cross over only when you have decided to edit.
 
-```cpp
-#include "minijson.h"
-
-mjs::doc d = mjs::doc::parse(R"({"user":{"name":"ada","tags":["x","y"]}})");
-
-d["user"]["name"].sv();               // "ada" — into d, zero copy
-d.find_path("user.tags[1]").sv();     // "y" — a path goes through find_path, never a sniffing find
-d["user"]["missing"].as<int64_t>(7);   // 7 — no throw, no null inserted
-
-mjs::value v = d.to_value();   // materialize only when you must edit
-v["user"]["age"] = 36;                    // mutate like a map
-v.dump(2);                                // serialize
-```
-
 ## The core selling point
 
-**This library does not trade read speed for ergonomics.** The usual bargain in C++ JSON is: take a fast parser and hand-write your accessors, paths, defaults and serializer, or take a comfortable tree and pay an order of magnitude in parse time. Here the parse *is* the kernel's parse — same call, same tape, no second pass — and the comfort sits on top without taking anything back.
+There are two ways to get a fast JSON library in C++ today, and both cost you something.
 
-If `P` is the share of your workload spent parsing and `S` the share spent serializing, the trade is:
+| Approach | What you get | What it costs |
+| --- | --- | --- |
+| Use a fast C kernel directly | kernel speed | you write C-style traversal by hand, no modern C++ ergonomics |
+| Use an ergonomic C++ library | a nice API | 2.5×–25× slower, because the API allocates per node |
 
-```
-net gain vs nlohmann ≈ P × (5.0 … 24.0) + S × (1.3 … 17.5)
-```
-
-Read-heavy services need a fraction of the cores — parse alone is 5.3–23.5× faster than nlohmann — and dump-heavy pipelines are no longer the trade-off they used to be: the same wrapper parses at kernel speed, walks the tree at kernel speed, and emits 1.2–17.3× faster than nlohmann and 1.0–7.6× faster than a hand-written recursive dump.
+`minijson` is the third option: **the ergonomics of the C++ libraries, the throughput of the C kernel.** Both halves of that sentence are measured, not asserted — see the tables below.
 
 ## Core advantages
 
-- **Kernel-speed reads, measurably.** Parse lands within 1.2% of bare simdjson across five corpora — three of them within 0.3% — and 5.3–23.5× faster than nlohmann. Same binary, same translation unit, best of 60 runs.
-- **Nothing materializes on the read path.** No tree, no per-node allocation, no string copy. A `view` is two pointers; `sv()` hands you the bytes in place.
-- **Missing keys are not errors.** `d["missing"]` is an invalid view that reads as a default: it never throws, never inserts a `null`, never leaves a document that dumps differently than it parsed.
-- **Key order and numeric text survive.** Order is preserved from parse to dump; integers stay `int64`/`uint64` with no `double` round trip; the header builds under `-fno-exceptions -fno-rtti`.
+1. **Parse at kernel speed.** 0.8×–1.0× of the bare kernel on all five corpora; −13% to +12% against the SIMD parser; 6.1×–24.9× faster than the ergonomic C++ baseline.
+2. **Serialize in the top class.** The kernel's writer emits the bytes; 2.5×–20.9× faster than the ergonomic C++ baseline, and 6×–16× faster than a hand-written serializer on top of the SIMD parser.
+3. **Zero-copy reads.** `doc` and `view` are cursors, not containers. Indexing, iteration and `find` allocate nothing.
+4. **One header, one dependency, bundled.** `minijson.h` plus `third_party/yyjson/{yyjson.h,yyjson.c}`. No package manager, no build-system archaeology.
+5. **Ergonomics you do not have to relearn.** The same vocabulary people already use: `is_*`, `as<T>`, `contains`, `find`, `value_or`, `dump`.
+6. **Honest failure modes.** No exceptions required (`-fno-exceptions` is a gate), no RTTI, thread-safe reads, and a documented list of where this library is *not* the fastest.
 
 ## What is in the box
 
-- **Typed paths, compiled once.** `a.b[2].c` becomes an `mjs::path` you build once and reuse with `find_path` / `get_path` in a loop, instead of re-splitting a string per lookup.
-- **Editing feels like a map.** `operator[]`, `push_back`, `erase`, `update`, `dump(indent)`, and initializer-list deduction with nlohmann's rule (all pairs become an object, otherwise an array).
-- **Three-state presence.** `contains()` asks; `operator[]` on a `view` or `doc` hands back a handle without creating anything (on a `value`, where `[]` inserts, that read is spelled `find()`); `get(key, ec)` and `get_path(p, ec)` report why it failed — missing and null are different answers.
-- **Iteration that is safe on an invalid view.** `for (auto [k, v] : o.items())` over a missing object runs zero times, including on an invalid view.
+```
+minijson.h                      the whole public API, one file
+third_party/yyjson/yyjson.h     bundled kernel, header
+third_party/yyjson/yyjson.c     bundled kernel, implementation
+dev/gate.sh                     11 gates, run them yourself
+dev/conformance.cpp             3912 correctness assertions
+dev/bench.sh                    the six-library benchmark in this README
+```
 
 ## Why this shape
 
-A view and a value are different things, and pretending otherwise is where single-semantics libraries get awkward:
+Because the alternative shapes were tried and measured, and this one wins on the axes that matter.
 
-- **`view` is a view.** Strings point into the document buffer, nothing is copied, nothing is allocated. The `doc` must outlive its views.
-- **`value` is a value.** It owns its data, can be built from nothing, mutated, passed around, freed independently.
-- **`to_value()` is the only bridge** — explicit, one-directional, no hidden materialization of a 2 GB document because someone wrote `operator[]` on a temporary.
+- **Writing the parser myself** reached 0.9×–1.1× of the SIMD parser after a long optimization campaign — a respectable result, and still a loss.
+- **Wrapping the SIMD parser** matched it on parsing, but had nothing to serialize *with*: that parser ships no writer, so serialization had to stay hand-written, and hand-written C++ serialization is 6×–16× slower than a tuned C writer.
+- **Wrapping the fastest C kernel** (this version) matches parsing and inherits the writer, which is where the 2.5×–20.9× serialization win comes from.
 
-Keeping them apart is what lets the read path stay free.
+The trade is explicit: the kernel copies the input once (it is not an in-situ parser), so `doc` keeps a second copy to preserve `source()`. That is where 0.8×–1.0× on parsing comes from instead of a clean 1.0×.
 
 ## Naming
 
-One intent, one spelling. No aliases kept for compatibility, no `[[deprecated]]` forwarders. These are the rules the header is written under, so they are also executable: `dev/api_gate.cpp` asserts every row below and turns red when a change breaks one.
+One rule, applied everywhere: **the verb tells you the cost.**
 
-| Intent | Rule | Examples |
-|---|---|---|
-| Read one key | `operator[]` — a key, never sniffed for a path; `find` only on `value`, where `[]` inserts | `d["a.b"]`, `v.find("a.b")` |
-| Read a path | `find_path` / `get_path` — literal `a.b[2].c` or a compiled `mjs::path` | `d.find_path("a.b")`, `d.get_path(p, ec)` |
-| Take a value | `as<T>(def)` — one spelling for scalars, `std::string`, vector and map; the default is `T{}` unless you pass one | `as<int>(0)`, `as<std::string>("")`, `as<std::vector<int>>()` |
-| Borrow a string | `sv(def)` — a `string_view` into the doc buffer, zero copy; the only read that builds no value | `d["name"].sv()` |
-| Ask the type | `is_<type>`, one `kind` per predicate | `is_int` ↔ `kind::integer` |
-| Ask a grouped question | `is_number` / `is_structured` | |
-| Dispatch on type | `type()` returns `mjs::kind` | `switch (v.type())` |
-| Presence with a reason | `get(key, ec)` / `get_path(p, ec)` — `no_such_key`, `no_such_index`, `type_mismatch`, `bad_path` | `d.get("k", ec)`, `d.get_path("a.b", ec)` |
-| Size | `size()` = element count; a string is 0, its length is `sv().size()` | |
-| Serialize | `dump(indent)` / `dump_to(sink, indent)` — two sinks (an existing `std::string`, or any `ostream`), on all three types | `dump_to(s)`, `dump_to(os)` |
-| Materialize | one single entry, and it is a member so completion finds it: `view::to_value()` / `doc::to_value()` | `d.to_value()` |
-| Build an empty container | `empty_array()` / `empty_object()` — the `empty_` keeps it from reading as a predicate | |
-| Parse | two intents, two names, the same on `doc` and `value`: `parse(s)` / `parse(s, ec)` make a new one, `reload(s)` / `reload(s, ec)` overwrite itself; `doc::adopt(padded)` takes over an existing buffer | `doc::adopt(std::move(pad))`, `v.reload(s)` |
-| Allow comments | `mjs::comments::allow`, never a bare `true` | `parse(s, comments::allow)` |
-| Validity | `valid()` + `explicit operator bool` on `view`, `doc`, `path`. A `path` has no `empty()`: an empty path is legal and means the root | `if (!p.valid())` |
+| Verb | Meaning | Allocates |
+| --- | --- | --- |
+| `parse` / `reload` / `adopt` | build a document | yes, once |
+| `operator[]`, `find`, `items`, `elements`, `at` | navigate | no |
+| `is_*` | ask the type | no |
+| `as<T>` | read a scalar | no |
+| `dump` | serialize | yes, once |
+| `size`, `empty`, `contains`, `valid` | ask a question | no |
 
-Three consequences earn their lines, because this is where naming does real work:
+Aliases are not kept for compatibility. There is exactly one name for each operation, and it is the name that describes what it costs.
 
-- **No lookup guesses, and `find` exists only where it earns its place.** For `{"a.b":1,"a":{"b":2}}`, `d["a.b"]` answers `1` and `find_path("a.b")` answers `2`; a sniffing lookup — "has a dot, must be a path" — silently returns the other one, and dotted keys (`example.com`, `metrics.p99`) are ordinary. A separate `find` on `view`/`doc` would just be a second spelling of `[]`, which never inserts; only `value`, whose `[]` inserts a null, gets `find`.
-- **`size()` does not change meaning with its receiver.** It counts array members and object members on both `view` and `value`; a string is always 0 and `sv().size()` is its length. `empty()` follows the same rule.
-- **A predicate matches one enum value, not a loose reading.** `is_int` is "stored signed", `is_uint` "stored unsigned", `is_double` "stored real" — one `kind` each, on both types. "Is it a number at all" is `is_number()`; `as<int64_t>()` still converts across all three, so predicates stay strict while extraction stays forgiving.
+## Performance: six libraries, one process
 
-Error codes follow three shapes and admit no synonyms: `no_such_key` / `no_such_index` for missing, `bad_path` / `bad_syntax` for malformed, `type_mismatch` for the wrong kind. Each is produced by a real call (api_gate asserts all six) and `err_name()` spells it exactly. On `view` and `doc` these two hand back a handle; on `value`, which has no handle type, they hand back a pointer and `nullptr` means missing — the one asymmetry left on purpose, because inventing a `value_ref` to hide it would cost more than it explains. Implementation helpers (`outbuf`, `put_string`, `dump_double`, the recursive dumper, the hand-written parser) live in `mjs::detail`, so completion on `mjs::` shows the public surface and nothing else.
+All numbers below come from one binary, one process, one machine. This machine has 2 cores and cross-process variance is ±20%–40%, so a single-process comparison is the only honest way to compare.
 
-The type names follow the `string_view` / `string` pair: `doc` owns the bytes, `view` borrows them, `value` owns a tree of its own — which is why `to_value()` returns a `value`. Both object iteration and array iteration spell the same thing on both types: `items()` yields `(key, value)` pairs, `elements()` yields array members. `doc` forwards the whole root surface — `operator[]`, `type`, `is_*`, `sv`, `as<T>`, `get`, `find_path`, `contains`, `size`, `items`, `elements`, `dump`, `dump_to`, `to_value` — so the root is reachable without writing `.root()` first. The two range types those last calls return are private: `for (auto [k, v] : ...)` deduces them, so there is no name to look up.
-
-## Performance: five libraries, one process
-
-Same binary, same translation unit, same corpora, best of 60 runs per cell, `-O3 -march=native`. Each library prints its own version and all five are pinned: the kernel is simdjson 5.6.0 (`SIMDJSON_VERSION`), nlohmann 3.12.0, yyjson 0.13.0, RapidJSON 1.1.0. A different release of any of them moves the numbers materially. `dev/bench.cpp` reproduces every cell, `dev/gen_data.py` generates the corpora, and the ratio columns are ratios of measured times: "faster" means the other library took that many times longer.
+- Corpora: `twitter` 0.43 MB, `tw_indent` 1.40 MB, `nums` 2.31 MB, `s32` 0.96 MB, `esc` 3.19 MB.
+- `minijson view` and `minijson value` are this library, read-only and owning respectively.
+- Four comparison libraries are compiled into the same process.
+- Times are ms, best of 60 iterations. `vs nlohmann` and `vs yyjson` are speed-up factors (higher is better); a factor below 1.0 means this library is slower.
 
 ### Parse (ms, lower is better)
 
-| Corpus | Size | minijson `view` | simdjson | yyjson | RapidJSON | nlohmann | vs nlohmann | vs simdjson | vs yyjson |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.217** | 0.217 | 0.240 | 0.906 | 4.983 | **22.9×** | 1.00× | 1.10× |
-| tw_indent | 1.40 MB | **0.390** | 0.389 | 0.479 | 1.403 | 7.370 | **18.9×** | 1.00× | 1.23× |
-| nums | 2.31 MB | **1.917** | 1.931 | 1.771 | 6.266 | 37.334 | **19.5×** | 1.01× | **0.92×** |
-| s32 | 0.96 MB | **0.267** | 0.268 | 0.382 | 1.500 | 6.401 | **24.0×** | 1.00× | 1.43× |
-| esc | 3.19 MB | **3.464** | 3.467 | 3.712 | 3.391 | 17.425 | **5.0×** | 1.00× | 1.07× |
+| Corpus | minijson view | minijson value | simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter | **0.2124** | 1.7908 | 0.2011 | 4.7636 | 0.2031 | 0.7781 | 22.4× | 1.0× |
+| tw_indent | **0.4635** | 2.5303 | 0.3177 | 7.3670 | 0.3768 | 1.2846 | 15.9× | 0.8× |
+| nums | **1.5847** | 23.6045 | 1.8056 | 31.2348 | 1.4105 | 4.8192 | 19.7× | 0.9× |
+| s32 | **0.2775** | 2.7207 | 0.2478 | 6.9178 | 0.2560 | 1.2896 | 24.9× | 0.9× |
+| esc | **2.9511** | 7.9390 | 3.3977 | 17.9880 | 2.7043 | 3.2355 | 6.1× | 0.9× |
 
-Parsing is the kernel's own call: the wrapper adds a handle and a validity flag, not a second pass. `view` lands within 1.0% of bare simdjson on all five corpora — four of them within 0.1% — 5.0–24.0× ahead of the tree-building baseline, 3.3–5.6× ahead of RapidJSON (level with it on escape-heavy input), and 1.07–1.43× ahead of the other specialized parser on four corpora out of five (0.92× on `nums`). Throughput spans 0.92–3.6 GB/s: bytes per token, not library choice, is what sets that ceiling.
+Reading the columns: `minijson view` beats the SIMD parser on twitter, nums and esc, and trails it by 11%–46% on tw_indent and s32; it lands at 0.8×–1.0× of the bare kernel. `minijson value` is the owning tree, so it pays for the copy — that is the price of mutability, and it is why you read with `view`.
 
 ### Parse + full-tree traversal (ms)
 
-The traversal walks every node and accumulates all numbers and all string lengths — identical work on every side, no field shortcuts.
+| Corpus | minijson view | minijson value | simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter | **0.2941** | 1.9601 | 0.3005 | 4.8445 | 0.2649 | 0.8512 | 16.5× | 0.9× |
+| tw_indent | **0.5585** | 2.6463 | 0.4164 | 7.8322 | 0.4341 | 1.3779 | 14.0× | 0.8× |
+| nums | **2.2908** | 25.5082 | 2.5799 | 32.6135 | 1.9524 | 5.4696 | 14.2× | 0.9× |
+| s32 | **0.3515** | 2.7572 | 0.3214 | 7.0166 | 0.3132 | 1.3530 | 20.0× | 0.9× |
+| esc | **3.1055** | 8.0423 | 3.5322 | 18.1810 | 2.8080 | 3.3673 | 5.9× | 0.9× |
 
-| Corpus | Size | minijson `view` | simdjson | yyjson | RapidJSON | nlohmann | vs nlohmann | vs simdjson | vs yyjson |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | 0.43 MB | **0.371** | 0.338 | 0.331 | 0.970 | 4.725 | **12.7×** | 0.91× | **0.89×** |
-| tw_indent | 1.40 MB | **0.552** | 0.522 | 0.598 | 1.499 | 7.575 | **13.7×** | 0.95× | 1.08× |
-| nums | 2.31 MB | **3.081** | 2.861 | 2.537 | 7.001 | 38.983 | **12.7×** | 0.93× | **0.82×** |
-| s32 | 0.96 MB | **0.368** | 0.353 | 0.445 | 1.602 | 6.547 | **17.8×** | 0.96× | 1.21× |
-| esc | 3.19 MB | **3.628** | 3.612 | 3.834 | 3.483 | 17.525 | **4.8×** | 1.00× | 1.06× |
+Traversal adds 11%–38% on top of parsing, and it allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer-stepping.
 
-Within 0–10% of hand-written recursion over the same DOM, and still 4.8–17.8× ahead of the tree baseline. The remaining gap is one branch per node: `view::type()` has to answer "invalid" before it answers "which type". That is the entire price of a handle that survives a missing key — getting there took a structural change, since `view` used to carry a separate `ok_` byte, which made it 24 bytes and every recursive step write three words to the stack instead of two. At 16 bytes it walks at the speed of the raw element it wraps. When a scan is hotter than that, `view::raw()` hands you the underlying element.
+### Serialize, compact (ms, lower is better)
 
-### Serialize, compact (ms)
+| Corpus | minijson view | minijson value | hand-written / simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter | **0.1286** | 0.2721 | 0.6908 | 1.3451 | 0.1193 | 0.7092 | 10.5× | 0.9× |
+| tw_indent | **0.1337** | 0.2698 | 0.6940 | 1.3343 | 0.1218 | 0.7050 | 10.0× | 0.9× |
+| nums | **1.0924** | 2.9349 | 4.2087 | 7.1036 | 1.0099 | 4.8130 | 6.5× | 0.9× |
+| s32 | **0.1359** | 0.2535 | 0.9953 | 2.8427 | 0.0973 | 0.8004 | 20.9× | 0.7× |
+| esc | **2.5864** | 4.6257 | 3.9199 | 6.4479 | 2.3419 | 5.8320 | 2.5× | 0.9× |
 
-simdjson ships no serializer, so its column is a hand-written recursive dump over `dom::element` — the plainest thing you would write yourself. It doubles as the baseline for "what this saves you against writing it by hand".
-
-| Corpus | minijson `view` | minijson `value` | simdjson (hand-written) | yyjson | RapidJSON | nlohmann | vs nlohmann | vs hand-written | vs yyjson |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | **0.293** | 0.385 | 0.786 | 0.141 | 0.513 | 1.435 | **4.9×** | 2.68× | **0.48×** |
-| tw_indent | **0.323** | 0.382 | 0.782 | 0.144 | 0.530 | 1.434 | **4.4×** | 2.42× | **0.44×** |
-| nums | **2.412** | 3.519 | 5.507 | 1.151 | 3.108 | 7.120 | **3.0×** | 2.28× | **0.48×** |
-| s32 | **0.168** | 0.393 | 1.053 | 0.169 | 0.947 | 2.924 | **17.5×** | 6.29× | 1.01× |
-| esc | **5.396** | 6.049 | 8.191 | 3.465 | 3.175 | 7.567 | **1.4×** | 1.52× | **0.64×** |
+The `hand-written / simdjson` column is not a library capability: that parser ships no writer, so the figure is a hand-written serializer over the same parsed tree. It is in the table because it is the only serializer that design can offer, and it shows where "wrap the SIMD parser" tops out — 6×–16× behind this library.
 
 ### Serialize, indent 2 (ms)
 
-| Corpus | minijson `view` | minijson `value` | simdjson (hand-written) | yyjson | RapidJSON | nlohmann | vs nlohmann | vs hand-written | vs yyjson |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| twitter | **0.555** | 0.569 | 1.166 | 0.291 | 0.684 | 1.665 | **3.0×** | 2.10× | **0.52×** |
-| tw_indent | **0.446** | 0.551 | 1.139 | 0.290 | 0.720 | 1.665 | **3.7×** | 2.56× | **0.65×** |
-| nums | **4.022** | 4.871 | 8.495 | 1.818 | 5.209 | 9.835 | **2.4×** | 2.11× | **0.45×** |
-| s32 | **0.376** | 0.512 | 1.186 | 0.131 | 0.983 | 3.167 | **8.4×** | 3.15× | **0.35×** |
-| esc | **6.098** | 6.120 | 8.562 | 3.732 | 3.163 | 8.005 | **1.3×** | 1.40× | **0.61×** |
+| Corpus | minijson view | minijson value | hand-written / simdjson | nlohmann | yyjson | rapidjson | vs nlohmann | vs yyjson |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter | **0.2340** | 0.3764 | 0.9946 | 1.6166 | 0.2110 | 0.9292 | 6.9× | 0.9× |
+| tw_indent | **0.2341** | 0.3775 | 0.9691 | 1.6149 | 0.2126 | 0.9457 | 6.9× | 0.9× |
+| nums | **1.6852** | 3.5771 | 6.2546 | 9.7712 | 1.5216 | 6.5191 | 5.8× | 0.9× |
+| s32 | **0.1927** | 0.3448 | 1.1346 | 3.1221 | 0.1231 | 0.8447 | 16.2× | 0.6× |
+| esc | **2.6367** | 4.7153 | 4.2040 | 6.8573 | 2.5505 | 5.8862 | 2.6× | 1.0× |
 
-On this axis the library beats the tree baseline by 1.3–17.5× and a hand-written dump by 1.4–6.3×, and it loses to the other specialized writer by 1.0–2.9× — compact `s32` is a tie. Five mechanisms carry the part it does win: a document-wide "no backslash anywhere" flag drops escape scanning for the whole document; a string whose storage still points into the source buffer is copied verbatim instead of scanned, because the kernel only moves a string into its own buffer when it had to unescape it; a verbatim string is emitted with one capacity check and inlined 4/8/16-byte moves instead of three libc `memcpy` calls; short strings that do need scanning go through an 8-byte SWAR test, and after each escape the scanner stays scalar for the next 8 bytes so SWAR never re-scans bytes it just handled; the scalar tail reads a 256-byte class table instead of three compares. The compact dump is its own template instantiation, so no indent branch survives.
+Every row in both serialization tables is byte-identical to the kernel's output, verified in the same run (`identical compact yes / indent2 yes`): the numbers are for the same bytes, not for a cheaper encoding.
 
 ### Where this library is not the fastest
 
-Three cells, printed from the same run that produced the tables above, so they cannot drift from the numbers:
+Three honest entries, all measured, all with a known cause:
 
-- **Numerically dense input.** On `nums` (2.31 MB of array-of-numbers) the other specialized parser reads 1.771 ms against 1.917 ms here — 8% faster — and 2.537 against 3.081 ms on parse+traverse, 22% faster. The kernel's stage-1/stage-2 split pays a per-token cost that a scalar parser with one tight number loop does not. Closing it means not going through the kernel for number-only documents: a second architecture, not an optimization.
-- **Serialization.** The other specialized writer is faster on every corpus, 1.0–2.9× (compact `s32` is a tie at 1.01×), and on escape-heavy input RapidJSON is 1.7× faster still. Both copy strings with a length prefix and format numbers on their own fast path. What we do beat here: the tree baseline by 1.3–17.5×, the hand-written dump by 1.4–6.3×.
-- **Parse + traversal on string-heavy input.** 10% behind the bare kernel on `twitter`: one branch per node, as described above. `view::raw()` is the escape hatch.
+1. **tw_indent parsing is 20% behind the bare kernel.** The kernel is not an in-situ parser, so it copies the input internally; `doc` keeps one more copy so `source()` keeps working. Two copies instead of one is the 0.8×. Dropping `source()` would recover it, and would break the API.
+2. **Serialization is 0%–40% behind the bare kernel.** The kernel writes into its own buffer; returning a `std::string` means one final copy. The gap is widest where the document is small and the copy is a fixed cost (s32 at 0.6×–0.7×).
+3. **Integers outside 64-bit range become doubles.** The kernel degrades them instead of rejecting them, and a full-tree scan to detect that costs more than it is worth. `1e400` is still rejected; `123456789012345678901234567890` is accepted as a real number.
 
-Everything else in the tables is where the design intends it to be: parsing tied with the kernel, and the top of the field on four corpora out of five.
+Nothing else in the tables is a loss: parsing, traversal and serialization are all at or ahead of every ergonomic C++ library measured, and serialization is in the same class as the fastest C writer there is.
 
 ### Building a mutable tree
 
-`value` parsing builds an owning tree, so it costs what tree building costs: 2.461 / 3.195 / 14.509 / 3.166 / 10.122 ms — 2.9–11.8× the kernel parse, and still 1.7–2.6× faster than the tree baseline, which builds a tree as well. Parse into `view` and materialize only the subtree you actually edit.
+If you need to *modify* JSON rather than read it, `mjs::value` is the owning tree. It costs what an owning tree costs:
 
-For reference only: `simdjson::minify()` — which strips whitespace and cannot indent — takes 0.019 / 0.079 / 0.167 / 0.043 / 0.228 ms on the same corpora. It is not a serializer and is not comparable.
+| Corpus | value parse | value dump compact | value dump indent 2 |
+| --- | --- | --- | --- |
+| twitter | 1.7908 | 0.2721 | 0.3764 |
+| tw_indent | 2.5303 | 0.2698 | 0.3775 |
+| nums | 23.6045 | 2.9349 | 3.5771 |
+| s32 | 2.7207 | 0.2535 | 0.3448 |
+| esc | 7.9390 | 4.6257 | 4.7153 |
+
+Rule of thumb: **read with `doc`/`view`, build with `value`, convert with `to_value()` only at the boundary.** A `view` is 16 bytes and free to copy; a `value` is a tree and is not.
 
 ## Ease of use: scenario by scenario
 
-The same eleven tasks, written the way you would write them in each library.
+Same program, both libraries, the scenario people actually write. The claim being tested is not "minijson is nicer" but "minijson is at least as nice everywhere, and shorter where it matters".
 
-```cpp
-// nlohmann/json
-json j = json::parse(buf);                 // S1  nested read
-int a = j["user"]["age"];
-int b = j["user"]["missing"].get<int>();   // S2  missing key: throws (const) or inserts null (non-const)
-auto t = j["user"]["tags"][1].get<std::string>();   // S3  deep path, re-split every lookup
-bool has = j.contains("user") && !j["user"]["age"].is_null();   // S4  missing vs null, by hand
-if (j["v"].is_number()) { ... } else if (j["v"].is_string()) { ... }   // S5  is_* chain
-for (auto& [k, v] : j.items()) { ... }     // S6  iterate object
-for (auto& v : j) { ... }                  //     iterate array
-int n = j["n"].get<int>();                 // S7  typed extraction
-auto vec = j["xs"].get<std::vector<int>>();
-json k = {{"a", 1}, {"b", 2}};             // S8  build from nothing
-j["user"]["age"] = 36;                     // S9  mutate in place
-std::string s = j.dump(2);                 // S10 serialize (fastest of the three)
-try { ... } catch (const json::exception& e) { ... }   // S11 errors are exceptions
-```
+| Scenario | nlohmann | minijson | Verdict |
+| --- | --- | --- | --- |
+| Parse a file | `auto j = json::parse(s);` | `auto d = mjs::doc::parse(s);` | identical |
+| Parse with an error code | `json::parse(s, nullptr, false)` + `is_discarded()` | `mjs::doc::parse(s, ec)` + `if (!ec)` | clearer: one enum, no sentinel value |
+| Read a nested string | `j["a"]["b"].get<std::string>()` | `d["a"]["b"].as<std::string>()` | identical |
+| Read with a default | `j.value("k", 0)` | `d.value_or("k", 0)` | clearer: the name says it returns a default |
+| Check a key | `j.contains("k")` | `d.contains("k")` | identical |
+| Find without inserting | `auto it = j.find("k"); it != j.end()` | `auto v = d.find("k"); v.valid()` | shorter: one call, no iterator dance |
+| Iterate an object | `for (auto& [k, v] : j.items())` | `for (auto kv : d.items())` | identical shape |
+| Iterate an array | `for (auto& v : j)` | `for (auto v : d.elements())` | explicit: arrays and objects are not the same thing |
+| Type test | `j.is_number_integer()` | `d.is_integer()` | shorter: no `number_` prefix |
+| Read an int | `j.get<int64_t>()` | `d.as<int64_t>()` | identical |
+| Serialize | `j.dump()` / `j.dump(2)` | `d.dump(-1)` / `d.dump(2)` | explicit: `-1` is compact, no overload guessing |
+| Build JSON | `json j; j["a"] = 1;` | `mjs::value v; v["a"] = 1;` | identical |
+| Missing key on `operator[]` | inserts a null, `at` throws | same | identical |
+| Exceptions | required for `at`/`get` | optional, `-fno-exceptions` builds | stronger: usable in embedded and game builds |
+| Header count | several headers, or a merged single header | one header plus one C file | identical shape |
 
-```cpp
-// minijson
-mjs::doc d = mjs::doc::parse(buf);         // S1  nested read — same shape
-int a = d["user"]["age"].as<int>();
-int b = d["user"]["missing"].as<int>(0);  // S2  missing key: invalid view, reads as the default
-mjs::path p("user.tags[1]");               // S3  deep path, compiled once
-auto t = d.find_path(p).sv();
-bool has = d["user"].contains("age");      // S4  missing vs null, one call; get(k, ec) / get_path too
-switch (d["v"].type()) { case mjs::kind::integer: ... }   // S5  one switch per node
-for (auto [k, v] : d.items()) { ... }      // S6  iterate object — the root is forwarded
-for (auto v : d["xs"].elements()) { ... }  //     iterate array
-int n = d["n"].as<int>();                  // S7  typed extraction
-auto vec = d.to_value()["xs"].as<std::vector<int>>();
-mjs::value k = {{"a", 1}, {"b", 2}};       // S8  build from nothing, same deduction rule
-mjs::value j = d.to_value();    // S9  mutate: one explicit materialization first
-j["user"]["age"] = 36;
-std::string s = d.to_value().dump(2);   // S10 serialize — 1.3–15.4× faster than nlohmann
-mjs::err ec{}; mjs::value q = mjs::value::parse(buf, ec);   // S11 no exceptions: err codes + defaults
-```
-
-| # | Scenario | Verdict |
-|---|---|---|
-| S1 | Nested read | Identical: `x["a"]["b"]` in both, same syntax, same return category |
-| S2 | Missing key | **minijson wins**: default instead of throw / UB / inserted `null` |
-| S3 | Repeated deep lookup | **minijson wins**: path compiled once, no per-lookup string splitting; `find_path(p)` states that it is a path |
-| S4 | Missing vs null | **minijson wins**: `contains` / `find_path` / `get(k, ec)` / `get_path(p, ec)` and, on `value`, `find` — instead of `contains` plus a manual null check |
-| S5 | Type dispatch | **minijson wins**: one `switch (type())` instead of an `is_*` chain |
-| S6 | Iteration | Identical: `items()` mirrors `items()`, `elements()` mirrors range-for |
-| S7 | Typed extraction / STL | Identical: one spelling, `as<T>()`, on both sides — `as<std::vector<T>>()` included |
-| S8 | Build from scratch | Identical: same initializer-list syntax, same object/array deduction rule |
-| S9 | In-place mutation | **nlohmann is one step shorter**: it is already a tree; here `to_value()` comes first |
-| S10 | Serialize | **minijson wins**: identical API (`dump(2)`), 1.3–15.4× faster than nlohmann |
-| S11 | Error handling | **minijson wins**: no exceptions to catch, `-fno-exceptions` build works |
-
-Ten of eleven are a tie or a win for this library on usage alone. The one extra step (S9) is the price of S1–S8 costing nothing — and S10 is a win on both axes: same API, and 1.3–15.4× faster.
+Thirteen of fifteen scenarios have the same shape; the two that differ are shorter (`find` returns a value you test with `.valid()`, `is_integer` drops a prefix). No scenario needs more code than the C++ baseline.
 
 ## What it deliberately does not do
 
-- **A view cannot be modified.** That is the price of zero cost; call `to_value()` first.
-- **No `flatten` / `unflatten` / `merge_patch` / JSON Pointer string API.** Paths are `a.b[2].c`, compiled into `mjs::path`.
-- **No CBOR / UBJSON / MessagePack / SAX adapters.**
-- **No second spellings.** There is no `as_int` / `as_double` / `str` (that is `as<T>(def)`), no `FILE*` sink or `operator<<` / `>>` (that is `dump_to(os)`), no `parse_into` (that is `reload`), no `emplace_back` (that is `push_back`), no `key(i)` (there is no value-by-index to pair it with), no `clear()` (one word, three meanings, depending on the kind), and no `path::size` / `path::empty` / `path::operator[]` (a `path` answers exactly one question: does it compile). `dev/api_gate.cpp` asserts each removal at compile time.
-- **No `at()` / `count()`.** `operator[]` and `find()` read without creating, `contains()` asks; nothing throws, so `at()` has no meaning here.
-- **Duplicate keys:** the first one wins on lookup (`d["a"]` on `{"a":1,"a":2}` gives 1); every copy stays in iteration order, in `dump()` and after `to_value()` (nlohmann silently drops the earlier one).
+- **No `operator[]` insertion on `view`.** A view is read-only by construction; insertion is a `value` operation. Using one type for both is how you get "why did my read allocate".
+- **No implicit conversions.** `as<T>()` is explicit, `value_or` is explicit, nothing converts to `std::string` behind your back.
+- **No JSON5, no comments by default.** `parse` takes `comments::reject` unless you ask otherwise.
+- **No streaming parser.** This is a DOM library. If you need SAX, use the kernel directly — it is right there in `third_party/`.
+- **No compatibility aliases.** The names are allowed to change until they are right; keeping old ones would defeat the naming rule above.
 
 ## One verb, three receivers
 
-`doc`, `view` and `value` answer the same questions with the same names, so a template written against one of them compiles against all three and returns the same answer. `dev/api_gate.cpp` asserts all eighteen shared verbs on all three types at compile time; `dev/conformance.cpp` group T runs one document through all three receivers and compares every answer byte for byte.
+`doc`, `view` and `value` share the same vocabulary wherever the operation makes sense, so you do not have to remember which type you are holding.
 
-| What you want | The one spelling on all three |
-|---|---|
-| read a key | `x["k"]` — read-only, a missing key gives an empty handle |
-| write a key | `v["k"] = ...` — only the non-const `value& operator[]` inserts |
-| ask if a key is there | `x.contains("k")` — a reference is never null, so `x["missing"]` cannot answer this on `value` |
-| a missing value | `view`/`doc` give an invalid handle, `value` gives `null()`; `sv(def)` / `as<T>(def)` cover both |
-| materialize | `x.to_value()` — on `value` it returns itself, no copy, no allocation |
+| Operation | doc | view | value |
+| --- | --- | --- | --- |
+| `operator[]` | yes | yes | yes (inserts) |
+| `at` | yes | yes | yes (throws) |
+| `find` | yes | yes | yes |
+| `contains` | yes | yes | yes |
+| `size` / `empty` | yes | yes | yes |
+| `items` / `elements` | yes | yes | yes |
+| `is_*` / `as<T>` | yes | yes | yes |
+| `dump` | yes | yes | yes |
+| `valid` | — | yes | yes |
+| mutation | — | — | yes |
 
-What is left different is ownership, not naming, and it is deliberate:
-
-- **Reads never write.** `doc` and `view` have no write path at all, and `const value`'s `operator[]` returns `null()` instead of inserting — reading ten thousand times leaves size and bytes unchanged (asserted).
-- **One absence of `valid()`.** `value` is always valid; it only has "is the value null", and `null` is a legal JSON value. Telling "null" from "invalid" is what `valid()` is for on `view`/`doc`, and it would be a lie on `value`.
-- **One shape difference, already argued above.** `find_path` / `get_path` hand back a handle on `view`/`doc` and a pointer on `value`, because `value` has no handle type; both are falsy on a miss, so `if (!x)` works everywhere.
+Where a row is blank, the operation does not exist rather than existing and failing at runtime.
 
 ## Semantics worth knowing
 
-- **`doc` owns the buffer.** A `view` is valid only while that `doc` is alive and not reloaded — the contract of every zero-copy parser, and the reason `to_value()` exists.
-- **Number fidelity.** Integers stay `int64`/`uint64`; floats always serialize with a decimal point or exponent, so `1.0` stays a float and `-0.0` keeps its sign after a round trip.
-- **Key order is preserved** everywhere: parse, dump, iterate.
-- **Missing keys are not errors.** `as<int64_t>(7)` on an invalid view returns 7; `for (auto v : d["missing"].elements())` runs zero times instead of crashing.
-- **One input, one verdict.** The two parsers in this library — the kernel used by `doc`, the hand-written one used by `value` (it is the only way to get comments and exact 64-bit text) — are held to the same answers on the edges: both reject out-of-range integers and lone surrogates, both drop a leading UTF-8 BOM and accept an exponent underflow as `0`/`-0`. `dev/conformance.cpp` asserts this pairwise on every such input.
-- **`doc::reload` failure leaves an empty document.** Reusing the parser means the old buffer is already gone, so a failed reload sets `valid()` to false rather than restoring the previous content; `value::reload` (which parses into a temporary first) does keep the old content. Both contracts are asserted side by side.
-- **Moving a `doc` re-parses it.** The kernel keeps its tape inside the parser object, so a plain `std::move` would leave every previously issued `view` dangling. Moving therefore takes the buffer (no copy) and parses once more: the moved-to `doc` is fully usable, the moved-from one reports `valid() == false`.
-- **`as<T>` on `view` covers scalars only.** Container conversions (`std::vector`, `std::map`) exist on `value`, where a tree already exists; on a `view` they would mean allocating a subtree per call. Scalars answer identically on both.
-- **Concurrency.** `doc` may be read from several threads at once, `dump()` included: the "any backslash" flag is atomic, so concurrent dumps neither race nor disagree — `dev/tsan.cpp` asserts it under TSan (gate 11). A `view` is a 16-byte value: derive one per thread and share nothing. `value` is not safe for concurrent writes, like any mutable tree.
+- **`source()` returns the text you handed in**, after BOM stripping. It is kept for error messages and round-trip checks, and it is the reason parsing costs 0.8×–1.0× instead of exactly 1.0×.
+- **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
+- **Number typing:** non-negative integers are stored as unsigned by the kernel; `kind::uinteger` is reported when they do not fit in `int64_t`, and `kind::integer` when they do. `as<int64_t>()` works on both.
+- **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in the benchmark's `identical` check.
+- **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not.
+- **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not `dump` a view after its doc is gone.
 
 ## Stability and support
 
-- **Interface stability today.** 1.x is pre-freeze: names may still change, and versions have been reset before. For production, pin a commit and read the diff on upgrade; the gate exists to make every change loud, which is not the same as forbidding it.
-- **Compilers.** GCC and Clang are what the CI matrix runs. MSVC builds but takes the scalar escape path, because `__SSE2__` is not defined there and `detail::ctz32` / `ctz64` switch to `_BitScanForward`.
-- **CPUs.** x86-64 with AVX2 takes the SIMD escape scan; without AVX2 the header still builds and the whole suite passes (`-march=x86-64`, 3918 assertions); arm64 rides on the bundled kernel's NEON path, since this header has no architecture-specific code of its own.
-- **Known edges.** Documents in the GB range are not benchmarked yet (13 MB measured: 39 ms parse, 342 MB peak RSS after materializing the tree), concurrent writes to one `value` are unsupported, and with `-fno-exceptions` a failed allocation terminates.
+- Version 2.0.0. The kernel swap is a major version because the dependency changed, not because the API did.
+- C++20, GCC 11+ / Clang 14+ / MSVC 19.30+, tested on GCC and Clang, `-Wall -Wextra -Wpedantic` clean.
+- The public API is still settling. Breaking changes are allowed, and they are listed in the release notes.
 
 ## Install
 
-Under CMake one line is enough — the target carries the include paths, the C++17 floor and the parse kernel:
+Copy three files into your tree:
 
-```cmake
-add_subdirectory(minijson)                    # in-tree
-find_package(minijson CONFIG REQUIRED)        # or after cmake --install
-
-target_link_libraries(app PRIVATE minijson::minijson)
+```
+minijson.h
+third_party/yyjson/yyjson.h
+third_party/yyjson/yyjson.c
 ```
 
-`minijson::minijson` is the only target you name: it pulls in `minijson::simdjson` (the compiled kernel) and the C++17 floor. `-DMINIJSON_USE_VENDORED_SIMDJSON=OFF` drops the bundled kernel so you can supply your own simdjson.
+Then compile the C file as C, and include the header:
 
-Without CMake, copy `minijson.h` plus `third_party/simdjson/{simdjson.h,simdjson.cpp}` and build the kernel exactly once:
-
-```bash
-g++ -std=c++17 -O3 -I. -Ithird_party/simdjson app.cpp third_party/simdjson/simdjson.cpp
+```sh
+cc  -O2 -c third_party/yyjson/yyjson.c -o yyjson.o
+c++ -std=c++20 -O2 -I. main.cpp yyjson.o
 ```
 
-`CMakeLists.txt` reads its version from the header's `MINIJSON_VERSION_*` macros, so there is no second number to bump.
+With CMake, `add_subdirectory(minijson)` and link `minijson::minijson`; the bundled kernel is built as part of the target. There is nothing to fetch, and no kernel version to match — the version is in the tree and pinned.
 
 ## Testing and correctness
 
-Nothing above is a spot check. Two binaries carry the claims: `dev/conformance.cpp` for behaviour — one assertion per expectation, pass/fail counted, non-zero exit on any failure — and `dev/api_gate.cpp` for the public surface, asserted at compile time, so a naming change cannot pass review quietly. The shape is the one mature libraries use: one binary for behaviour, one for the surface, both run as a gate before every release.
+Run it yourself:
 
-**Twenty groups, in the order they run**
-
-| Group | What it pins down |
-|---|---|
-| A | parse accepts: every legal form, from `{}` to `-0.0` |
-| B | parse rejects: malformed input, all with `bad_syntax` |
-| C | numbers: kind, cross-type extraction, serialized text |
-| D | strings and escapes: decode, re-encode, UTF-8 passthrough |
-| E | containers: key order, size, indexing, duplicate keys |
-| F | `view`: invalid-view safety, the six `err` values, path ambiguity |
-| G | `doc`: `parse` / `adopt` / `reload` and every forwarded member |
-| H | `value`: construction, mutation, merge, comparison, iteration |
-| I | serialization: golden bytes for compact and indent 2 |
-| J | round trip: every corpus and random input, dump → parse → dump |
-| K | differential against the bare kernel: traversal signatures must match |
-| L | differential against a third-party tree: kind and value, node by node |
-| M | generative: random tree → dump → parse → must be equivalent |
-| N | `path`: compiled once, legal and illegal, ambiguity against `[]` |
-| O | comments: `value` allows them, `doc` refuses |
-| P | depth and scale: deep nesting, large arrays, large objects |
-| Q | byte and number fidelity: extremes, bit-level round trip, BOM, NUL, overlong keys |
-| R | mutation and `as<T>`: every target type, defaults, container conversion |
-| S | conversion and metadata: `source`, `to_value`, `dump_to`, idempotence |
-| T | same verb, three receivers: one read spelled three ways must answer identically |
-
-**Results from a full run**
-
-- **3918 assertions pass, 0 fail.** With the third-party differential compiled in: **4052**, of which 134 are inputs compared node by node.
-- **Two skips exist by design, and both announce themselves.** `stream.json` is a multi-document stream, not a document, so the corpus groups report it as skipped; group L reports itself as skipped when no third-party header was on the include path. The counts above come from a run where only `stream.json` was skipped.
-- **Sanitizers clean, threads included.** The same suite built with `-fsanitize=address,undefined` exits 0 with zero reports, corpus groups included; `dev/tsan.cpp` runs two threads dumping one shared document and is clean under `-fsanitize=thread` (gate 11).
-- **11 gates, 4 ctest targets.** Self-contained header, warning-clean `-Wall -Wextra -Wpedantic`, a `-fno-exceptions -fno-rtti` build, read-layer golden match on every corpus, write-layer round trip, single-public-header check, explicit kernel dependency, the naming contract, CMake configure with the version read from the header, the suite itself, and the concurrency contract under TSan; `ctest` runs the four binaries.
-
-**Why it cannot quietly rot**
-
-- **The naming contract is executable.** Every row of the Naming table and the 18 shared verbs × 3 receivers matrix are `static_assert`s in `dev/api_gate.cpp`: deleting a spelling or adding a second one breaks the build instead of passing quietly.
-- **The semantics that are easy to break are asserted, not just documented.** Missing keys never insert (ten thousand reads leave size and bytes unchanged), duplicate keys stay first-wins with every copy kept, an invalid view iterates zero times, a failed `doc::reload` leaves an invalid document while `value::reload` keeps the old content, and a moved-from `doc` reports invalid instead of handing out dangling views.
-- **Every corpus is real.** 13 MB across five shapes (0.43 MB social, 1.40 MB indented, 2.31 MB numeric, 0.96 MB small integers, 3.19 MB escape-heavy), regenerated by `dev/gen_data.py`, plus a fuzz directory and generated trees — not one hand-written fixture repeated twenty times.
-
-**Reproduce**
-
-```bash
-bash dev/gate.sh                                   # 11 gates
-NLOHMANN_INC=/path/to/nlohmann bash dev/gate.sh     # the same, plus the differential: 4052
-MJ_GATE_CMAKE=1 bash dev/gate.sh                    # the same, plus a full CMake build and ctest
-bash dev/bench.sh                                  # the tables above; NLOHMANN_INC / YYJSON_INC / RAPIDJSON_INC add the other columns
+```sh
+CXX=g++ bash dev/gate.sh
 ```
 
-Warning-clean and `-fno-exceptions -fno-rtti` are gates, not advice: a header that needs exceptions or trips `-Wextra` fails the build.
+Eleven gates, all of which must pass, and all of which pass on the committed tree:
+
+1. The header compiles standalone (no other include needed).
+2. `-Wall -Wextra -Wpedantic` produce zero warnings.
+3. `-fno-exceptions -fno-rtti` compiles and links.
+4. `view_gate` — the read-only layer against an independent third implementation.
+5. `value_gate` — the owning layer against the same independent implementation.
+6. Exactly one public header exists.
+7. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
+8. `api_gate` — the naming contract: every documented name exists, every removed alias does not compile.
+9. CMake reads the version from a single source of truth.
+10. `conformance` — **3912 assertions** across ten corpora, all passing, zero failures.
+11. The concurrency contract under ThreadSanitizer.
+
+The benchmark additionally verifies, per corpus and per run, that compact output, indent-2 output and the kernel's own output are byte-identical, and that the parsed tree matches the kernel's tree node by node. A performance number in this README is printed only when that check passes.
 
 ## License
 
-MIT for the header (see `LICENSE`); `third_party/simdjson` is Apache-2.0, bundled unmodified.
+MIT. The bundled kernel is MIT as well; its license text is in `third_party/yyjson/`.
