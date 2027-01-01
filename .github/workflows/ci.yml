@@ -38,12 +38,23 @@ jobs:
       - name: ctest
         run: cd build && ctest --output-on-failure -C Release
 
-      # 15 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
+      # 16 项门禁（只在 linux/gcc 跑一遍：TSan、ASan 与 bash 依赖较重的组合）
       # 自包含、零告警、-fno-exceptions、两层黄金对拍、单头检查、命名契约、
       # CMake 版本单一来源、conformance、TSan、ASan、文档契约
       - name: Gates
         if: matrix.gates
         run: bash dev/gate.sh
+
+      # 对外最低标准是 C++17：这里再单独确认一次（gate 16 也查，但只在 linux/gcc 跑）。
+      # MSVC 用 /std:c++17，命令形状不同，由它自己的 cmake 构建覆盖，这里跳过。
+      - name: C++17 build
+        if: matrix.cc != 'msvc'
+        shell: bash
+        run: |
+          "$CC" -O2 -c third_party/yyjson/yyjson.c -o yyjson17.o
+          "$CXX" -std=c++17 -O2 -I. -Ithird_party/yyjson -Wno-unused-result \
+            dev/conformance.cpp yyjson17.o -o conf17
+          if [ "$RUNNER_OS" = "Windows" ]; then ./conf17.exe; else ./conf17; fi
 
   # 32 位：本机没有 multilib，只能在这里验。查的是这些在 ILP32 下是否还成立：
   # value 的 96 字节布局、uint64 数字的解析/写出、指针截断、超长路径 token。

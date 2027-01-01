@@ -135,6 +135,16 @@ else
   echo "跳过（本机无 clang，CI 的 fuzz job 覆盖）"; ok
 fi
 
+# 16. 最低标准 C++17：库对外要求 C++17 及以上，所以每个 TU 都要在 -std=c++17 下真的编得过。
+#     这里只做编译（-fsyntax-only），运行由第 10 项在 C++20 下覆盖；两边标准都要能站住。
+step "16 C++17 可编译（最低标准）"
+if $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" "$R/dev/doc_api_probe.cpp" 2> "$OUT/c17.log" &&
+   $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" "$R/dev/api_gate.cpp" 2>> "$OUT/c17.log" &&
+   $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" $nl_inc "$R/dev/conformance.cpp" 2>> "$OUT/c17.log" &&
+   printf '#include "minijson.h"\nint main(){return 0;}\n' > "$OUT/c17min.cpp" &&
+   $CXX -std=c++17 $NATIVE -fsyntax-only -I"$R" -I"$YY" "$OUT/c17min.cpp" 2>> "$OUT/c17.log"; then ok; else
+  bad; grep -m5 "error:" "$OUT/c17.log"; fi
+
 echo
 if [ "$fail" -eq 0 ]; then echo "全部门禁通过"; else echo "门禁失败"; fi
 exit "$fail"
