@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
         yyjson_doc_free(d);
       }));
   row("minijson parse (keep)", ns_per_op(N, [&] {
-        auto d = mjs::doc::parse(src);
+        auto d = mjs::doc::parse(src, mjs::source_policy::keep);
         g_sink += static_cast<long long>(d.size());
       }));
   row("minijson parse (drop)", ns_per_op(N, [&] {
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
 
   // ---- 序列化（解析在计时外）----
   auto d = mjs::doc::parse(std::string_view(src), mjs::source_policy::drop);
-  yyjson_val* root = d.root().raw();
+  yyjson_val* root = mjs::detail::raw(d.root());
   std::vector<char> buf(src.size() * 4);
   std::string out;
   out.reserve(src.size() * 4);

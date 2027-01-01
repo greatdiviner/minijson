@@ -691,13 +691,13 @@ int main(int argc, char** argv) {
     CHECK(d.contains("a") && !d.contains("A"));
     CHECK(d.find_path("").valid() && d.find_path("").type() == mjs::kind::object);
 
-    // dump / dump_to 三条出口一致；raw() 不改变语义
+    // dump / dump_to 三条出口一致；detail::raw() 不改变语义
     std::string via_string, via_indent;
     d.dump_to(via_string);
     d.dump_to(via_indent, 2);
     CHECK_STR(via_string, d.dump());
     CHECK_STR(via_indent, d.dump(2));
-    CHECK(yyjson_is_obj(d.root().raw()));
+    CHECK(yyjson_is_obj(mjs::detail::raw(d.root())));
 
     // to_value：物化后互相独立
     mjs::value copy = d["a"].to_value();
@@ -1443,7 +1443,17 @@ int main(int argc, char** argv) {
   section("S 互转与视图/文档元信息：source、to_value、dump_to、幂等");
   // =========================================================================
   {
-    auto d = mjs::doc::parse(R"({"a":[1,{"b":"x"}],"c":true})");
+    // 默认是 drop：source() 为空，has_source() 为假——这一条本身就是契约断言。
+    {
+      auto dflt = mjs::doc::parse(R"({"a":[1,{"b":"x"}],"c":true})");
+      CHECK(dflt.valid() && !dflt.has_source() && dflt.source().empty());
+      CHECK(dflt.dump() == R"({"a":[1,{"b":"x"}],"c":true})");   // 不给原文也照样能写回
+      const std::string body = R"({"a":[1,{"b":"x"}],"c":true})";
+      auto kept = mjs::doc::parse(body, mjs::source_policy::keep);
+      CHECK(kept.has_source() && kept.source() == body);
+      CHECK(!mjs::doc::parse(body, mjs::source_policy::drop).has_source());
+    }
+    auto d = mjs::doc::parse(R"({"a":[1,{"b":"x"}],"c":true})", mjs::source_policy::keep);
     CHECK(d.valid());
     CHECK(d.source() == std::string_view(R"({"a":[1,{"b":"x"}],"c":true})"));
     CHECK(d.dump() == std::string(d.source()));                       // 紧凑输出与源码等长（本输入无空白）

@@ -14,6 +14,17 @@
 #include <vector>
 
 static int g_bad = 0;
+// 只读算法的双类型契约：同一段代码必须能同时吃 view（只读游标）与 value_ref（可变游标），
+// 以及 value（整份文档）。这里只用三层共有、且成本为零的读操作。
+template <class N> std::size_t read_probe(N n) {
+  std::size_t r = (n.type() == mjs::kind::object) ? 1u : 0u;
+  r += n.size();
+  r += (n.is_null() ? 1u : 0u) + (n.is_string() ? 1u : 0u) + (n.is_object() ? 1u : 0u);
+  r += static_cast<std::size_t>(n.template as<double>(0.0) != 0.0);
+  (void)n.sv();
+  return r;
+}
+
 static void ck(bool cond, const char* what) {
   if (!cond) {
     std::printf("  FAIL  %s\n", what);
@@ -48,7 +59,18 @@ MJS_HAS(has_shr, std::declval<std::istream&>() >> std::declval<T&>());
 MJS_HAS(has_key_index, std::declval<const T&>().key(size_t(0)));
 MJS_HAS(has_clear, std::declval<T&>().clear());
 MJS_HAS(has_to_value, std::declval<const T&>().to_value());
+MJS_HAS(has_raw_member, std::declval<const T&>().raw());
 #undef MJS_HAS
+
+// 内核指针只能从 detail::raw() 出，不能挂在 view/value_ref 上：
+// 挂在成员上等于把 yyjson 的类型写进公开契约，下次换内核就断。
+static_assert(!has_raw_member<mjs::view>::value, "view 不该有 raw() 成员，用 detail::raw(v)");
+static_assert(!has_raw_member<mjs::value_ref>::value, "value_ref 不该有 raw() 成员，用 detail::raw(r)");
+static_assert(!has_raw_member<mjs::value>::value, "value 不该有 raw() 成员");
+// 后门本身要真的存在，且只以 detail::raw 的形式存在（重载吃两种游标）
+static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::view>())), yyjson_val*>);
+static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::value_ref>())),
+                             yyjson_mut_val*>);
 
 // path 只回答"编译成功了吗"：size/operator[]/token 都是内部遍历用的名字
 template <class T, class = void> struct has_path_size : std::false_type {};
@@ -345,7 +367,28 @@ int main() {
     ck(mval.size() == before + 1 && mval["zz"].as<int64_t>() == 1, "非 const value 的 operator[] 才插入");
   }
 
-  // ---- 13. 版本号 -----------------------------------------------------
+  // ---- 13. 默认源策略：drop 是默认，has_source() 是唯一的查询入口 -------
+  {
+    const std::string body = R"({"a":[1,2],"b":"x"})";
+    auto dflt = mjs::doc::parse(body);
+    ck(!dflt.has_source() && dflt.source().empty(), "doc::parse 默认 = drop（不回放原文）");
+    ck(dflt.dump() == body, "默认 drop 仍然能原样写回");
+    auto kept = mjs::doc::parse(body, mjs::source_policy::keep);
+    ck(kept.has_source() && kept.source() == body, "keep 才回放原文");
+    ck(!mjs::doc::parse(body, mjs::source_policy::drop).has_source(), "显式 drop 不回放原文");
+
+    // 只读算法必须对 view 和 value_ref 都能实例化，并给出同一个答案：
+    // 这样"同一段只读代码吃两种句柄"是被断言保证的，而不是靠巧合。
+    auto d = mjs::doc::parse(body);
+    auto v = d.to_value();
+    const auto rv = read_probe(d["a"]);          // view（同一节点）
+    const auto rr = read_probe(v["a"]);          // value_ref
+    ck(rv == rr, "同一段只读算法对 view 与 value_ref 结果一致");
+    auto sub = mjs::doc::parse("[1,2,3]");
+    ck(read_probe(sub.root()) == read_probe(sub.to_value()), "同一段只读算法对 view 与 value 结果一致");
+  }
+
+  // ---- 14. 版本号 -----------------------------------------------------
   ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
 
   if (g_bad == 0) {

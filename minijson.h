@@ -133,7 +133,9 @@ class view;
 class doc;
 class value;
 
-namespace detail { class value_builder; }
+namespace detail {
+struct raw_access;  // 唯一的内核后门：由 detail::raw() 使用，不进公开面
+}
 
 // ============================================================================
 //  detail：实现细节。公开面只留 view/doc/value/path/kind/err/comments 与少数自由函数，
@@ -973,14 +975,14 @@ class view {
   void dump_to(std::string& out, int indent = -1) const;
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
-  // 与内核的唯一接口：热扫描时拿到底层值自己递归。
-  yyjson_val* raw() const { return v_; }
+  // 内核指针不从这里出：需要自己递归热扫描时用 detail::raw(v)（后门，随内核版本变化）。
 
   value to_value() const;
 
  private:
   std::string dump_reserve(int indent, size_t reserve, bool no_esc = false) const;
   friend class doc;
+  friend struct detail::raw_access;
 
   // 输出容量估计的输入长度：内核把「解析时读了多少字节」记在 doc 上，
   // 用它比调用点传的常数准得多（子视图也能拿到整篇的量级）。
@@ -1073,12 +1075,14 @@ class doc {
   ~doc() { yyjson_doc_free(d_); }
 
   // ---- 解析 ----
-  // keep（默认）：留一份源文本，source() 可回放输入。代价是每个文档多一次
-  //   输入长度大小的拷贝（小文档上是多一次 malloc）。
-  // drop：不留源文本，source() 返回空。内核在非 insitu 模式下会把整篇拷进它
-  //   自己的内存池（已实测：输入释放后字符仍然可读），所以丢掉源缓冲是安全的，
-  //   这条路径与裸内核的分配次数完全相同 —— REST 这类小文档高频场景用它。
-  static doc parse(std::string_view s) { return parse(s, source_policy::keep); }
+  // drop（默认）：不留源文本，source() 返回空、has_source() 为 false。内核在非 insitu
+  //   模式下会把整篇拷进它自己的内存池（已实测：输入释放后字符仍然可读），所以丢掉源
+  //   缓冲是安全的，这条路径的分配次数与裸内核完全相同 —— 服务端高频解析用它，
+  //   默认就是它：默认值必须代表推荐用法，否则每个请求都白付一次拷贝。
+  // keep：留一份源文本，source() 可回放输入。代价是每个文档多一次输入长度大小的
+  //   拷贝（小文档上是多一次 malloc），REST 实测 +8%。
+  // 「我还能不能回放原文」用 has_source() 查，不要靠记自己传了什么。
+  static doc parse(std::string_view s) { return parse(s, source_policy::drop); }
 
   static doc parse(std::string_view s, source_policy sp) {
     doc dd;
@@ -1140,7 +1144,7 @@ class doc {
     return dd;
   }
 
-  static doc parse(std::string_view s, err& ec) { return parse(s, ec, source_policy::keep); }
+  static doc parse(std::string_view s, err& ec) { return parse(s, ec, source_policy::drop); }
 
   static doc parse(std::string_view s, err& ec, source_policy sp) {
     doc d = parse(s, sp);
@@ -1154,7 +1158,7 @@ class doc {
     return d;
   }
 
-  bool reload(std::string_view s) { return reload(s, source_policy::keep); }
+  bool reload(std::string_view s) { return reload(s, source_policy::drop); }
 
   bool reload(std::string_view s, source_policy sp) {
     yyjson_doc_free(d_);
@@ -1178,7 +1182,7 @@ class doc {
     return d_ != nullptr;
   }
 
-  bool reload(std::string_view s, err& ec) { return reload(s, ec, source_policy::keep); }
+  bool reload(std::string_view s, err& ec) { return reload(s, ec, source_policy::drop); }
 
   bool reload(std::string_view s, err& ec, source_policy sp) {
     const bool r = reload(s, sp);
@@ -1266,6 +1270,8 @@ class doc {
 
   void dump_to(std::ostream& os, int indent = -1) const { os << dump(indent); }
 
+  // 还能不能回放原文（keep 且未被 insitu 改写）。drop 是默认，所以这条要显式问。
+  bool has_source() const { return src_ok_; }
   // insitu 解析会就地改写输入，此后再无原文可回放
   std::string_view source() const {
     return src_ok_ ? std::string_view(src_) : std::string_view{};
@@ -1878,6 +1884,7 @@ class value_ref {
 
  private:
   friend class value;
+  friend struct detail::raw_access;
   // 就地替换：新节点内容搬进当前节点地址，保留它在父容器链上的 next。
   void assign_(yyjson_mut_val* src) {
     if (!n_ || !src) return;
@@ -2261,6 +2268,22 @@ inline bool value::parse_impl(std::string_view s, value& out, comments c) {
   out = value(m);   // 接管：旧内容随旧 doc 一起释放
   return true;
 }
+// ============================================================================
+//  内核后门：唯一允许内核指针离开本库的地方
+// ============================================================================
+// 公开面上没有任何 yyjson 类型。要自己写零拷贝热扫描（比如只从一份大文档里抽几个
+// 字段）时，用 detail::raw() 拿到底层节点，再调内核 API 自己递归：
+//   const yyjson_val* n = mjs::detail::raw(d["items"]);
+// 这条通道不属于稳定接口：换内核版本时它会跟着变，所以它不挂在 view/value 上。
+namespace detail {
+struct raw_access {
+  static yyjson_val* get(view v) { return v.v_; }
+  static yyjson_mut_val* get(value_ref r) { return r.n_; }
+};
+inline yyjson_val* raw(view v) { return raw_access::get(v); }
+inline yyjson_mut_val* raw(value_ref r) { return raw_access::get(r); }
+}  // namespace detail
+
 }  // namespace mjs
 
 #endif  // MINIJSON_H
