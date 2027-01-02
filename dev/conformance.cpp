@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
       CHECK_MSG(ec == mjs::err::bad_syntax, t);
       mjs::err ecv = mjs::err::ok;
       auto v = mjs::value::parse(t, ecv);
-      CHECK_MSG(v.is_null(), t);
+      CHECK_MSG(!v.valid() && v.type() == mjs::kind::invalid, t);
       CHECK_MSG(ecv == mjs::err::bad_syntax, t);
     }
     // 非法 UTF-8 字节序列
@@ -766,8 +766,9 @@ int main(int argc, char** argv) {
   section("H value：构造、修改、合并、比较、迭代");
   // =========================================================================
   {
-    mjs::value v;                                  // null
-    CHECK(v.is_null());
+    mjs::value v;                                  // 空手：还没有值（invalid），不是 null
+    CHECK(!v.valid() && v.type() == mjs::kind::invalid);
+    { const mjs::value n0(nullptr); CHECK(n0.valid() && n0.is_null()); }   // 要 null 就写 nullptr
     CHECK(v.as<int>(3) == 3);
     CHECK_STR(v.dump(), "null");
 
@@ -1081,7 +1082,7 @@ int main(int argc, char** argv) {
     auto rnd_value = [&](auto&& self, int depth) -> mjs::value {
       const int pick = int(rng() % (depth >= 3 ? 6 : 9));
       switch (pick) {
-        case 0: return mjs::value();
+        case 0: return mjs::value(nullptr);
         case 1: return mjs::value(rng() % 2 == 0);
         case 2: return mjs::value(int64_t(rng() % 2000) - 1000);
         case 3: return mjs::value(uint64_t(rng()));
@@ -1197,7 +1198,7 @@ int main(int argc, char** argv) {
       auto v2 = mjs::value::parse("/*a*/[1,2]", mjs::comments::allow);
       CHECK(v2.is_array() && v2.size() == 2);
       auto v3 = mjs::value::parse("[1,2] // note");        // 默认拒绝
-      CHECK(v3.is_null());
+      CHECK(!v3.valid());
       auto v4 = mjs::value::parse("/*a*/[1,2]", allow_c);
       CHECK(v4.is_array() && v4.size() == 2);
       mjs::err ec = mjs::err::bad_syntax;
@@ -1347,12 +1348,12 @@ int main(int argc, char** argv) {
       auto d = mjs::doc::parse(t, e1);
       auto v = mjs::value::parse(t, e2);
       CHECK_MSG(!d.valid() && e1 == mjs::err::bad_syntax, t);
-      CHECK_MSG(v.is_null() && e2 == mjs::err::bad_syntax, t);
+      CHECK_MSG(!v.valid() && e2 == mjs::err::bad_syntax, t);
     }
     for (const char* t : {"1e-400", "-1e-400"}) {
       auto d = mjs::doc::parse(t);
       auto v = mjs::value::parse(t);
-      CHECK_MSG(d.valid() && v.is_null() == false, t);
+      CHECK_MSG(d.valid() && v.valid(), t);
       CHECK_MSG(d.as<double>(9) == 0.0 && v.as<double>(9) == 0.0, t);
       CHECK_MSG(std::signbit(d.as<double>()) == std::signbit(v.as<double>()), t);
     }
@@ -1363,12 +1364,12 @@ int main(int argc, char** argv) {
       auto d = mjs::doc::parse(bom);
       auto v = mjs::value::parse(bom);
       CHECK(d.valid() && d["a"].as<int>() == 1);
-      CHECK(!v.is_null() && v["a"].as<int>() == 1);
+      CHECK(v.valid() && v["a"].as<int>() == 1);
       // 关键不是"单个库怎么判"，而是两层必须同判：这里放一批边角输入做一致性对拍
       for (const char* t : {"\xef\xbb\xbf{}", "\xef\xbb\xbf [1]", " \xef\xbb\xbf {}", "\xef\xbb",
                             "\xef\xbb\xbf", "[1,]\xef\xbb\xbf", "{}\xef\xbb\xbf"}) {
         const bool ok_doc = mjs::doc::parse(t).valid();
-        const bool ok_val = !mjs::value::parse(t).is_null();
+        const bool ok_val = mjs::value::parse(t).valid();
         CHECK_MSG(ok_doc == ok_val, t);
       }
     }
@@ -1472,7 +1473,7 @@ int main(int argc, char** argv) {
 
     // 修改：push_back / erase / update
     mjs::value arr;
-    CHECK(arr.is_null());
+    CHECK(!arr.valid() && arr.type() == mjs::kind::invalid);
     arr.push_back(1);
     CHECK(arr.is_array() && arr.size() == 1);                        // null 自动变数组
     arr.push_back(mjs::value("s"));
@@ -1603,15 +1604,15 @@ int main(int argc, char** argv) {
     CHECK(v["arr"][2][0].as<int64_t>() == val["arr"][2][0].as<int64_t>());
     // 缺键：三种接收者的"空"必须等价
     CHECK(!v["zz"].valid() && !d["zz"].valid());
-    CHECK(val["zz"].is_null());
+    CHECK(!val["zz"].valid() && val["zz"].type() == mjs::kind::invalid);
     CHECK(v["zz"].sv("D") == "D" && val["zz"].sv("D") == "D");
     CHECK(v["zz"].as<int64_t>(-1) == -1 && val["zz"].as<int64_t>(-1) == -1);
-    CHECK(v["zz"].type() == mjs::kind::invalid && val["zz"].type() == mjs::kind::null);
+    CHECK(v["zz"].type() == mjs::kind::invalid && val["zz"].type() == mjs::kind::invalid);
     // 越界下标：同样的"空"
     CHECK(!v[99].valid() && !d[99].valid());
-    CHECK(val[99].is_null());
+    CHECK(!val[99].valid() && val[99].type() == mjs::kind::invalid);
     // 非容器上的读法：一律空，不崩
-    CHECK(v["s"][0].type() == mjs::kind::invalid && val["s"][0].is_null());
+    CHECK(v["s"][0].type() == mjs::kind::invalid && val["s"][0].type() == mjs::kind::invalid);
     CHECK(v["s"].size() == 0 && val["s"].size() == 0);          // 字符串长度只走 sv().size()
     CHECK(v["s"].elements().size() == 0 && val["s"].elements().size() == 0);
 
@@ -1630,11 +1631,11 @@ int main(int argc, char** argv) {
     const mjs::path bad("a..b");
     CHECK(!v.get_path(bad, b1).valid() && b1 == mjs::err::bad_path);
     CHECK(!d.get_path(bad, b2).valid() && b2 == mjs::err::bad_path);
-    CHECK(val.get_path(bad, b3) == nullptr && b3 == mjs::err::bad_path);
+    CHECK(!val.get_path(bad, b3).valid() && b3 == mjs::err::bad_path);
     mjs::err t1 = mjs::err::ok, t2 = mjs::err::ok, t3 = mjs::err::ok;
     CHECK(!v.get_path("s.x", t1).valid() && t1 == mjs::err::type_mismatch);
     CHECK(!d.get_path("s.x", t2).valid() && t2 == mjs::err::type_mismatch);
-    CHECK(val.get_path("s.x", t3) == nullptr && t3 == mjs::err::type_mismatch);
+    CHECK(!val.get_path("s.x", t3).valid() && t3 == mjs::err::type_mismatch);
 
     // 4) 遍历：键序与元素序一致
     std::vector<std::string> kv, ka;
@@ -1908,7 +1909,8 @@ int main(int argc, char** argv) {
     auto nul = mjs::value::parse("null");
     CHECK(!bad.valid());
     CHECK(nul.valid());
-    CHECK(bad.is_null() && nul.is_null());            // 只看类型区分不了
+    CHECK(bad.type() == mjs::kind::invalid);          // 2.0.0 起类型就能区分：
+    CHECK(nul.type() == mjs::kind::null);             // 空手是 invalid，真 null 是 null
     CHECK_STR(bad.dump(), "null");
     CHECK_STR(nul.dump(), "null");                    // 只看输出也区分不了
     mjs::err ec{};

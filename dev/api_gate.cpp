@@ -457,8 +457,9 @@ int main() {
 
   // ---- 10. 物化只有一条路：成员 to_value() ----------------------------
   ck(d.to_value() == v, "doc::to_value() 与 root().to_value() 同答案");
-  ck(!d.find_path("a.zz").to_value().is_object() && d.find_path("a.zz").to_value().is_null(),
-     "无效视图物化成 null");
+  ck(!d.find_path("a.zz").to_value().valid() &&
+     d.find_path("a.zz").to_value().type() == mjs::kind::invalid,
+     "无效视图物化成 invalid（插进容器时才被规约成 null）");
   ck(d["t"].to_value().size() == 2 && d["t"].to_value()[1].as<int64_t>() == 2, "数组物化逐元素拷贝");
   // path 只回答一个问题：编译成功了吗。空源码合法（表示根），无效源码才 valid()==false
   ck(mjs::path().valid() && mjs::path("$").valid() && mjs::path("a.b[2]").valid(), "合法 path 都 valid");
@@ -516,7 +517,7 @@ int main() {
     const std::size_t before = cval.size();
     ck(!tv["zz"].valid(), "view 读缺失给无效视图");
     ck(!td["zz"].valid(), "doc 读缺失给无效视图");
-    ck(cval["zz"].is_null(), "const value 读缺失给 null 引用");
+    ck(!cval["zz"].valid() && cval["zz"].type() == mjs::kind::invalid, "const value 读缺失给无效引用");
     ck(cval.size() == before, "const value 上 operator[] 绝不插入");
     // 写只在非 const value 上发生，且是同一个运算符
     mjs::value& mval = const_cast<mjs::value&>(tval);
@@ -551,7 +552,8 @@ int main() {
     auto nul = mjs::value::parse("null");
     ck(!bad.valid(), "解析失败 → valid() 为假");
     ck(nul.valid(), "合法 null → valid() 为真");
-    ck(bad.is_null() && nul.is_null(), "两者 is_null() 都为真：只看类型区分不了");
+    ck(bad.type() == mjs::kind::invalid, "解析失败 → kind::invalid");
+    ck(nul.type() == mjs::kind::null, "合法 null → kind::null（2.0.0 起类型能区分）");
     ck(bad.dump() == "null" && nul.dump() == "null", "两者 dump 都是 null：这正是需要 valid() 的原因");
     mjs::err ec{};
     auto bad2 = mjs::value::parse("not json", ec);
@@ -561,7 +563,7 @@ int main() {
   }
 
   // ---- 15. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "1.0.0") == 0, "版本 1.0.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

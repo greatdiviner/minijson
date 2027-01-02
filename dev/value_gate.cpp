@@ -41,7 +41,11 @@ int main() {
     ck(j.contains("name") && !j.contains("nope"), "contains 到位");
     ck(j["nope"].as<int64_t>(42) == 42 && j["ver"].as<int64_t>(0) == 3, "as<int64_t> 带默认值");
     ck(j.erase("ok") && !j.contains("ok"), "erase");
-    ck(j["absent"].is_null(), "missing -> null");
+    { const value& cj = j;
+      ck(!cj["absent"].valid() && cj["absent"].type() == kind::invalid,
+         "missing -> invalid（const 读，不插入）"); }
+    ck(j["absent"].is_null() && j.contains("absent"),
+       "非 const 读缺失 → 插入的 null 占位（find-or-create 的承诺）");
     j["pi"] = 4;                                    // 类型从 double 换成 int
     ck(j["pi"].is_int() && j["pi"].as<int64_t>() == 4, "retype");
     value o2 = value::empty_object();
@@ -70,8 +74,11 @@ int main() {
     ck(arr.is_array() && arr.size() == 5, "il -> array");
     value obj = {{"k1", 1}, {"k2", "v"}, {"k3", {1, 2, 3}}};
     ck(obj.is_object() && obj.size() == 3 && obj["k3"].is_array(), "il -> object");
-    value nul = {};
-    ck(nul.is_null(), "empty il -> null");
+    value nul(nullptr);
+    ck(nul.valid() && nul.is_null() && nul.dump() == "null", "value(nullptr) 是真 null 节点");
+    value empty_default;                            // `value v;` 是空手（invalid），不是 null
+    ck(!empty_default.valid() && empty_default.type() == kind::invalid &&
+       empty_default.dump() == "null", "默认构造：无值但写出仍是 null");
   }
 
   // ---------- 3. STL 互操作 ----------

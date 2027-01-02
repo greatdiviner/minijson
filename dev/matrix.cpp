@@ -256,6 +256,92 @@ static void probe_mutable(mjs::value& w, const Case& c) {
   BAD(mjs::doc::parse(r.dump()).valid());   // 写完的节点仍能写出可解析的字节
 }
 
+// ---- 第 9 种状态：没有东西（invalid）----
+// JSON 只有 8 种种类，但句柄还有第 9 种状态：缺键/越界/没物化。它不是一种 JSON 值，
+// 所以不能塞进 cases（文档里造不出来），单列一块 —— 同样逐格真调，钉住"读给默认值、
+// 不崩、不插占位、kind 是 invalid 而不是 null"。
+static void probe_missing() {
+  // 读一律走 const 句柄：非 const 的 value::operator[] 会插入 null 占位（另一条语义，下面单列）
+  const mjs::view v{};
+  const mjs::value_ref r{};
+  const mjs::value val;                  // 默认构造：未物化 = invalid
+  const mjs::value nul(nullptr);         // 对照：真 null 节点
+
+  BAD(!v.valid() && !r.valid() && !val.valid());
+  CELL(v.valid()); CELL(r.valid()); CELL(val.valid());
+  BAD(v.type() == mjs::kind::invalid && r.type() == mjs::kind::invalid);
+  BAD(val.type() == mjs::kind::invalid);
+  CELL(v.type()); CELL(r.type()); CELL(val.type());
+  // kind 对齐的反面：真 null 仍然是 null（不能被"空"吞掉）
+  BAD(nul.valid() && nul.type() == mjs::kind::null && nul.is_null() && !val.is_null());
+  CELL(nul.is_null()); CELL(nul.type());
+  // 9 个谓词在"没有东西"上全假
+  BAD(!v.is_null() && !v.is_bool() && !v.is_number() && !v.is_int() && !v.is_uint() &&
+      !v.is_double() && !v.is_string() && !v.is_array() && !v.is_object() && !v.is_structured());
+  BAD(!r.is_null() && !r.is_bool() && !r.is_number() && !r.is_string() && !r.is_structured());
+  BAD(!val.is_null() && !val.is_bool() && !val.is_number() && !val.is_string() && !val.is_structured());
+  CELL(v.is_null()); CELL(v.is_bool()); CELL(v.is_number()); CELL(v.is_int()); CELL(v.is_uint());
+  CELL(v.is_double()); CELL(v.is_string()); CELL(v.is_array()); CELL(v.is_object()); CELL(v.is_structured());
+  CELL(r.is_null()); CELL(r.is_bool()); CELL(r.is_number()); CELL(r.is_int()); CELL(r.is_uint());
+  CELL(r.is_double()); CELL(r.is_string()); CELL(r.is_array()); CELL(r.is_object()); CELL(r.is_structured());
+  CELL(val.is_null()); CELL(val.is_bool()); CELL(val.is_number()); CELL(val.is_int()); CELL(val.is_uint());
+  CELL(val.is_double()); CELL(val.is_string()); CELL(val.is_array()); CELL(val.is_object()); CELL(val.is_structured());
+  // 读：一律默认值，不崩
+  BAD(v.size() == 0 && r.size() == 0 && val.size() == 0);
+  CELL(v.size()); CELL(r.size()); CELL(val.size());
+  BAD(v.empty() && r.empty() && val.empty());
+  CELL(v.empty()); CELL(r.empty()); CELL(val.empty());
+  BAD(v.as<int>(7) == 7 && r.as<int>(7) == 7 && val.as<int>(7) == 7);
+  CELL(v.as<int>(7)); CELL(r.as<int>(7)); CELL(val.as<int>(7));
+  BAD(v.sv("D") == "D" && r.sv("D") == "D" && val.sv("D") == "D");
+  CELL(v.sv("D")); CELL(r.sv("D")); CELL(val.sv("D"));
+  { mjs::err e1 = mjs::err::ok, e2 = mjs::err::ok, e3 = mjs::err::ok;
+    CELL(v.get_path("a", e1)); CELL(r.get_path("a", e2)); CELL(val.get_path("a", e3));
+    // 空句柄上路径读的失败码是 type_mismatch（根不是容器）—— 三个句柄给同一个答案
+    BAD(!v.get_path("a", e1).valid() && e1 == mjs::err::type_mismatch);
+    BAD(!r.get_path("a", e2).valid() && e2 == mjs::err::type_mismatch);
+    BAD(!val.get_path("a", e3).valid() && e3 == mjs::err::type_mismatch); }
+  CELL(v.find_path("a")); CELL(r.find_path("a")); CELL(val.find_path("a"));
+  CELL(v.contains("k")); CELL(r.contains("k")); CELL(val.contains("k"));
+  BAD(!v.contains("k") && !r.contains("k") && !val.contains("k"));
+  CELL(v["k"]); CELL(r["k"]); CELL(val["k"]);
+  BAD(!v["k"].valid() && !r["k"].valid() && !val["k"].valid());
+  CELL(v[0]); CELL(r[0]); CELL(val[0]);
+  BAD(!v[0].valid() && !r[0].valid() && !val[0].valid());
+  BAD(v.elements().size() == 0 && v.items().size() == 0 && r.elements().size() == 0 && r.items().size() == 0);
+  CELL(v.elements()); CELL(v.items()); CELL(r.elements()); CELL(r.items());
+  // 写出：仍然要交一份合法 JSON（四种路径一致）
+  BAD(v.dump() == "null" && r.dump() == "null" && val.dump() == "null");
+  CELL(v.dump()); CELL(r.dump()); CELL(val.dump());
+  { std::string b1, b2, b3; CELL(val.dump_to(b1)); CELL(val.dump_to(b2, 2));
+    BAD(b1 == "null"); CELL(val.dump_view()); CELL(v.dump_to(b1, 2)); CELL(r.dump_to(b2, 2)); }
+  CELL(val.dump(2));
+  // 比较：只有"都没有东西"才相等；和 nullptr 比是 false（invalid 不是 null）
+  BAD(v == mjs::view{} && r == mjs::value_ref{} && val == mjs::value{});
+  BAD(!(v == nullptr) && !(r == nullptr) && !(val == nullptr));
+  BAD(nul == nullptr && !(nul == mjs::value{}));
+  CELL(v == mjs::view{}); CELL(r == mjs::value_ref{}); CELL(val == mjs::value{});
+  CELL(v == nullptr); CELL(r == nullptr); CELL(val == nullptr); CELL(nul == nullptr);
+  CELL(v == 1); CELL(r == "x"); CELL(val == true);
+
+  // 写路径两条承诺都不许变：未物化的 value 第一次被写才建 doc 与 null 根；
+  // 把"没有东西"插进容器时才被规约成 null 节点。
+  {
+    mjs::value w;
+    w["k"] = 1;
+    BAD(w.valid() && w.is_object() && w["k"].as<int>() == 1);
+    CELL(w.valid()); CELL(w.is_object());
+    mjs::value host = mjs::value::empty_object();
+    host["k"] = val;
+    BAD(host.valid() && host["k"].valid() && host["k"].is_null());
+    CELL(host["k"].is_null()); CELL(host.dump());
+    mjs::value copy = mjs::value::empty_object();
+    copy = val;                          // 整体赋值是状态拷贝：把"空手"也拷过来
+    BAD(!copy.valid() && copy.type() == mjs::kind::invalid && copy.dump() == "null");
+    CELL(copy.valid());
+  }
+}
+
 int main() {
   for (const Case& c : cases) {
     auto d = mjs::doc::parse(std::string_view(c.text));
@@ -270,8 +356,10 @@ int main() {
 
   // 计数脚本按这一行的注释取格数（dev/assert_count.sh 的反向引用），下面的断言
   // 保证它不会在加方法之后悄悄漂移。
-  // cells == 1734
-  if (g_cells != 1734) { std::printf("BAD cells %ld != 1734\n", g_cells); ++g_bad; }
+  probe_missing();
+
+  // cells == 1827
+  if (g_cells != 1827) { std::printf("BAD cells %ld != 1827\n", g_cells); ++g_bad; }
   std::printf("矩阵：%ld 个（方法 × 句柄 × 种类）格，失败 %ld 个\n", g_cells, g_bad);
   return g_bad == 0 ? 0 : 1;
 }

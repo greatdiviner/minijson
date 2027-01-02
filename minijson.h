@@ -22,10 +22,12 @@
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-// 1.0.0 = 第一个生产版：公开 API 从这一版起冻结，1.x 内只增不改；
-// 删名或改语义只能进 2.0.0，且记在仓库根目录的 CHANGELOG.md 里。
+// 2.0.0 = 当前生产版：公开 API 从这一版起冻结，2.x 内只增不改；
+// 删名或改语义只能进 3.0.0，且记在仓库根目录的 CHANGELOG.md 里。
+// 2.0.0 相对 1.x 只改一条语义：四种句柄上 kind::invalid 与 kind::null 分家，
+// value(nullptr) 变成真正的 null 节点（依据与影响面见 docs/PLAN-2.0.0-null.md）。
 // 1.0.0 之前是换了两次内核的开发期版本，不提供源码兼容，也没有作为兼容层保留。
-#define MINIJSON_VERSION_MAJOR 1
+#define MINIJSON_VERSION_MAJOR 2
 #define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
@@ -922,7 +924,7 @@ class view {
   bool operator==(const T& x) const {
     using U = std::decay_t<T>;
     if constexpr (std::is_same_v<U, std::nullptr_t>)
-      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+      return type() == kind::null;  // 只有真 null 为真；缺键/越界要问 valid()
     else if constexpr (std::is_same_v<U, bool>) return is_bool() && bl(false) == x;
     else if constexpr (std::is_arithmetic_v<U>) return is_number() && dbl(0.0) == static_cast<double>(x);
     else return is_string() && sv() == std::string_view(x);
@@ -1933,7 +1935,7 @@ class value_ref {
 
   // ---- 类型判定（与 view/value 同一套谓词）----
   kind type() const {
-    if (!n_) return kind::null;
+    if (!n_) return kind::invalid;
     if (yyjson_mut_is_null(n_)) return kind::null;
     if (yyjson_mut_is_bool(n_)) return kind::boolean;
     // 与 view 同一口径：内核把非负整数一律存成 UINT，装得进 int64 的报 integer，
@@ -2377,7 +2379,7 @@ class value_ref {
   bool operator==(const T& x) const {
     using U = std::decay_t<T>;
     if constexpr (std::is_same_v<U, std::nullptr_t>)
-      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+      return type() == kind::null;  // 只有真 null 为真；缺键/越界要问 valid()
     else if constexpr (std::is_same_v<U, bool>) return is_bool() && bl(false) == x;
     else if constexpr (std::is_arithmetic_v<U>) return is_number() && dbl(0.0) == static_cast<double>(x);
     else return is_string() && sv() == std::string_view(x);
@@ -2386,7 +2388,7 @@ class value_ref {
   bool operator!=(const T& x) const { return !(*this == x); }
   bool operator==(const value_ref& o) const {
     if (is_number() && o.is_number()) return dbl(0.0) == o.dbl(0.0);
-    if (!n_ || !o.n_) return is_null() && o.is_null();
+    if (!n_ || !o.n_) return !n_ && !o.n_;   // 两个都没有节点才相等
     return yyjson_mut_equals(n_, o.n_);
   }
   bool operator!=(const value_ref& o) const { return !(*this == o); }
@@ -2555,7 +2557,12 @@ class value {
     return *this;
   }
 
-  value(std::nullptr_t) {}
+  // 显式 null：物化一个真正的 null 节点。`value v;` 仍然是惰性（未物化）= kind::invalid，
+  // 这样"还没有值"和"值是 null"在四种句柄上是同一个答案，不再靠 value_ref 猜。
+  value(std::nullptr_t) {
+    yyjson_mut_doc* d = new_doc_();
+    yyjson_mut_doc_set_root(d, yyjson_mut_null(d));
+  }
   value(bool b) {
     yyjson_mut_doc* d = new_doc_();
     set_node_(yyjson_mut_bool(d, b));
@@ -2718,7 +2725,7 @@ class value {
   bool operator==(const T& x) const {
     using U = std::decay_t<T>;
     if constexpr (std::is_same_v<U, std::nullptr_t>)
-      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+      return type() == kind::null;  // 只有真 null 为真；缺键/越界要问 valid()
     else if constexpr (std::is_same_v<U, bool>) return is_bool() && read_().as<bool>() == x;
     else if constexpr (std::is_arithmetic_v<U>) return is_number() && read_().as<double>() == static_cast<double>(x);
     else return is_string() && sv() == std::string_view(x);
@@ -2730,7 +2737,7 @@ class value {
       return read_().as<double>() == o.read_().as<double>();   // 1 == 1.0
     const yyjson_mut_val* a = root_();
     const yyjson_mut_val* b = o.root_();
-    if (!a || !b) return is_null() && o.is_null();
+    if (!a || !b) return !a && !b;          // 两个都没有节点才相等
     return yyjson_mut_equals(a, b);
   }
   bool operator!=(const value& o) const { return !(*this == o); }
@@ -3023,9 +3030,9 @@ inline value value_ref::to_value() const {
 }
 inline bool value_ref::operator==(const value& o) const {
   if (o.is_number() && is_number()) return dbl(0.0) == o.read_().as<double>();
-  if (!n_) return o.is_null();
+  if (!n_) return !o.valid();
   const yyjson_mut_val* b = o.root_();
-  if (!b) return is_null();
+  if (!b) return false;
   return yyjson_mut_equals(n_, b);
 }
 

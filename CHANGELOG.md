@@ -5,12 +5,53 @@ All notable changes to this project are documented here. The format follows
 adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 中文导读：条目本身用英文写（与代码、提交信息、README 英文版同一套术语），
-版本策略见 README 的 "Stability and support"。**1.0.0 是第一个生产版**：
-公开 API 从这一版起冻结，破坏性变更只能进 2.0.0。
+版本策略见 README 的 "Stability and support"。**2.0.0 是当前生产版**：
+公开 API 从这一版起冻结，破坏性变更只能进 3.0.0；1.x 已被 2.0.0 取代。
+
+## [2.0.0] — 2027-01-02
+
+The one planned semantic change, implemented. Basis, code audit, affected assertions and the
+rollback plan are in `docs/PLAN-2.0.0-null.md`. Everything on `master` is covered by the 19 gates.
+
+### Changed (2.0.0 — `kind::invalid` and `kind::null` are no longer the same answer)
+
+- **An empty handle now reports `kind::invalid`, not `kind::null`.** The four handles used to
+  disagree: `doc{}` and `view{}` said `invalid`, while `value_ref` and `value` said `null`. So
+  `val["missing"]` and "this key exists and is `null`" were the same answer on a `value_ref`,
+  which is the one thing a handle must not do.
+- **`value(nullptr)` now materialises a real `null` node; `value v;` stays lazy and is
+  `invalid`.** That is the whole fix: with `value` able to *hold* a null, `value_ref` no longer
+  has to *guess* null for "nothing". The alternative — materialising on default construction —
+  would have turned `value v;` from **1.4 ns** into a document plus arena on every call —
+  measured **28.5 ns** for the explicit `value(nullptr)` that now pays it — i.e. a tax on the
+  most common line of code to buy one enum value. The lazy default stays at **1.43 ns**.
+- **`== nullptr` now means "this is a JSON null" and nothing else.** A missing key is not a
+  null: ask `valid()`. (Same question, one answer, on all three value handles.)
+- **Reads, writes and `dump()` are unchanged:** every read on "nothing" still returns the
+  default you passed, `dump()` on "nothing" still emits `null`, and inserting "nothing" into a
+  container still coerces it into a `null` node. `sizeof(value)` is still 8 bytes.
+- **Version is 2.0.0** in the header, read back by `CMakeLists.txt`, asserted by `api_gate`.
+  2.x freezes the public API again; the next semantic change is 3.0.0.
+
+### Fixed (the tests that encoded the old answer)
+
+- **16 assertion sites encoded "missing == null"**, and one test fixture generated null nodes as
+  `value{}` (which is now `invalid`). All updated to the new contract, plus new assertions that
+  a `value(nullptr)` is a real null node. `conformance`, `value_gate`, `api_gate`, `matrix`.
+- **The matrix gained a 9th state block**: `invalid` on the three handles that can express it —
+  every read returns its default, every predicate is false, `type()` is `invalid`, `dump()` is
+  `null`, only "nothing == nothing" compares equal, and the write-path coercions still hold.
+  **1 734 → 1 827 cells.** Counting: **680** runtime assertion sites, **99** compile-time,
+  **5 022 872** checks in the conformance run.
+
+### Fixed (a real hole this audit exposed)
+
+- **`j["absent"]` on a non-const `value` was being asserted as "missing → null"**, while it is
+  actually the documented *find-or-create* path: it inserts a `null` placeholder. The test now
+  covers both sides — a const read gives `invalid`, a non-const read inserts a `null` — because
+  conflating them is exactly how the two-answer bug survived this long.
 
 ## [Unreleased]
-
-Not released yet; everything below is on `master` and covered by the 19 gates.
 
 ### Added (comparison on all three value handles)
 
@@ -31,10 +72,11 @@ Not released yet; everything below is on `master` and covered by the 19 gates.
   documents means comparing `root()`. The matrix grew to 1 734 cells (+192) because equality
   is now probed on all 8 kinds × 4 handles.
 
-### Planned for 2.0.0 (attempted, measured, rolled back)
+### History: the same change, attempted as a patch first (rolled back, then designed)
 
-- **An invalid `value_ref` reporting `kind::null` instead of `kind::invalid` cannot be fixed
-  as a patch — it collides with the lazy `value`.** The one-line change was implemented and
+- **This shipped in 2.0.0 above, after the design step — the paragraph below is the record of
+  why it could not ship as a one-line patch.** An invalid `value_ref` reporting `kind::null`
+  instead of `kind::invalid` cannot be fixed as a patch — it collides with the lazy `value`. The one-line change was implemented and
   run through the whole gate: it broke **115 assertions** in the conformance run,
   `value_gate`, `api_gate` and the matrix, and after fixing the mechanical ones **46 still
   failed** for a reason that is not mechanical: `value{}` (never materialised) and a `value`

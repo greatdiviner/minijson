@@ -22,7 +22,7 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **675** runtime assertion sites + **99** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 870** checks in the conformance run alone; **1 734** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
+| Evidence | **680** runtime assertion sites + **99** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 872** checks in the conformance run alone; **1 827** method × handle × state cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
@@ -472,7 +472,7 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 
 The `doc` column is **generated vocabulary**: every read member on `doc` is a `root()` forward, kept deliberately so that `doc` and `view` read the same way, and checked by the gates so the two cannot drift. Where a row is blank the operation does not exist, rather than existing and failing at runtime; this table has no blanks left. One nuance applies to `dump_to(char*, cap)`: while writing, the kernel keeps its container-offset stack at the **end** of your buffer, so the single-write path wants `cap >= output + 8 × nesting + 16`. Sized to the output alone the call still returns the right bytes, but it pays a second pass (≈120 ns against 79 ns on the sample below); `dump_to(std::string&)` has no such rule because the string grows for you.
 
-**Equality is a comparison, not a construction.** `==` never builds a temporary document: on a held handle a comparison costs **≈1.2 ns**, and the same idiom through `operator[]` is **≈6.5 ns** against nlohmann's **≈6.0 ns** for `j["k"] == 1` (200 000-iteration loop, `-O3 -DNDEBUG -march=native`). Numbers compare as `double`, which is the rule `value == value` has always used, so `1 == 1.0`; strings compare by content without a copy; arrays and objects go through the kernel's deep compare, and that works across two different documents. `== nullptr` is true both for a JSON null and for a key that is not there, so `if (j["k"] == nullptr)` is one test for both.
+**Equality is a comparison, not a construction.** `==` never builds a temporary document: on a held handle a comparison costs **≈1.2 ns**, and the same idiom through `operator[]` is **≈6.5 ns** against nlohmann's **≈6.0 ns** for `j["k"] == 1` (200 000-iteration loop, `-O3 -DNDEBUG -march=native`). Numbers compare as `double`, which is the rule `value == value` has always used, so `1 == 1.0`; strings compare by content without a copy; arrays and objects go through the kernel's deep compare, and that works across two different documents. `== nullptr` answers one question — *is this a JSON null* — and a missing key is **not** one, so a handle is equal to `nullptr` only when it holds `null`; ask `valid()` for "is this key there". (Up to 1.0.0 the two were conflated; 2.0.0 separated them, see below.)
 
 Four rules keep it one-to-one rather than merely parallel:
 
@@ -485,7 +485,7 @@ Four rules keep it one-to-one rather than merely parallel:
 
 - **`source()` returns the text you handed in** (after BOM stripping) only when you asked for `keep`. `parse` defaults to `drop`, so `source()` is empty and `has_source()` is false — that is the copy you did not make. Query `has_source()` instead of remembering which overload you called.
 - **`parse_insitu` takes your buffer.** The in-situ parser needs `YYJSON_PADDING_SIZE` (8) writable bytes past the end. If your buffer has them (`reserve(size + 8)`), the kernel decodes in place: string values point into your bytes, escapes are decoded over them, and `source()` stays empty. If it does not, the library does **not** reallocate your buffer just to make padding room — the kernel keeps its own copy instead, so the call still skips the layer's copy and `source()` remains available. Either way it never parses twice: with room it copies no input at all, without room it copies once, exactly as `keep` does.
-- **`valid()` means "do I hold a document", not "is the value null".** On `value`, `parse("null")` is valid and `parse("not json")` is not — without `valid()` the two were indistinguishable, since both reported `is_null()` and both dumped `null`.
+- **`valid()` and `type()` answer two different questions, and 2.0.0 made them agree on every handle.** `valid()` asks *is there anything here* — a parsed document, a node, a key that exists; `type()` says *what it is*, and `kind::invalid` now means exactly "nothing here", never "a null". So `parse("not json")` is `invalid`, `parse("null")` is `null`, `value v;` is `invalid` (nothing has been materialised yet) and `value(nullptr)` is a real `null` node that dumps `null` and compares equal to `nullptr`. Reading any of them never fails: you get the default you passed. Writing never changes either: `dump()` on "nothing" still emits `null`, and the moment a value is written into a container, "nothing" is coerced into a `null` node. Before 2.0.0 an un-materialised `value` reported `null`, which made "missing key" and "the value is null" the same answer on a `value_ref` while `view` already told them apart — that one crack is what 2.0.0 closed.
 - **`reload()` replaces the whole document; every `view` and `value_ref` obtained before it is dangling.** Handles are borrows, not owners: re-acquire after `reload`, and do not hold one across it. This is the same rule as a `vector` iterator across `clear()`.
 - **One options struct, not two switches in position.** `parse_opts{policy, cs}` is the same shape on `doc::parse` and `value::parse`; `value` ignores `policy` because its tree is already a private copy with no source text to keep. `doc::reload_insitu` mirrors `parse_insitu` for the re-parse loop.
 - **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
@@ -507,16 +507,16 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 675 runtime assertion sites and 99 compile-time assertions; the conformance run alone executes **5 022 870** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
+| The API is exercised, not sampled | 680 runtime assertion sites and 99 compile-time assertions; the conformance run alone executes **5 022 872** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
-| No method is tested on only its easy input | **1 734** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
+| No method is tested on only its easy input | **1 827** cells: every read-only method × 8 JSON kinds × 4 handle types, plus a 9th block for the "nothing here" state (`invalid` on `view` / `value_ref` / `value`) — each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
 | Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
 | Correctness on real protocol payloads | 14 payloads shaped like actual APIs and protocols (GitHub issues, Stripe webhook, Kubernetes Pod, OpenAPI, package-lock, Prometheus, Elasticsearch, JWKS, S3 listing, order webhook, log batch, deep config, its indented twin, a 96 KB string): 7 519 nodes, 1 778 sampled paths, three writers compared byte for byte, every node diffed against nlohmann | `dev/gate.sh` step 19; captured traffic: `MJS_CORPUS_DIR=<dir> dev/realworld_gate` |
 | Performance cannot regress silently | same-process ratios against the bare kernel and against nlohmann; thresholds and the reason for each are in the script header, so a red line means "worse than the documented cause", not "the machine was busy" | `bash dev/perf_gate.sh`; CI job `perf` |
 | Parse and serialize agree with the kernel | tree-walk signature compared node by node; all three writers compared byte for byte, per corpus, in every benchmark run | `dev/gate.sh` step 4, `dev/bench.sh` |
 | Agreement with an independent implementation | per-node kind and value diffed against nlohmann over every corpus | `NLOHMANN_INC=… dev/gate.sh` step 10 |
 | Values survive the round trip | doc → dump → parse → dump must be byte-stable, compact and indent-2, for every corpus and fuzz input | `dev/gate.sh` step 10 |
-| No memory errors | ASan over the whole conformance run **and** the 1 734-cell matrix, with the C kernel compiled under ASan too | `dev/gate.sh` steps 12, 17 |
+| No memory errors | ASan over the whole conformance run **and** the 1 827-cell matrix, with the C kernel compiled under ASan too | `dev/gate.sh` steps 12, 17 |
 | No data races | TSan over concurrent dumps of one `doc` | `dev/gate.sh` step 11 |
 | No undefined behaviour | ASan + UBSan in CI, whole conformance run, leak checking on | CI job `asan + ubsan` |
 | Random inputs do not break agreement | differential fuzz: generated documents + byte mutations, three writers must match, both implementations must accept or reject alike. One local pass: **600 generated + 2 000 mutations, 0 failures** | `dev/gate.sh` step 14 |
@@ -537,14 +537,14 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, `value` must expose `valid()` while `doc` must not expose `ok()`, `i64/u64/dbl/bl` must not be public on any of the four receivers, a const subscript must return `const value_ref`, `to_value() &&` must return `value`, and the `(s, ec, sp)` parse/reload forms must stay gone.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of those assertion sites: 5 022 870 checks, 10 corpora + 125 fuzz inputs, zero failures.
+10. `conformance` — the largest block of those assertion sites: 5 022 872 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
 13. Every API call printed in this README, and both sides of S1–S6, actually compile.
 14. Differential fuzz: three writers must emit identical bytes, and byte mutations must be accepted or rejected by both implementations alike.
 15. Coverage-guided fuzz (libFuzzer; skipped locally without clang, always run in CI for 120 s).
 16. The header and the whole public surface compile under `-std=c++17`, the standard this library advertises.
-17. The method × handle × kind matrix: 1 734 cells, every one executed with its result asserted.
+17. The method × handle × kind matrix: 1 827 cells, every one executed with its result asserted — 8 JSON kinds × 4 handles, plus the 9th state (`invalid`) on the three handles that can express it, where every read must return its default and `type()` must not say `null`.
 18. `write_api` — every write verb; in-place assignment must keep the node's address; `merge_patch` against the whole RFC 7396 table; `MJS_FIELDS` both ways; `dump_view` agreement across all four types; stream parsing with error position; iteration by reference; the four path syntaxes.
 19. `realworld` — 14 payloads in real protocol shape, each through the whole chain: parse, three writers byte-identical to the kernel, mutable round trip, three input forms, the `dump_to` contract, node-by-node against nlohmann, 1 778 sampled paths, depth agreement. Point it at captured traffic with `MJS_CORPUS_DIR=…`.
 
@@ -552,7 +552,8 @@ The matrix is not decoration. Writing it found five things this document would o
 
 - **`value["k"] = std::string("x")` did not compile** — `std::string` converts implicitly to both `std::string_view` and `value`, so the assignment was ambiguous. Fixed by giving `value_ref` explicit `const std::string&` / `std::string&&` overloads. A user would have hit this on the first line they wrote.
 - **`reload()` invalidates every existing handle**, and holding a `value_ref` across it is a use-after-free that ASan catches. That is now a documented rule rather than a surprise.
-- **`value::parse` failure was indistinguishable from a legal `null` document** — same `is_null()`, same `dump()`. `value::valid()` exists because of that.
+- **`value::parse` failure was indistinguishable from a legal `null` document** — same `is_null()`, same `dump()`. `value::valid()` exists because of that, and 2.0.0 finished the job on `type()`: the two are `kind::invalid` and `kind::null` now, on every handle.
+- **`value{}` and "parsing failed" shared one representation** (`d_ == nullptr`), which is why the `kind` fix for `value_ref` could not be a patch: it broke 115 assertions, and 46 survived mechanical repair. The design and its code audit are in [`docs/PLAN-2.0.0-null.md`](docs/PLAN-2.0.0-null.md); the fix is the one paragraph above.
 - **`doc` had both `valid()` and `ok()`** for the same predicate; `ok()` is gone.
 - **`value` had `valid()` but no `operator bool`**, so `if (v)` compiled for `doc`, `view` and `value_ref` — and failed on the one type most likely to be empty after a rejected parse. Added; the four-receiver table below is now uniform.
 
@@ -561,7 +562,7 @@ Two earlier defects were caught by the same machinery, which is why it is perman
 How to attack these claims, if you want to try:
 
 1. **Write the input we missed.** Any byte sequence that makes `conformance` print `FAIL`, or a document where `dump()` differs from the kernel's writer, is a bug — the gates are written to catch it, and they do not.
-2. **Call a method the matrix does not.** There are 1 734 cells over the whole public surface; a public method outside them is a hole in the evidence, and we would rather add it than defend it.
+2. **Call a method the matrix does not.** There are 1 827 cells over the whole public surface; a public method outside them is a hole in the evidence, and we would rather add it than defend it.
 3. **Run the differential fuzzer harder.** `dev/gate.sh` runs 150 documents and 400 mutations per commit; the same binary accepts larger counts, and one local pass at 600 + 2 000 was clean.
 
 What a service should do with it, in order:
@@ -604,7 +605,7 @@ d.dump_to(out);                                       // one kernel write, no al
 
 - The version lives in one place: `MINIJSON_VERSION_MAJOR/MINOR/PATCH` in the header, which `CMakeLists.txt` reads back, so the header and the CMake package cannot disagree.
 - **C++17 or later** is what the header needs and what it advertises: every commit compiles the header, the probe, the matrix and the full conformance run under `-std=c++17` (gate 16), and CI re-runs conformance with `-std=c++17` on GCC and Clang. The benchmark and sanitizer scripts pass `-std=c++20` only because their harness uses it. Tested with GCC 11.4 locally and with GCC / Clang / MSVC in CI, `-Wall -Wextra -Wpedantic` clean, and buildable with `-fno-exceptions -fno-rtti`.
-- **1.0.0 is the first production release, and the public API is frozen at it.** Names, the four receivers, the verb vocabulary and the error enums do not change inside 1.x; additions ship in minor versions, and removals or semantic changes ship in 2.0.0 and only there. Every change is recorded in [`CHANGELOG.md`](CHANGELOG.md). Pre-1.0.0 was a development iteration with a different engine, and it is not carried as a compatibility layer — source compatibility with those versions is deliberately not promised.
+- **2.0.0 is the current production release, and the public API is frozen at it.** Names, the four receivers, the verb vocabulary and the error enums do not change inside 2.x; additions ship in minor versions, and removals or semantic changes ship in 3.0.0 and only there. Every change is recorded in [`CHANGELOG.md`](CHANGELOG.md). 2.0.0 itself carries exactly one semantic change — `kind::invalid` vs `kind::null` on the four handles, plus `value(nullptr)` becoming a real null node — and its rationale, affected assertions and rollback plan are in [`docs/PLAN-2.0.0-null.md`](docs/PLAN-2.0.0-null.md). 1.x is superseded: it reported an un-materialised `value` as `null`, which is the crack 2.0.0 closed. Pre-1.0.0 was a development iteration with a different engine, and it is not carried as a compatibility layer — source compatibility with those versions is deliberately not promised.
 - **Supported:** GCC 9+, Clang 10+, MSVC 19.20+, on x86-64, ARM64, macOS and Windows; the header needs C++17 and nothing else. The gate is nine CI jobs (GCC, Clang, ARM64, `-m32`, MSVC on Windows, macOS, ASan+UBSan, libFuzzer, and the perf gate), and they are green on the latest run, macOS included — an earlier round had the macOS job cancelled by GitHub's runner queue before it started (0 steps, not a compile or test failure), so treat a red macOS job as "re-check the run" rather than "the library broke". Reports are answered against the gates: a counter-example that makes a gate print `FAIL` is a bug, and it gets fixed in a patch release.
 
 ## License
