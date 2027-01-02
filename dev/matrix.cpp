@@ -70,6 +70,27 @@ static void probe_view(mjs::view v, const Case& c) {
   CELL(v[0]); CELL(v[2]); CELL(v[9]); BAD(!v[9].valid());
   CELL(v[std::string_view("k")]);
 
+  // 相等：自己与自己、跨文档同一个值、和标量/字符串字面量 —— 每种种类都必须给定义答案。
+  // 这一格曾经是空的：view 上一个 operator== 都没有，于是 j["a"] == 1 编译不过，
+  // 而 v["a"] == 1 会悄悄把 1 转成 value（每次比较新建一份 mut_doc）。
+  CELL(v == v); BAD(v == v);
+  CELL(v != v); BAD(!(v != v));
+  CELL(v == nullptr); CELL(v != nullptr);
+  CELL(v == true); CELL(v == 1); CELL(v == uint64_t(1)); CELL(v == 1.5);
+  CELL(v == "h\xc3\xa9llo\t"); CELL(v == std::string_view("x"));
+  {
+    auto d2 = mjs::doc::parse(std::string_view(c.text));
+    BAD(d2.valid());
+    CELL(v == d2.root()); BAD(v == d2.root()); BAD(d2.root() == v);
+  }
+  if (c.k == mjs::kind::null) BAD(v == nullptr); else BAD(!(v == nullptr));
+  if (c.k == mjs::kind::boolean) BAD(v == true); else BAD(!(v == true));
+  if (c.k == mjs::kind::integer) { BAD(v == int64_t(-7)); BAD(v == -7.0); }  // 数值按 double 比，1 == 1.0
+  if (c.k == mjs::kind::uinteger) BAD(v == uint64_t(18446744073709551615ull));
+  if (c.k == mjs::kind::real) BAD(v == 1.5);
+  if (c.k == mjs::kind::string) { BAD(v == std::string_view("h\xc3\xa9llo\t")); BAD(v != "y"); }
+  if (c.k == mjs::kind::null || c.k == mjs::kind::boolean || c.k == mjs::kind::string) BAD(!(v == 1));
+
   mjs::err ec{};
   CELL(v.get("k", ec));
   CELL(v.get("z", ec));
@@ -162,6 +183,10 @@ static void probe_mutable(mjs::value& w, const Case& c) {
   CELL(w.is_double()); CELL(w.is_string()); CELL(w.is_array()); CELL(w.is_object()); CELL(w.is_structured());
   BAD(w.size() == c.size);
   CELL(w.size()); CELL(w.empty());
+  // 相等必须在任何"缺键查找会补占位"的调用之前测：w["k"]/w[0] 会把标量节点
+  // 就地变成对象/数组（那是写语义），之后的比较就不再是这一种种类了。
+  CELL(w == w); BAD(w == w); CELL(w != w); CELL(w == nullptr); CELL(w == true);
+  CELL(w == 1); CELL(w == "h\xc3\xa9llo\t"); CELL(w["k"] == 1); CELL(w["k"] != 1);
   CELL(w.contains("k")); CELL(w["k"]); CELL(w["z"]); CELL(w[0]); CELL(w[9]);
   mjs::err ec{};
   CELL(w.get("k", ec)); CELL(w.get("z", ec));
@@ -192,6 +217,10 @@ static void probe_mutable(mjs::value& w, const Case& c) {
   CELL(r.is_null()); CELL(r.is_bool()); CELL(r.is_number()); CELL(r.is_int()); CELL(r.is_uint());
   CELL(r.is_double()); CELL(r.is_string()); CELL(r.is_array()); CELL(r.is_object()); CELL(r.is_structured());
   CELL(r.size()); CELL(r.empty());
+  CELL(r == r); BAD(r == r); CELL(r != r); CELL(r == nullptr); CELL(r == 1); CELL(r == "s");
+  if (c.k == mjs::kind::integer) BAD(r == int64_t(-7));
+  if (c.k == mjs::kind::string) BAD(r == std::string_view("h\xc3\xa9llo\t"));
+  if (c.k == mjs::kind::null) BAD(r == nullptr); else BAD(!(r == nullptr));
   CELL(r.contains("k")); CELL(r["k"]); CELL(r["z"]); CELL(r[0]); CELL(r[9]);
   CELL(r.get("k", ec)); CELL(r.get("z", ec));
   CELL(r.get_path("a.b", ec)); CELL(r.get_path("zz.b", ec));
@@ -239,6 +268,10 @@ int main() {
     probe_mutable(w, c);
   }
 
+  // 计数脚本按这一行的注释取格数（dev/assert_count.sh 的反向引用），下面的断言
+  // 保证它不会在加方法之后悄悄漂移。
+  // cells == 1734
+  if (g_cells != 1734) { std::printf("BAD cells %ld != 1734\n", g_cells); ++g_bad; }
   std::printf("矩阵：%ld 个（方法 × 句柄 × 种类）格，失败 %ld 个\n", g_cells, g_bad);
   return g_bad == 0 ? 0 : 1;
 }

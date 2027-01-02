@@ -74,6 +74,14 @@ MJS_HAS(has_ok_member, std::declval<const T&>().ok());
 MJS_HAS(has_valid_member, std::declval<const T&>().valid());
 MJS_HAS(has_opts_parse, T::parse(std::declval<std::string_view>(), std::declval<const mjs::parse_opts&>()));
 MJS_HAS(has_reload_insitu, std::declval<T&>().reload_insitu(std::declval<std::string>()));
+// 相等：三条值句柄必须都能和标量、字符串、另一份同类句柄比。
+// 这条曾经整条缺席 —— view 上一个 operator== 都没有，`j["a"] == 1` 直接编译不过；
+// 而 value_ref/value 会悄悄把 1 隐式转成 value，每次比较新建一份 mut_doc（31.9 ns/次）。
+MJS_HAS(has_eq_scalar, std::declval<const T&>() == 1);
+MJS_HAS(has_eq_str, std::declval<const T&>() == std::declval<std::string_view>());
+MJS_HAS(has_eq_null, std::declval<const T&>() == nullptr);
+MJS_HAS(has_ne_scalar, std::declval<const T&>() != 1);
+MJS_HAS(has_eq_self, std::declval<const T&>() == std::declval<const T&>());
 #undef MJS_HAS
 
 // 内核指针只能从 detail::raw() 出，不能挂在 view/value_ref 上：
@@ -208,6 +216,14 @@ struct has_parse_into<T, std::void_t<decltype(T::parse_into(std::string_view{}, 
     : std::true_type {};
 
 // find 只属于 value：视图/doc 的 [] 本来就不插入，find 只是 [] 的重复
+static_assert(has_eq_scalar<mjs::view>::value && has_eq_scalar<mjs::value>::value &&
+                  has_eq_scalar<mjs::value_ref>::value,
+              "三条值句柄都必须能和标量直接比，不许绕道 value");
+static_assert(has_eq_null<mjs::view>::value && has_eq_null<mjs::value>::value &&
+                  has_eq_null<mjs::value_ref>::value,
+              "== nullptr 是「缺这个键 / 它是 null」的唯一写法，四层都得有");
+static_assert(!has_eq_scalar<mjs::doc>::value && !has_eq_self<mjs::doc>::value,
+              "doc 不该有 operator==：文档与文档要比就比 root()，doc 是生命周期容器不是值");
 static_assert(!has_find_key<mjs::doc>::value, "doc 不该有 find");
 static_assert(!has_find_key<mjs::view>::value, "view 不该有 find");
 static_assert(has_find_key<mjs::value>::value, "value 必须有 find");

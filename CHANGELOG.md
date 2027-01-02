@@ -12,6 +12,25 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Not released yet; everything below is on `master` and covered by the 19 gates.
 
+### Added (comparison on all three value handles)
+
+- **`view` had no `operator==` at all.** `j["a"] == 1` did not compile — the read handle,
+  the one you actually hold after `d.root()`, had no equality, while `value_ref` and `value`
+  did. All three now compare against another node, a scalar, a string and `nullptr`.
+- **`v["k"] == 1` no longer builds a temporary document.** It used to reach `operator==(const value&)`
+  by converting `1` into a `value` — a whole `mut_doc` plus arena per comparison, **31.9 ns**
+  where the comparison itself is **1.2 ns** on a held handle. Measured on the same idiom,
+  `v["k"] == 1` is now **6.5 ns** against nlohmann's **6.0 ns** (`dev/bench`-style loop,
+  200 000 iterations).
+- **Semantics are the ones `value == value` already had:** numbers compare as `double`
+  (so `1 == 1.0`), strings compare by content without a copy, arrays and objects go through
+  the kernel's deep compare (which works across two different documents), and `== nullptr`
+  is true for a JSON null *and* for a key that is not there.
+- **`api_gate` locks the surface:** the three value handles must have scalar/string/`nullptr`/
+  self comparison, and `doc` must not — a document is a lifetime container, so comparing
+  documents means comparing `root()`. The matrix grew to 1 734 cells (+192) because equality
+  is now probed on all 8 kinds × 4 handles.
+
 ### Fixed (the missing RapidJSON ratio)
 
 - **RapidJSON had a timing column but no speed-up column.** Every other participant had one

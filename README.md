@@ -8,7 +8,7 @@
 
 Both directions come from one API: read with `doc`/`view`, build with `value`, write through the 16-byte `value_ref` it hands back. Nothing here is a second implementation — parsing, serialization and the mutable document are all the kernel's own code, and the interface layer is measured against that kernel in every benchmark run.
 
-Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 542-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
+Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 734-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
 
 ## At a glance
 
@@ -22,7 +22,7 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **675** runtime assertion sites + **96** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 870** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
+| Evidence | **675** runtime assertion sites + **99** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 870** checks in the conformance run alone; **1 734** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
@@ -455,6 +455,7 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 | `find_path` | yes | yes | yes | yes |
 | `get(key, ec)` / `get_path(p, ec)` | yes | yes | yes | yes |
 | `contains` | yes | yes | yes | yes |
+| `==` / `!=` (another node, a scalar, `nullptr`) | — (compare `root()`) | yes | yes | yes |
 | `size` / `empty` | yes | yes | yes | yes |
 | `items` / `elements` | yes | yes | yes | yes |
 | `is_*` / `as<T>` / `sv` | yes | yes | yes | yes |
@@ -470,6 +471,8 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 | mutation | — | — | yes | yes |
 
 The `doc` column is **generated vocabulary**: every read member on `doc` is a `root()` forward, kept deliberately so that `doc` and `view` read the same way, and checked by the gates so the two cannot drift. Where a row is blank the operation does not exist, rather than existing and failing at runtime; this table has no blanks left. One nuance applies to `dump_to(char*, cap)`: while writing, the kernel keeps its container-offset stack at the **end** of your buffer, so the single-write path wants `cap >= output + 8 × nesting + 16`. Sized to the output alone the call still returns the right bytes, but it pays a second pass (≈120 ns against 79 ns on the sample below); `dump_to(std::string&)` has no such rule because the string grows for you.
+
+**Equality is a comparison, not a construction.** `==` never builds a temporary document: on a held handle a comparison costs **≈1.2 ns**, and the same idiom through `operator[]` is **≈6.5 ns** against nlohmann's **≈6.0 ns** for `j["k"] == 1` (200 000-iteration loop, `-O3 -DNDEBUG -march=native`). Numbers compare as `double`, which is the rule `value == value` has always used, so `1 == 1.0`; strings compare by content without a copy; arrays and objects go through the kernel's deep compare, and that works across two different documents. `== nullptr` is true both for a JSON null and for a key that is not there, so `if (j["k"] == nullptr)` is one test for both.
 
 Four rules keep it one-to-one rather than merely parallel:
 
@@ -504,16 +507,16 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 675 runtime assertion sites and 96 compile-time assertions; the conformance run alone executes **5 022 870** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
+| The API is exercised, not sampled | 675 runtime assertion sites and 99 compile-time assertions; the conformance run alone executes **5 022 870** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
-| No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
+| No method is tested on only its easy input | **1 734** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
 | Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
 | Correctness on real protocol payloads | 14 payloads shaped like actual APIs and protocols (GitHub issues, Stripe webhook, Kubernetes Pod, OpenAPI, package-lock, Prometheus, Elasticsearch, JWKS, S3 listing, order webhook, log batch, deep config, its indented twin, a 96 KB string): 7 519 nodes, 1 778 sampled paths, three writers compared byte for byte, every node diffed against nlohmann | `dev/gate.sh` step 19; captured traffic: `MJS_CORPUS_DIR=<dir> dev/realworld_gate` |
 | Performance cannot regress silently | same-process ratios against the bare kernel and against nlohmann; thresholds and the reason for each are in the script header, so a red line means "worse than the documented cause", not "the machine was busy" | `bash dev/perf_gate.sh`; CI job `perf` |
 | Parse and serialize agree with the kernel | tree-walk signature compared node by node; all three writers compared byte for byte, per corpus, in every benchmark run | `dev/gate.sh` step 4, `dev/bench.sh` |
 | Agreement with an independent implementation | per-node kind and value diffed against nlohmann over every corpus | `NLOHMANN_INC=… dev/gate.sh` step 10 |
 | Values survive the round trip | doc → dump → parse → dump must be byte-stable, compact and indent-2, for every corpus and fuzz input | `dev/gate.sh` step 10 |
-| No memory errors | ASan over the whole conformance run **and** the 1 542-cell matrix, with the C kernel compiled under ASan too | `dev/gate.sh` steps 12, 17 |
+| No memory errors | ASan over the whole conformance run **and** the 1 734-cell matrix, with the C kernel compiled under ASan too | `dev/gate.sh` steps 12, 17 |
 | No data races | TSan over concurrent dumps of one `doc` | `dev/gate.sh` step 11 |
 | No undefined behaviour | ASan + UBSan in CI, whole conformance run, leak checking on | CI job `asan + ubsan` |
 | Random inputs do not break agreement | differential fuzz: generated documents + byte mutations, three writers must match, both implementations must accept or reject alike. One local pass: **600 generated + 2 000 mutations, 0 failures** | `dev/gate.sh` step 14 |
@@ -541,7 +544,7 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 14. Differential fuzz: three writers must emit identical bytes, and byte mutations must be accepted or rejected by both implementations alike.
 15. Coverage-guided fuzz (libFuzzer; skipped locally without clang, always run in CI for 120 s).
 16. The header and the whole public surface compile under `-std=c++17`, the standard this library advertises.
-17. The method × handle × kind matrix: 1 542 cells, every one executed with its result asserted.
+17. The method × handle × kind matrix: 1 734 cells, every one executed with its result asserted.
 18. `write_api` — every write verb; in-place assignment must keep the node's address; `merge_patch` against the whole RFC 7396 table; `MJS_FIELDS` both ways; `dump_view` agreement across all four types; stream parsing with error position; iteration by reference; the four path syntaxes.
 19. `realworld` — 14 payloads in real protocol shape, each through the whole chain: parse, three writers byte-identical to the kernel, mutable round trip, three input forms, the `dump_to` contract, node-by-node against nlohmann, 1 778 sampled paths, depth agreement. Point it at captured traffic with `MJS_CORPUS_DIR=…`.
 
@@ -558,7 +561,7 @@ Two earlier defects were caught by the same machinery, which is why it is perman
 How to attack these claims, if you want to try:
 
 1. **Write the input we missed.** Any byte sequence that makes `conformance` print `FAIL`, or a document where `dump()` differs from the kernel's writer, is a bug — the gates are written to catch it, and they do not.
-2. **Call a method the matrix does not.** There are 1 542 cells over the whole public surface; a public method outside them is a hole in the evidence, and we would rather add it than defend it.
+2. **Call a method the matrix does not.** There are 1 734 cells over the whole public surface; a public method outside them is a hole in the evidence, and we would rather add it than defend it.
 3. **Run the differential fuzzer harder.** `dev/gate.sh` runs 150 documents and 400 mutations per commit; the same binary accepts larger counts, and one local pass at 600 + 2 000 was clean.
 
 What a service should do with it, in order:

@@ -134,6 +134,7 @@ inline const char* err_name(err e) {
 class view;
 class doc;
 class value;
+class value_ref;
 
 namespace detail {
 struct raw_access;  // 唯一的内核后门：由 detail::raw() 使用，不进公开面
@@ -643,6 +644,20 @@ template <class T>
 struct has_fields<T, std::void_t<decltype(std::declval<T&>().mjs_visit(std::declval<field_probe&>()))>>
     : std::true_type {};
 
+// 能和节点直接比较的"标量"实参集合：nullptr、bool、算术类型、可转 string_view 的字符串。
+// 这个谓词存在的原因只有一个 —— 把 `v["k"] == 1` 挡在"隐式转成 value"那条路上：
+// 那条路每次比较都新建一份 mut_doc + arena（实测 31.9 ns/次），而就地比是 1.3 ns。
+template <class T, class = void>
+struct is_scalar_cmp : std::false_type {};
+template <class T>
+struct is_scalar_cmp<T, std::enable_if_t<std::is_arithmetic_v<T>>> : std::true_type {};
+template <>
+struct is_scalar_cmp<std::nullptr_t, void> : std::true_type {};
+template <class T>
+struct is_scalar_cmp<T, std::enable_if_t<!std::is_arithmetic_v<T> &&
+                                         std::is_convertible_v<const T&, std::string_view>>>
+    : std::true_type {};
+
 // 造一个节点：标量/字符串直接落池；容器与结构体走 value 整体构造再深拷（定义在 value 之后）
 template <class T>
 yyjson_mut_val* node_of(yyjson_mut_doc* d, const T& x);
@@ -893,6 +908,27 @@ class view {
     if (!v_) return false;
     return yyjson_obj_getn(v_, key.data(), key.size()) != nullptr;
   }
+
+  // ---- 比较：值语义，不分配 ----
+  // 两个 view 之间交给内核深比较（不同文档之间也可以比：内核只读节点，不看文档）。
+  bool operator==(const view& o) const {
+    if (!v_ || !o.v_) return !v_ && !o.v_;
+    return yyjson_equals(v_, o.v_) != 0;
+  }
+  bool operator!=(const view& o) const { return !(*this == o); }
+  // 和标量/字符串比：就地读节点，不造临时 value（走隐式转换的话每次比较一次分配）。
+  // 数值与现有的 value == value 同一口径：两个数值按 double 比，所以 1 == 1.0。
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator==(const T& x) const {
+    using U = std::decay_t<T>;
+    if constexpr (std::is_same_v<U, std::nullptr_t>)
+      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+    else if constexpr (std::is_same_v<U, bool>) return is_bool() && bl(false) == x;
+    else if constexpr (std::is_arithmetic_v<U>) return is_number() && dbl(0.0) == static_cast<double>(x);
+    else return is_string() && sv() == std::string_view(x);
+  }
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator!=(const T& x) const { return !(*this == x); }
 
   // ---- 取值：只有两条路，按"借 / 造"分，不按类型分 ----
   std::string_view sv(std::string_view def = {}) const {
@@ -2334,6 +2370,20 @@ class value_ref {
   }
 
   // ---- 比较 ----
+  // 和标量/字符串比：就地读节点，不造临时 value。没有这几个重载时，`r == 1` 会走
+  // "隐式转成 value" 那条路 —— 每次比较新建一份 mut_doc + arena，实测 31.9 ns/次。
+  // 数值口径与 value == value 一致：按 double 比，所以 1 == 1.0。
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator==(const T& x) const {
+    using U = std::decay_t<T>;
+    if constexpr (std::is_same_v<U, std::nullptr_t>)
+      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+    else if constexpr (std::is_same_v<U, bool>) return is_bool() && bl(false) == x;
+    else if constexpr (std::is_arithmetic_v<U>) return is_number() && dbl(0.0) == static_cast<double>(x);
+    else return is_string() && sv() == std::string_view(x);
+  }
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator!=(const T& x) const { return !(*this == x); }
   bool operator==(const value_ref& o) const {
     if (is_number() && o.is_number()) return dbl(0.0) == o.dbl(0.0);
     if (!n_ || !o.n_) return is_null() && o.is_null();
@@ -2663,6 +2713,18 @@ class value {
   value to_value() && { return std::move(*this); }
 
   // ---- 比较 ----
+  // 标量比较同理：`v == 1` 不再为比较新造一份 mut_doc。
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator==(const T& x) const {
+    using U = std::decay_t<T>;
+    if constexpr (std::is_same_v<U, std::nullptr_t>)
+      return !valid() || type() == kind::null;  // 没有这个节点，和它是 null，读出来都是 null
+    else if constexpr (std::is_same_v<U, bool>) return is_bool() && read_().as<bool>() == x;
+    else if constexpr (std::is_arithmetic_v<U>) return is_number() && read_().as<double>() == static_cast<double>(x);
+    else return is_string() && sv() == std::string_view(x);
+  }
+  template <class T, std::enable_if_t<detail::is_scalar_cmp<std::decay_t<T>>::value, int> = 0>
+  bool operator!=(const T& x) const { return !(*this == x); }
   bool operator==(const value& o) const {
     if (is_number() && o.is_number())
       return read_().as<double>() == o.read_().as<double>();   // 1 == 1.0
