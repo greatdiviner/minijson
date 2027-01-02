@@ -142,6 +142,16 @@ No aliases are kept for compatibility. There is exactly one name per operation, 
 
 One name needs a gloss: **`insitu` is the kernel's word for *in situ* (in its original place)** — the kernel decodes escapes directly over the bytes you handed it and therefore rewrites them. That is not what `adopt` does (it only takes ownership, the bytes stay untouched), and it is not C++'s `in_place` (which constructs an object inside storage you provide).
 
+### Why the two sides are not mirror images
+
+Symmetry is not a goal; it follows ownership. Three asymmetries, and the reason for each:
+
+- **`find` is on `value` / `value_ref`, not on `view` / `doc`.** On a read-only handle `operator[]` already returns an invalid view when the key is absent (`minijson.h:884`), so it *is* `find`. On a writable handle `operator[]` inserts on a miss, which is the one reason `find` has to exist as a separate name.
+- **`adopt` / `parse_insitu` / `reload_insitu` are on `doc`, not on `value`.** They exist to skip the input copy for a document that only reads. A `value` copies into a mutable arena anyway, so `parse_insitu` saves nothing measurable — 340–357 ns against 324 ns for plain `parse` on the 656 B order body — and the overload would be growth with no payoff.
+- **Only `-1`, `2`, `4` are kernel layouts.** The kernel writes compact and two-space; every other non-negative indent goes through this library's own writer, as `## Where this library is not the fastest` says.
+
+One of these is *not* a deliberate asymmetry: the second positional argument means `source_policy` on `doc` and `comments` on `value`, so the same two-argument call compiles on one handle and not on the other. Fixing it means deleting four convenience overloads, which is a 3.0.0 change; `docs/PLAN-3.0.0-surface.md` is that plan.
+
 ## The four write paths
 
 Serialization is where an interface layer usually loses its speed: encode into a temporary, grow it, copy it into the return value. Three of the four paths here skip that entirely — the kernel writes once, into the buffer that will be returned or reused.
