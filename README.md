@@ -8,13 +8,13 @@
 
 Both directions come from one API: read with `doc`/`view`, build with `value`, write through the 16-byte `value_ref` it hands back. Nothing here is a second implementation — parsing, serialization and the mutable document are all the kernel's own code, and the interface layer is measured against that kernel in every benchmark run.
 
-Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 734-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
+Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 827-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
 
 ## Contents
 
 - **Getting started** — [Start here](#start-here-the-five-lines-you-will-actually-write) · [Install](#install) · [Stability and support](#stability-and-support)
 - **What it is** — [At a glance](#at-a-glance) · [Why this library](#why-this-library) · [What this library is](#what-this-library-is) · [Why this design](#why-this-design)
-- **Using it** — [Naming](#naming-the-verb-tells-you-the-cost) · [The four write paths](#the-four-write-paths) · [Writing costs](#writing-every-verb-and-what-it-costs) · [Building a mutable document](#building-a-mutable-document) · [One verb, three receivers](#one-verb-three-receivers) · [Semantics worth knowing](#semantics-worth-knowing)
+- **Using it** — [Naming](#naming-the-verb-tells-you-the-cost) · [The four write paths](#the-four-write-paths) · [Writing costs](#writing-every-verb-and-what-it-costs) · [Building a mutable document](#building-a-mutable-document) · [One verb, three receivers](#one-verb-three-receivers) · [Semantics worth knowing](#semantics-worth-knowing) · [Behind an HTTP service](#behind-an-http-service-the-per-request-recipe)
 - **Numbers** — [Performance](#performance-six-libraries-one-process) · [Where it is not the fastest](#where-this-library-is-not-the-fastest) · [Ease of use](#ease-of-use-the-same-six-tasks-both-libraries-line-by-line)
 - **Evidence** — [Every call ends in the kernel](#every-call-ends-in-the-kernel) · [Production readiness](#production-readiness) · [What it deliberately does not do](#what-it-deliberately-does-not-do)
 
@@ -293,6 +293,29 @@ Throughput tables hide what services actually pay: a fixed per-document cost tha
 
 The round trip is **348 ns in, 212 ns out** with the default parse plus `dump_to(char*)`, against 347 ns and 221 ns for calling the kernel by hand. A single core with nothing else to do therefore completes about **1.8 million** round trips per second; the layer is worth a few ns per side on small documents, and its cost stays flat on large ones because nothing in it scales with node count.
 
+### Behind an HTTP service: the per-request recipe
+
+REST is the shape the table above was measured for: many small documents, both directions, latency instead of throughput. There this header costs **+1% reading and −2% writing** against calling the kernel by hand. Five rules decide whether a service actually sees those numbers.
+
+```cpp
+mjs::err ec{}; size_t at = 0;
+auto req = mjs::doc::parse(std::string_view{conn.body}, ec, at);  // +1% over the kernel
+if (!req) return reply_400(conn, ec, at);                        // ec and at go into the body
+mjs::value resp;                                                 // build the answer
+resp["order"]["id"] = req["order"]["id"].as<int64_t>(0);
+resp.dump_to(conn.out);                                          // overwrites, keeps capacity: no clear()
+                                                                 // (dump_to(conn.out, 2) for indent-2)
+conn.write(conn.out);                                            // one uv_write, no extra copy
+```
+
+1. **Never hold a `dump_view()` across an `await`.** It answers with a `std::string_view` into a **thread-local** buffer, and the next dump on that thread overwrites it. The next libuv callback on that thread normally runs before your write completes, so either write it with no suspension point in between, copy it out (`std::string(dump_view())`), or use `dump_to(conn.out)` and hand the string you own to the socket.
+2. **Do not reach for `parse_insitu` on the request path.** It takes `std::string&&`: the document takes ownership of the body buffer, so that buffer cannot carry the next request, and its row above is **+6%, not a saving** — the copy it removes is the few hundred bytes you had already paid moving them off the socket. It earns its place on a large, memory-bound body that would otherwise pay for a second pool.
+3. **Parse into `doc`; build with `value`; cross only where you must.** `value::parse` builds the mutable tree directly at roughly twice the read cost, and `to_value()` copies a whole tree in one go. An endpoint that only echoes a field back pays for a mutation it never performs.
+4. **One `doc` per request, one writer per `value`.** Concurrent `dump` on a shared `doc` and one `view` per thread are TSan-clean (gate step 11, `dev/tsan.cpp`); concurrent writes to one `value` are outside the contract, and the failure mode is a damaged document rather than an exception. A libuv loop per thread already gives you exactly one writer, so this costs nothing to obey.
+5. **Keep the JSON in one translation unit.** This header costs **≈1.2 s more per translation unit** than the bare kernel does (1.4–1.6 s against 0.26 s, `-fsyntax-only`, C++23), so include it in the HTTP layer rather than in every file that happens to touch a byte.
+
+What a REST layer still has to supply itself: **RFC 6901 JSON Pointer** — `find_path` speaks this library's own `a.b[2].c`, not `/a/b/2`; **RFC 6902 JSON Patch** — only the RFC 7396 merge semantics are here; **incremental encoding** — every `dump*` writes one whole document, so page long lists or drive the kernel's writer per element; and any escaping policy past the kernel's default, since unicode escaping is not exposed.
+
 ### Random index into a 1 000-element array (ns per lookup)
 
 The tables above measure whole documents going through a pipeline once. This one measures the opposite shape: one document, queried over and over at random subscripts. It is the only place in this README where an interface layer changes the complexity class, so it gets its own table (`dev/bench_index.cpp`, same participants, one process, one shared index sequence).
@@ -525,6 +548,7 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 - **No implicit conversions.** `as<T>(def)` is explicit and carries its own default; nothing converts to `std::string` behind your back, and `as<std::string_view>` is a compile error that points you at `sv()`.
 - **No JSON5, no comments by default.** Comments are off unless you ask: `mjs::parse_opts{source_policy::drop, comments::allow}` on either `doc::parse` or `value::parse`. A comment-permitting parse is a deliberate, visible argument, never a global toggle.
 - **No streaming parser.** This is a DOM library. If you need SAX, use the kernel directly — it is right there in `third_party/`.
+- **No JSON Pointer, no JSON Patch.** `find_path` speaks this library's own `a.b[2].c`, not RFC 6901, and RFC 6902 operations are not implemented — `merge_patch` carries the RFC 7396 subset. One path syntax that says what it is beats two standards with two failure modes.
 - **No compatibility aliases.** The names are allowed to change until they are right; keeping old ones would defeat the naming rule above.
 - **No hidden copy.** `doc` never duplicates your input unless you asked for `keep` (the default does not); the write paths never round-trip through an intermediate buffer except `dump()`.
 - **No borrowed return from `dump()`.** `dump()` always returns a `std::string` you own, so it survives the next dump. Zero-allocation output is `dump_view()` (thread-local, invalidated by the next dump on that thread) or `dump_to(...)`; `dump()` is never quietly rewritten to hand back borrowed memory.

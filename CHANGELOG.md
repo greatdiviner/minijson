@@ -40,6 +40,21 @@ One addition, nothing else: `mjs::index(arr)`. All 19 gates pass on the committe
   `api_gate` now locks the three overloads' exact return types, the three accepted handles,
   and the rejection of `doc` / `int` / `string_view`.
 
+### Documented (3.1.0)
+
+- **"Behind an HTTP service: the per-request recipe" in both READMEs**, for REST-shaped use:
+  one `doc::parse(string_view)` per request (+1% against the kernel, and the reason
+  `parse_insitu` is **not** the request-path choice — it takes the body buffer by `std::string&&`
+  and costs +6% on the 656 B body), `dump_to(std::string&)` into a reused output buffer
+  (overwrites rather than appends, so capacity survives), and the error path through
+  `ec` / `bad_pos`. It also states the one hazard the interface cannot enforce: **`dump_view()`
+  points into a thread-local buffer, so it must not be held across a coroutine suspension
+  point**, plus the concurrency contract (shared `doc` reads TSan-clean, one writer per `value`)
+  and the include cost (≈1.2 s more per translation unit than the bare kernel).
+- **Capability boundary written down**: no RFC 6901 JSON Pointer (`find_path` is this
+  library's own `a.b[2].c`), no RFC 6902 JSON Patch (`merge_patch` is the RFC 7396 subset),
+  no incremental encoder, and no unicode-escaping policy beyond the kernel default.
+
 ## [3.0.0] — 2027-01-02
 
 One interface change, nothing semantic: the second positional argument of the parse family is
