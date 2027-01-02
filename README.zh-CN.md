@@ -78,7 +78,7 @@ v["items"].push_back(1);                          //    value_ref 是那个游�
 | 易用性 | 18 个场景对着易用型基线逐行比对：**没有一个需要更多代码**，7 个一样长，11 个更短或更严格 |
 | 依赖 | 一个头文件加一个随仓库的 C 文件；不用包管理器，不用对内核版本 |
 | 体积 | `view` 16 字节、`value_ref` 16 字节、`value` 8 字节（它持有一个文档，不是一棵节点树）、`doc` 56 字节、`path` 32 字节；C++17 及以上；可用 `-fno-exceptions -fno-rtti` 构建 |
-| 证据 | **680** 个运行期断言点 + **99** 条编译期断言（`bash dev/assert_count.sh` 可当场复算）；仅一致性运行每次就执行 **5 022 872** 次检查；**1 827** 个方法 × 句柄 × 种类格；10 份基准语料（12.6 MB）+ 14 份真实报文（300 KB、7 519 个节点）+ 125 个模糊输入；三方差分；ASan + TSan + UBSan；32 位；三个编译器；**19** 道门禁 + 一道性能门禁；9 个 CI job |
+| 证据 | **689** 个运行期断言点 + **110** 条编译期断言（`bash dev/assert_count.sh` 可当场复算）；仅一致性运行每次就执行 **5 022 872** 次检查；**1 827** 个方法 × 句柄 × 种类格；10 份基准语料（12.6 MB）+ 14 份真实报文（300 KB、7 519 个节点）+ 125 个模糊输入；三方差分；ASan + TSan + UBSan；32 位；三个编译器；**19** 道门禁 + 一道性能门禁；9 个 CI job |
 
 ## 为什么选它
 
@@ -130,6 +130,7 @@ v["items"].push_back(1);                          //    value_ref 是那个游�
 | `parse` / `parse_insitu` / `reload` / `reload_insitu` / `adopt` | 构建文档 | 会，一次（输入拷贝是可选项） |
 | `keep_source` / `comments_on` | 只打开一个解析开关，结果是一个 `parse_opts` | 不会 |
 | `operator[]`、`find_path`、`items`、`elements` | 导航 | 不 |
+| `mjs::index(arr)` | 把数组摊平成可随机访问的 vector | 会，一个 vector |
 | `is_*` | 问类型 | 不 |
 | `as<T>` / `sv` | 读标量 | `sv` 不，`as<std::string>` 会 |
 | `dump` | 序列化进一个新的、你拥有的 `std::string` | 会，一次（外加一次拷贝） |
@@ -581,9 +582,8 @@ m.erase("tmp");
 - **元素全是标量时，`a[i]` 就是一次指针加法。** 只含数字、字符串、布尔和 `null` 的数组，内核把它保持为*扁平*（flat）——所有值在一段连续内存里——此时 `yyjson_arr_get` 直接返回 `first + i`。1 000 个整数的数组上，随机 `a[k]` 实测 **2.3 ns**。
 - **数组里出现一个容器，这条捷径就没了。** 含对象的数组不再扁平，取下标要沿节点链走到第 `i` 个：1 000 个 `{"id":n}` 的数组上，随机 `a[k]["id"]` 实测 **761 ns**。
 - **可变数组永远是链。** `value::operator[](size_t)` 走 `yyjson_mut_arr_get`，它无条件沿 `next` 走：1 000 个整数的可变数组上随机取一次 **526 ns**，而且开销随下标增长。
-- **所以，同一个数组要取下标超过几次，就先快照。** 一次 `elements()` 把元素装进 `std::vector<view>`：1 000 个对象要 6.6 µs，之后每次查询 **3.6 ns**，取 **9** 次就回本。可变侧的快照（`std::vector<value_ref>`）要 107 µs，**207** 次回本。
-- **快照是借用，规则照旧。** 某个节点被 `erase`、或文档被 `reload` 之后，对应那一项悬垂；`view` 快照还要求 `doc` 活着。追加不会让它失效：节点在 arena 里单独分配，不会搬家。
-- **库不替你维护索引。** `value` 就是刻意做成 8 字节；给每个节点挂索引，要加状态、在每个可写动词上挂一张失效清单、还要一套拷贝语义，只服务一种 `elements()` 一行就能覆盖的访问方式。
+- **所以，同一个数组要取下标超过几次，就先快照：`mjs::index(arr)`。** 它返回一份普通的 `std::vector<view>`（`value` / `value_ref` 那条返回 `std::vector<value_ref>`，`doc` 走 `root()`），一次遍历建好：1 000 个对象要 6.6 µs，之后每次查询 **3.6 ns**，取 **9** 次就回本；可变侧要 107 µs，**207** 次回本。
+- **索引就是那个 vector，而且归你。** 库不替它留任何状态——这正是 `value` 能保持 8 字节的原因。里面装的是普通句柄：某个节点被 `erase`、或文档被 `reload` 之后对应那一项悬垂；`view` 快照还要求 `doc` 活着。追加不会让它失效：节点在 arena 里，不会搬家。
 
 ## 生产就绪
 
@@ -591,7 +591,7 @@ m.erase("tmp");
 
 | 声明 | 仓库里的证据 | 怎么自己重跑 |
 | --- | --- | --- |
-| API 是被执行过的，不是抽样 | 680 个运行期断言点 + 99 条编译期断言；仅一致性运行每次就执行 **5 022 872** 次检查，零失败 | `dev/gate.sh` 第 10、18 步；`dev/assert_count.sh` |
+| API 是被执行过的，不是抽样 | 689 个运行期断言点 + 110 条编译期断言；仅一致性运行每次就执行 **5 022 872** 次检查，零失败 | `dev/gate.sh` 第 10、18 步；`dev/assert_count.sh` |
 | 写动词是行为正确，不只是能编过 | 就地赋值保持节点地址；`merge_patch` 对照整张 RFC 7396 表；`MJS_FIELDS` 双向往返；按引用遍历真的改到文档 | `dev/gate.sh` 第 18 步 |
 | 没有哪个方法只在顺手的输入上测过 | **1 827** 格：每个只读方法 × 8 种 JSON 种类 × 4 种句柄，每格都真执行并断言其定义结果 | `dev/gate.sh` 第 17 步 |
 | 在真实形状上正确，不是玩具 | 10 份基准语料（12.6 MB：unicode、转义、浮点、深嵌套、一个 2 MB 字符串、一个 100 000 元素数组）+ 125 个模糊输入 | `dev/gate.sh` 第 10 步 |
@@ -691,7 +691,7 @@ d.dump_to(out);                                       // one kernel write, no al
 
 - 版本只存在一处：头里的 `MINIJSON_VERSION_MAJOR/MINOR/PATCH`，`CMakeLists.txt` 反向读取它，所以头文件与 CMake 包不可能对不上。
 - **C++17 及以上**是这个头文件需要、也是它宣称的标准：每次提交都在 `-std=c++17` 下编译头文件、探针、矩阵和完整 conformance（第 16 道门禁），CI 还会用 `-std=c++17` 在 GCC 与 Clang 上重跑一遍 conformance。基准与 sanitizer 脚本传 `-std=c++20` 只是因为它们的 harness 用了它。本机用 GCC 11.4 测过，CI 里用 GCC / Clang / MSVC 测过，`-Wall -Wextra -Wpedantic` 干净，且可用 `-fno-exceptions -fno-rtti` 构建。
-- **3.0.0 是当前生产版，公开 API 从这一版起冻结。** 名字、四种受体、动词表、错误枚举在 3.x 内都不变；新增走次版本号，删名或改语义只在 4.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。3.0.0 只带一件接口变更——`parse` / `reload` 的第二个位置参数只接受 `parse_opts`，只打开一个开关时写 `mjs::keep_source()` / `mjs::comments_on()`，四个按枚举写的便捷重载删除——它的依据、受影响的调用点与回滚方案都在 [`docs/PLAN-3.0.0-surface.md`](docs/PLAN-3.0.0-surface.md)。在此之前 2.0.0 带的是语义变更：四种句柄上的 `kind::invalid` 与 `kind::null` 之分，外加 `value(nullptr)` 变成真的 null 节点（`docs/PLAN-2.0.0-null.md`）。1.x 已被取代：它把未物化的 `value` 报成 `null`，那正是 2.0.0 补掉的裂缝。1.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
+- **3.1.0 是当前生产版，公开 API 在 3.0.0 冻结。** 名字、四种受体、动词表、错误枚举在 3.x 内都不变；新增走次版本号（3.1.0 加了 `mjs::index(arr)`），删名或改语义只在 4.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。3.0.0 只带一件接口变更——`parse` / `reload` 的第二个位置参数只接受 `parse_opts`，只打开一个开关时写 `mjs::keep_source()` / `mjs::comments_on()`，四个按枚举写的便捷重载删除——它的依据、受影响的调用点与回滚方案都在 [`docs/PLAN-3.0.0-surface.md`](docs/PLAN-3.0.0-surface.md)。在此之前 2.0.0 带的是语义变更：四种句柄上的 `kind::invalid` 与 `kind::null` 之分，外加 `value(nullptr)` 变成真的 null 节点（`docs/PLAN-2.0.0-null.md`）。1.x 已被取代：它把未物化的 `value` 报成 `null`，那正是 2.0.0 补掉的裂缝。1.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
 - **支持范围：** GCC 9+、Clang 10+、MSVC 19.20+，x86-64 / ARM64 / macOS / Windows；头文件只需要 C++17，别的都不要。门禁是九个 CI job（GCC、Clang、ARM64、`-m32`、Windows-MSVC、macOS、ASan+UBSan、libFuzzer、性能门禁），最近一轮九个全绿，含 macOS —— 之前有一轮 macOS job 是 GitHub 的 runner 排队把它取消掉的（0 步执行，不是编译或测试失败），所以看到 macOS 红先确认是不是"再跑一次"的问题。问题按门禁回答：能让你把某道门禁跑出 `FAIL` 的反例就是 bug，会在补丁版修掉。
 
 ## 许可

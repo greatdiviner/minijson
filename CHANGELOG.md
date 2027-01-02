@@ -5,8 +5,31 @@ All notable changes to this project are documented here. The format follows
 adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 中文导读：条目本身用英文写（与代码、提交信息、README 英文版同一套术语），
-版本策略见 README 的 "Stability and support"。**3.0.0 是当前生产版**：
-公开 API 从这一版起冻结，破坏性变更只能进 4.0.0；2.0.0 的语义变更与 1.x 的取代关系见下。
+版本策略见 README 的 "Stability and support"。**3.1.0 是当前生产版**：
+3.x 只增不改，删名或改语义只能进 4.0.0；2.0.0 的语义变更与 1.x 的取代关系见下。
+
+## [3.1.0] — 2027-01-02
+
+One addition, nothing else: `mjs::index(arr)`. All 19 gates pass on the committed tree.
+
+### Added (3.1.0)
+
+- **`mjs::index(arr)` → `std::vector<view>` / `std::vector<value_ref>`** (three overloads:
+  `view`, `value_ref`, and `value` behind an exact-type constraint, because `value` is
+  implicitly constructible from `int` and from strings and `index("abc")` must not compile;
+  `doc` goes through `root()`). Array subscripting is not constant time in the kernel: a
+  read-only array is `first + idx` only while every element is a scalar, one container
+  anywhere turns it into a walk along the node chain, and a mutable array always walks
+  (`yyjson_mut_arr_get`). One pass over 1 000 objects builds the vector in 6.6 µs and turns a
+  random lookup from **761 ns into 3.6 ns** — it pays for itself after **9** lookups; the
+  mutable side costs 107 µs and pays for itself after **207** (526 ns → 7.2 ns).
+  The vector is an ordinary `std::vector` of handles, so the lifetime rules are the ones
+  already documented: an entry dangles after its node is erased or the document is replaced,
+  and appending does not invalidate it.
+- **Counts moved:** 689 runtime assertion sites, 110 compile-time assertions (was 680 / 104
+  at 3.0.0), 1 827 matrix cells and the 5 022 872-check conformance run unchanged;
+  `api_gate` now locks the three overloads' exact return types, the three accepted handles,
+  and the rejection of `doc` / `int` / `string_view`.
 
 ## [3.0.0] — 2027-01-02
 

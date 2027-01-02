@@ -94,6 +94,26 @@ static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::view>()
 static_assert(std::is_same_v<decltype(mjs::detail::raw(std::declval<mjs::value_ref>())),
                              yyjson_mut_val*>);
 
+// 随机访问索引：一个名字 mjs::index、三个接收者（view / value_ref / value），返回普通
+// vector，不引入新的句柄类型，也不收 doc（doc 走 root()）。
+static_assert(std::is_same_v<decltype(mjs::index(std::declval<mjs::view>())), std::vector<mjs::view>>,
+              "mjs::index(view) 必须返回 std::vector<view>");
+static_assert(std::is_same_v<decltype(mjs::index(std::declval<mjs::value_ref>())),
+                             std::vector<mjs::value_ref>>, "mjs::index(value_ref) 必须返回 std::vector<value_ref>");
+static_assert(std::is_same_v<decltype(mjs::index(std::declval<const mjs::value&>())),
+                             std::vector<mjs::value_ref>>, "mjs::index(value) 必须返回 std::vector<value_ref>");
+// "收哪些类型"用一条从实参类型推的探测（std::declval<From>() 依赖模板参数，才走 SFINAE）。
+template <class From, class = void>
+struct accepts_index : std::false_type {};
+template <class From>
+struct accepts_index<From, std::void_t<decltype(mjs::index(std::declval<From>()))>> : std::true_type {};
+static_assert(accepts_index<mjs::view>::value && accepts_index<mjs::value_ref>::value &&
+                  accepts_index<mjs::value>::value,
+              "mjs::index 必须正好收 view / value_ref / value 三种句柄");
+static_assert(!accepts_index<mjs::doc>::value, "mjs::index 不收 doc：写 mjs::index(d.root())");
+static_assert(!accepts_index<int>::value && !accepts_index<std::string_view>::value,
+              "mjs::index 只收三种句柄，不收裸值/字符串");
+
 // valid() 是四个类型唯一的"我手里有没有文档"入口。doc 里曾有一个同名同义的 ok()，
 // 那是两次拼写同一个意图，已删；value 曾完全没有这个入口，导致"解析失败"与"合法 null"
 // 从外部无法区分（dump 都写 null，is_null 都为真），已补上。
@@ -584,8 +604,39 @@ int main() {
     ck(good.valid(), "成功解析 → valid() 为真");
   }
 
+  // ---- 16. mjs::index：把数组摊平成 vector，语义与 elements() 完全一致 ----
+  {
+    auto d = mjs::doc::parse(R"({"items":[{"id":1},{"id":2},{"id":3}],"n":7})");
+    auto ix = mjs::index(d["items"]);
+    ck(ix.size() == 3, "只读：索引长度 = 数组长度");
+    ck(ix[0]["id"].as<int>() == 1 && ix[2]["id"].as<int>() == 3, "只读：索引按下标命中同一个节点");
+    ck(mjs::index(d["n"]).empty(), "非数组 → 空 vector（与 elements() 对非数组给空范围一致）");
+    ck(mjs::index(d["nope"]).empty(), "不存在的键 → 空 vector");
+
+    mjs::value v = mjs::value::empty_array();
+    v.push_back(10);
+    v.push_back(20);
+    v.push_back(30);
+    auto mi = mjs::index(v);
+    ck(mi.size() == 3 && mi[1].as<int>() == 20, "可变：索引指向原节点");
+    mi[1] = 99;
+    ck(v[1].as<int>() == 99, "可变：写索引里的句柄就是写原节点");
+    v.push_back(40);
+    ck(mi.size() == 3 && mi[2].as<int>() == 30, "可变：追加不会让索引失效");
+    mjs::value obj = mjs::value::empty_object();
+    obj.add("a", 1);
+    ck(mjs::index(obj).empty(), "可变对象 → 空 vector");
+
+    auto big = mjs::doc::parse(R"([0,1,2,3,4,5,6,7,8,9])");
+    auto bi = mjs::index(big.root());
+    bool same = bi.size() == 10;
+    int k = 0;
+    for (mjs::view e : big.root().elements()) same = same && (bi[k++].as<int>() == e.as<int>());
+    ck(same && k == 10, "索引与 elements() 逐元素一致");
+  }
+
   // ---- 15. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "3.0.0") == 0, "版本 3.0.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "3.1.0") == 0, "版本 3.1.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");
