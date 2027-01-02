@@ -575,6 +575,16 @@ Four rules keep it one-to-one rather than merely parallel:
 - **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not, and the failure mode is not graceful: concurrent writes race inside the kernel arena and on the node chain, so you get a corrupted document or a crash, not an exception. Share a `value` across threads by reading only, or give each thread its own copy. Each thread gets its own `dump_view` buffer.
 - **Depth:** the kernel reads with an explicit stack, so parsing into a `doc` is not bounded by the call stack — 200 000 levels parse fine, and `value::parse` (kernel read plus one bulk copy) handles the same depth. `to_value()` is the one recursive path (20 000 levels fit an 8 MB stack).
 - **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
+
+### Indexing an array: flat is O(1), everything else is O(i)
+
+- **`a[i]` is a pointer add when every element is a scalar.** The kernel keeps an array *flat* — its values in one contiguous block — while it holds only numbers, strings, booleans and `null`, and its `yyjson_arr_get` then returns `first + i`. On an array of 1 000 integers, a random `a[k]` measured **2.3 ns**.
+- **One container anywhere in the array ends that.** An array of objects is not flat, so indexing walks the node chain up to `i`: on 1 000 elements of `{"id":n}`, a random `a[k]["id"]` measured **761 ns**.
+- **A mutable array is always a chain.** `value::operator[](size_t)` calls `yyjson_mut_arr_get`, which follows `next` links unconditionally: **526 ns** for one random lookup on 1 000 integers, and the cost grows with the index.
+- **So snapshot any array you index more than a few times.** One `elements()` pass into a `std::vector<view>` costs 6.6 µs for 1 000 objects and makes every later lookup **3.6 ns** — it pays for itself after **9** lookups. The mutable version (`std::vector<value_ref>`) costs 107 µs and pays for itself after **207**.
+- **The snapshot is a borrow, with the usual rules.** An entry dangles once its node is erased or its document is replaced (`reload`), and a snapshot of `view`s also needs the `doc` alive. Appending does not invalidate it: nodes are allocated in the arena and never move.
+- **The library keeps no index for you.** `value` is 8 bytes on purpose; a per-node index would add state, an invalidation list across every mutating verb and a copy story, to serve one access pattern that `elements()` covers in one line.
+
 ## Production readiness
 
 This library does not claim to be bug-free — no library can, and a README that says so is telling you something about its author, not its code. It claims something narrower and checkable: **every counter-example search that can be built is wired into the repository, runs on every commit, and currently finds nothing.** Each row below is falsifiable in one command, by you, in a few minutes; the last section says how to attack it.
