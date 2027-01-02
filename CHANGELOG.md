@@ -12,6 +12,27 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Not released yet; everything below is on `master` and covered by the 19 gates.
 
+### Fixed (measurement and the gate that reads it)
+
+- **The struct-mapping row in the write-side table was measuring the kernel's arena, not
+  the layer.** `dev/bench_write.cpp` overwrote one long-lived `mjs::value` with the same
+  struct 200 000 times, so every iteration appended to a document that never reclaims —
+  the bare kernel costs 0.85 µs/op in that shape, five times what it costs building a fresh
+  document. Both sides now build a fresh document and a fresh object per iteration and do
+  the same read-back, and a hand-written copy of the same kernel sequence was added as the
+  "bare kernel" column. The row went from `1 010 ns`, "1.2× slower than six hand-written
+  fields", to `125.5 ns` — **6.5× faster** than those six nlohmann assignments (820 ns) and
+  1.86× the hand-written kernel sequence (67.6 ns), which is the visitor's real cost.
+- **`dev/perf_gate.sh` no longer fails on sub-nanosecond rows.** A row whose baseline is
+  under 0.5 ns/op is dominated by the timer and loop overhead, so its ratio carries no
+  signal: CI produced a red from `0.27 ns` against a `0.14 ns` baseline (1.93×). Those rows
+  are now judged by an absolute floor instead — up to 0.30 ns/op of extra cost is noise, and
+  a real regression (an allocation on the in-place write path) is still a factor, not noise.
+- **README write-side table, "not the fastest" item 8 and the CI sentence refreshed against
+  the re-measured numbers** (both languages, line for line). The CI sentence now states the
+  verified fact: nine jobs, all green on the latest run including `macos-latest / clang++`,
+  with the earlier macOS cancellation attributed to GitHub's runner queue (0 steps run).
+
 ### Changed (interface surface: four rules, one meaning per name)
 
 - **Scalar reads have one public name: `as<T>(def)`.** `i64`/`u64`/`dbl`/`bl` are private

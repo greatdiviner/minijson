@@ -114,19 +114,19 @@ One action per iteration, on this machine (2 cores), median of three full runs, 
 
 | Action | minijson | bare kernel | vs kernel | vs the ergonomic baseline |
 | --- | --- | --- | --- | --- |
-| Overwrite a scalar through a held handle | 0.28 ns | 0.27 ns | **1.04×** | 101× faster than its 28.4 ns |
-| `v["k"] = 1`, key looked up every time | 10.60 ns | 7.11 ns | 1.49× slower | 2.7× faster than its 28.4 ns |
-| Build a 1 000-int array, held handle | 1.88 ns/element | 1.82 ns/element | **1.03×** | 21.8× faster than its 41.0 µs |
-| Build a 1 000-int array, `v["a"].push_back(i)` each time | 3.15 ns/element | — | — | — |
-| Build a 100-key object with `add` | 6.20 ns/key | 5.73 ns/key | 1.08× slower | 11.8× faster than its 73.0 ns |
-| Build a 100-key object with `operator[]` | 152 ns/key | — | — | 2.1× slower than its 73.0 ns |
-| Struct → object, one `MJS_FIELDS` line | 1 010 ns | — | — | 1.2× slower than its 6 hand-written fields |
+| Overwrite a scalar through a held handle | 0.27 ns | 0.28 ns | **1.04×** | 107× faster than its 28.8 ns |
+| `v["k"] = 1`, key looked up every time | 9.71 ns | 7.55 ns | 1.29× slower | 3.0× faster than its 28.8 ns |
+| Build a 1 000-int array, held handle | 1.85 ns/element | 1.84 ns/element | **1.01×** | 22.2× faster than its 41.2 µs |
+| Build a 1 000-int array, `v["a"].push_back(i)` each time | 3.12 ns/element | — | — | — |
+| Build a 100-key object with `add` | 6.20 ns/key | 5.63 ns/key | 1.10× slower | 12.0× faster than its 74.7 ns |
+| Build a 100-key object with `operator[]` | 152 ns/key | — | — | 2.0× slower than its 74.7 ns |
+| Struct → object, one `MJS_FIELDS` line | 125.5 ns | 67.6 ns (same sequence, hand-written) | 1.86× slower | **6.5× faster** than its 6 hand-written fields (820 ns) |
 
 Three things to read off that table:
 
 - **A held handle writes at the kernel's own cost, measured A/B inside one loop.** 0.28 ns against 0.27 ns is the entire action, so an interface tax would show up as a whole nanosecond, not as noise; the gap is the measurement's own resolution.
 - **`v["a"].push_back(i)` in a loop re-looks-up `"a"` every iteration.** That is the 3.15 against 1.88: 1.7× the cost, all of it key scanning, none of it the layer. The rule is the read side's rule — hold the handle.
-- **`add()` is 1.08× the kernel, and that is the honest floor.** The kernel's `obj_add_int` stores your key pointer without copying, so it is only safe when the key outlives the document; `add()` takes a temporary `std::string` key and therefore must copy it. The copy is the price of keeping a lifetime rule out of the API. And `operator[]` on a 100-key object is 152 ns/key because a kernel object is a linked list: `add()` appends in O(1), `[]` has to scan. The struct-mapping row is the one place where hand-writing wins: reflecting a struct goes through one generic visitor, so six hand-written lines are ~20% cheaper.
+- **`add()` is 1.10× the kernel, and that is the honest floor.** The kernel's `obj_add_int` stores your key pointer without copying, so it is only safe when the key outlives the document; `add()` takes a temporary `std::string` key and therefore must copy it. The copy is the price of keeping a lifetime rule out of the API. And `operator[]` on a 100-key object is 152 ns/key because a kernel object is a linked list: `add()` appends in O(1), `[]` has to scan. **The struct-mapping row is the one place where hand-writing the same kernel sequence wins, and it is a different race than the one that matters.** Reflecting a struct goes through one generic visitor and one `value_ref` handle per field, which is 1.86× what six hand-written `strncpy`+`insert` calls cost (125.5 ns against 67.6 ns) — about 9 ns per field. Against the ergonomic baseline the ordering flips completely: six hand-written nlohmann assignments cost 820 ns, so one `MJS_FIELDS` line is **6.5× faster** than writing the fields out by hand. An earlier revision of this table reported 1 010 ns and "1.2× slower" for this row: that measurement overwrote a single long-lived document 200 000 times, which measures nothing but the kernel's grow-only arena (the bare kernel costs 0.85 µs/op in that same shape, five times what it costs here with a fresh document). Both sides of this row now build a fresh document and a fresh object per iteration, and both include the same read-back.
 
 The verbs, in full. All of them exist on `value` and on `value_ref`, with the same names and the same meanings:
 
@@ -242,7 +242,7 @@ Every entry below is measured, and every one has a known cause:
 5. **`operator[]` on an object is a kernel key scan.** One lookup is cheap; a loop that re-indexes a wide object by the same key is O(n) per access. Hold the `view` (or the `value_ref`) once instead of re-finding it.
 6. **One path is bounded by the C++ stack, not the kernel.** `to_value()` converts node by node recursively (20 000 levels fit an 8 MB stack). Parsing into a `doc`, and the kernel's bulk copy behind `value::parse`, are not bounded: 200 000 levels parse fine. For untrusted input, call `mjs::nesting_depth(s)` first — one pass, brackets inside strings ignored.
 7. **Integers outside 64-bit range become doubles.** The kernel degrades them rather than rejecting them; detecting that in a full-tree scan costs more than it is worth. `1e400` is still rejected.
-8. **`add()` copies object keys; `operator[]` scans for them.** 1.08× the kernel per key for `add`, because the kernel's `obj_add_*` borrows your key pointer and `add()` accepts a temporary; 152 ns/key for `operator[]` on a 100-key object, because a kernel object is a linked list. Both are measured in §Writing, both have a workaround, and neither has a cheaper correct form.
+8. **`add()` copies object keys, `operator[]` scans for them, and `MJS_FIELDS` pays a visitor tax.** 1.10× the kernel per key for `add`, because the kernel's `obj_add_*` borrows your key pointer and `add()` accepts a temporary; 152 ns/key for `operator[]` on a 100-key object, because a kernel object is a linked list; 1.86× the hand-written kernel sequence for struct mapping (9 ns per field over six fields), because each field goes through the visitor and one `value_ref`. All three are measured in §Writing, all three have a workaround (hold the handle, use `add`, write the fields out if six nanoseconds per field decides your workload), and the struct path is still 6.5× faster than hand-written nlohmann.
 
 ## Every call ends in the kernel
 
@@ -602,7 +602,7 @@ d.dump_to(out);                                       // one kernel write, no al
 - The version lives in one place: `MINIJSON_VERSION_MAJOR/MINOR/PATCH` in the header, which `CMakeLists.txt` reads back, so the header and the CMake package cannot disagree.
 - **C++17 or later** is what the header needs and what it advertises: every commit compiles the header, the probe, the matrix and the full conformance run under `-std=c++17` (gate 16), and CI re-runs conformance with `-std=c++17` on GCC and Clang. The benchmark and sanitizer scripts pass `-std=c++20` only because their harness uses it. Tested with GCC 11.4 locally and with GCC / Clang / MSVC in CI, `-Wall -Wextra -Wpedantic` clean, and buildable with `-fno-exceptions -fno-rtti`.
 - **1.0.0 is the first production release, and the public API is frozen at it.** Names, the four receivers, the verb vocabulary and the error enums do not change inside 1.x; additions ship in minor versions, and removals or semantic changes ship in 2.0.0 and only there. Every change is recorded in [`CHANGELOG.md`](CHANGELOG.md). Pre-1.0.0 was a development iteration with a different engine, and it is not carried as a compatibility layer — source compatibility with those versions is deliberately not promised.
-- **Supported:** GCC 9+, Clang 10+, MSVC 19.20+, on x86-64, ARM64, macOS and Windows (CI builds GCC, Clang, MSVC, ARM64, macOS, MSVC-on-Windows and `-m32`); the header needs C++17 and nothing else. Reports are answered against the gates: a counter-example that makes a gate print `FAIL` is a bug, and it gets fixed in a patch release.
+- **Supported:** GCC 9+, Clang 10+, MSVC 19.20+, on x86-64, ARM64, macOS and Windows; the header needs C++17 and nothing else. The gate is nine CI jobs (GCC, Clang, ARM64, `-m32`, MSVC on Windows, macOS, ASan+UBSan, libFuzzer, and the perf gate), and they are green on the latest run, macOS included — an earlier round had the macOS job cancelled by GitHub's runner queue before it started (0 steps, not a compile or test failure), so treat a red macOS job as "re-check the run" rather than "the library broke". Reports are answered against the gates: a counter-example that makes a gate print `FAIL` is a bug, and it gets fixed in a patch release.
 
 ## License
 

@@ -227,12 +227,36 @@ int main() {
     r.paid = true;
     r.sku = "SKU-001";
     r.name = "机械键盘";
-    mjs::value v;
+    // 每轮新建文档：与 nlohmann 侧"每轮新建 json"对等。长期 doc 反复覆盖同一个成员
+    // 测到的是 yyjson 池只增不减带来的页错误（裸内核同形状约 0.85 us/op），不是封装层成本。
     const double mj = ns_per_op(N, [&] {
+      mjs::value v;
       v["row"] = r;
       g_sink += v["row"]["id"].as<int64_t>();
     });
     row("结构体 -> 对象 minijson（含一次读回）", mj);
+    // 同一个形状手写内核序列：新 doc + 键拷贝 + 6 次 建节点/insert + 一次读回。
+    // 这一行是"接口税 = 0"的证据——层没有做别的事。
+    const double yy = ns_per_op(N, [&] {
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* root = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, root);
+      yyjson_mut_val* sub = yyjson_mut_obj(d);
+      yyjson_mut_obj_insert(root, yyjson_mut_strncpy(d, "row", 3), sub, 0);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "id", 2), yyjson_mut_sint(d, r.id), 0);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "qty", 3), yyjson_mut_sint(d, r.qty), 1);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "price", 5), yyjson_mut_real(d, r.price), 2);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "paid", 4), yyjson_mut_bool(d, r.paid), 3);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "sku", 3),
+                            yyjson_mut_strncpy(d, r.sku.data(), r.sku.size()), 4);
+      yyjson_mut_obj_insert(sub, yyjson_mut_strncpy(d, "name", 4),
+                            yyjson_mut_strncpy(d, r.name.data(), r.name.size()), 5);
+      yyjson_mut_val* back = yyjson_mut_obj_get(root, "row");
+      g_sink += static_cast<long long>(yyjson_mut_get_sint(yyjson_mut_obj_get(back, "id")));
+      yyjson_mut_doc_free(d);
+    });
+    row("结构体 -> 对象 裸内核（手写同一序列）", yy);
+    ratio("  minijson / 裸内核", mj, yy);
 #ifdef MJ_HAVE_NLOHMANN
     const double nl = ns_per_op(N, [&] {
       nlohmann::json j;

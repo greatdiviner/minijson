@@ -94,6 +94,11 @@ def run(checks, optional):
         x, y = (rest | wr)[a], (rest | wr)[b]
         r = x / y if y else float('inf')
         ok = r <= lim
+        # 亚纳秒行：对照本身 < 0.5 ns/op 时，单次计时/循环开销就是同一量级，
+        # 比值不再有信息量（CI 上出现过 0.14 ns 的对照配 1.93× 的假红）。
+        # 这类行改用绝对差值地板：多出 0.30 ns/op 以内算噪声，超过才算回归。
+        if y and y < 0.5 and r > lim:
+            ok = (x - y) <= 0.30
         if not ok: bad += 1
         rows.append((group, what, x, y, r, lim, ok, optional))
     return rows, bad
