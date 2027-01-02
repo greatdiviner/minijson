@@ -40,16 +40,21 @@ $CXX -std=c++17 -O3 $NATIVE -DNDEBUG $NL -Wno-unused-result $INC \
   "$R/dev/bench_rest.cpp" "$OUT/yyjson.o" -o "$OUT/rest" || exit 1
 $CXX -std=c++17 -O3 $NATIVE -DNDEBUG $NL -Wno-unused-result $INC \
   "$R/dev/bench_write.cpp" "$OUT/yyjson.o" -o "$OUT/write" || exit 1
+# 随机下标的门禁只带内核：simdjson / nlohmann / RapidJSON 都是可选列，缺了就少一列
+$CXX -std=c++17 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
+  "$R/dev/bench_index.cpp" "$OUT/yyjson.o" -o "$OUT/index" || exit 1
 
 : > "$OUT/rest.runs"
 : > "$OUT/write.runs"
+: > "$OUT/index.runs"
 for i in $(seq 1 "$NRUN"); do
   "$OUT/rest" "$ITERS" >> "$OUT/rest.runs" 2>&1 || { echo "rest 运行失败"; tail -5 "$OUT/rest.runs"; exit 1; }
   "$OUT/write" >> "$OUT/write.runs" 2>&1 || { echo "write 运行失败"; tail -5 "$OUT/write.runs"; exit 1; }
+  "$OUT/index" 20 2000 >> "$OUT/index.runs" 2>&1 || { echo "index 运行失败"; tail -5 "$OUT/index.runs"; exit 1; }
 done
 
 # 解析 + 判定 + 报告：每个标签取 NRUN 轮的最小值（最小值最接近"没有干扰"的那一轮）
-python3 - "$OUT/rest.runs" "$OUT/write.runs" "$REPORT" <<'PY'
+python3 - "$OUT/rest.runs" "$OUT/write.runs" "$OUT/index.runs" "$REPORT" <<'PY'
 import re, sys, collections
 
 def load(path):
@@ -63,7 +68,9 @@ def load(path):
 
 rest = load(sys.argv[1])
 wr = load(sys.argv[2])
-report = sys.argv[3]
+ix = load(sys.argv[3])
+report = sys.argv[4]
+allv = rest | wr | ix          # 三支基准的标签并在一起查
 
 # (组, 说明, 分子标签, 分母标签, 阈值)  阈值 = 分子/分母的上界
 # 每条阈值都在 README「Where this library is not the fastest」里写明了原因，
@@ -83,6 +90,12 @@ CHECKS = [
     ('改', '就地写（每次查键）',               '查键+就地写 minijson（v["k"]=1）',      '查键+就地写 裸 yyjson',          1.75),
     ('改', '数组 push_back（持句柄）',         '建数组 1000 整数 minijson 持句柄 push_back', '建数组 1000 整数 裸 yyjson arr_add_int', 1.35),
     ('改', '建对象 add()（键必须拷贝）',       '建对象 100 键 minijson add(key,x)',     '建对象 100 键 裸 yyjson（键也拷贝）', 1.95),
+    # mjs::index 的存在理由就是这一格：对象数组的随机下标在内核里是 O(i) 的链走，
+    # 索引把它变成一次 vector 取值。上界放到 0.05，抓的是"索引退化成每次都重建/拷贝"。
+    ('索引', '对象数组随机下标：index / 直接取', 'minijson index (objs)',                 'minijson direct view (objs)',   0.05),
+    # 标量数组本身就是 flat（内核 first + idx），索引只多一层间接，实测 0.88×；
+    # 这里只抓"索引居然比直接取还慢"这一类回归，所以放到 1.30。
+    ('索引', '标量数组随机下标：index / 直接取', 'minijson index (ints)',                 'minijson direct view (ints)',   1.30),
 ]
 OPTIONAL = [
     ('易用', '结构体映射 vs nlohmann 手写',   '结构体 -> 对象 minijson（含一次读回）', '结构体 -> 对象 nlohmann（手写逐字段）', 1.35),
@@ -92,9 +105,9 @@ OPTIONAL = [
 def run(checks, optional):
     rows, bad = [], 0
     for group, what, a, b, lim in checks:
-        if a not in (rest | wr) or b not in (rest | wr):
+        if a not in allv or b not in allv:
             continue          # 该行没产出（没装 nlohmann 之类）：跳过而不是判失败
-        x, y = (rest | wr)[a], (rest | wr)[b]
+        x, y = allv[a], allv[b]
         r = x / y if y else float('inf')
         ok = r <= lim
         # 亚纳秒行：对照本身 < 0.5 ns/op 时，单次计时/循环开销就是同一量级，

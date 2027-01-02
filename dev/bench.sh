@@ -63,6 +63,13 @@ $CXX -std=c++17 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC $NLFLAG \
   "$R/dev/bench_write.cpp" $EXTRA -o "$OUT/bench_write" || exit 1
 "$OUT/bench_write"
 
+# ---- 随机下标：一份 1 000 元素的文档上反复按随机下标取一个元素（ns/次）----
+# 这一支不进 bench.cpp：那边量"整棵语料过一遍"的吞吐，这边量"同一份文档上随机取一格"，
+# 两种口径混在一张表里会互相误读。两个形状（元素是对象 / 全是标量）覆盖内核的两条路径。
+$CXX -std=c++23 -O3 $NATIVE -DNDEBUG -Wno-unused-result $INC \
+  "$R/dev/bench_index.cpp" "$SIMD/simdjson.cpp" $EXTRA -o "$OUT/bench_index" || exit 1
+"$OUT/bench_index" 20 2000
+
 # ---- 性能门禁：同进程比值超阈值就非零退出（阈值与理由见 dev/perf_gate.sh 头部）----
 echo
 echo "提示：想要「同进程比值不许退化」的门槛，跑 bash dev/perf_gate.sh"

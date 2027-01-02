@@ -26,6 +26,15 @@ One addition, nothing else: `mjs::index(arr)`. All 19 gates pass on the committe
   The vector is an ordinary `std::vector` of handles, so the lifetime rules are the ones
   already documented: an entry dangles after its node is erased or the document is replaced,
   and appending does not invalidate it.
+- **A benchmark cell for exactly this claim** (`dev/bench_index.cpp`, also driven by
+  `dev/bench.sh`): random subscripts into a 1 000-element array, all participants in one
+  process on one shared index sequence, and no cell is printed unless all six libraries sum
+  to the same value. Measured: 751.5 ns (`view`) → **4.8 ns** with `mjs::index` on objects,
+  against nlohmann 13.5, RapidJSON 6.1, simdjson `at()` 696.4 and the kernel 734.6; on
+  scalars 3.7 → **3.3**, against nlohmann 2.7 and RapidJSON 2.4 (their element holds the
+  number inline, so that cell stays theirs — it is listed in "Where this library is not the
+  fastest"). `dev/perf_gate.sh` grew from **13 to 15** ratios: `index`/direct ≤ 0.05 on
+  objects and ≤ 1.30 on scalars.
 - **Counts moved:** 689 runtime assertion sites, 110 compile-time assertions (was 680 / 104
   at 3.0.0), 1 827 matrix cells and the 5 022 872-check conformance run unchanged;
   `api_gate` now locks the three overloads' exact return types, the three accepted handles,
