@@ -31,6 +31,29 @@ Not released yet; everything below is on `master` and covered by the 19 gates.
   documents means comparing `root()`. The matrix grew to 1 734 cells (+192) because equality
   is now probed on all 8 kinds × 4 handles.
 
+### Planned for 2.0.0 (attempted, measured, rolled back)
+
+- **An invalid `value_ref` reporting `kind::null` instead of `kind::invalid` cannot be fixed
+  as a patch — it collides with the lazy `value`.** The one-line change was implemented and
+  run through the whole gate: it broke **115 assertions** in the conformance run,
+  `value_gate`, `api_gate` and the matrix, and after fixing the mechanical ones **46 still
+  failed** for a reason that is not mechanical: `value{}` (never materialised) and a `value`
+  whose parse failed are *the same representation* (no document), so telling "no node" from
+  "a null node" inside `value` would need a real null node or an extra flag — a design change,
+  not an enum change. `valid()` already distinguishes the two cases on every handle, which is
+  why nothing in the library needed the distinction in the first place. Rolled back in full;
+  the branch state is exactly the previous commit.
+- **The struct → object path is already the fastest sequence the API offers.** Decomposition
+  of the 6-field case (fresh document per round, 100 000 rounds): ours **91.9 ns** against a
+  hand-written kernel mirror **63.4 ns**. Slopes over 1/2/3/6 fields: **5.18 ns/field** for
+  us against **3.40 ns/field** for the mirror, and a fixed **+12.5 ns** that is the
+  "find-or-create" semantics `v["p"] = obj` promises (document + root + null placeholder +
+  replacement of that placeholder). Hoisting the per-field `yyjson_mut_obj_size` out of the
+  loop was implemented and measured three times against the old build in the same session:
+  **97.4 ns median against 94.7 ns** — 3% slower, so it was reverted. Building the same object
+  through six `add()` calls costs **135.8 ns**, i.e. the struct path is 1.48× faster than the
+  obvious alternative, not slower.
+
 ### Fixed (the missing RapidJSON ratio)
 
 - **RapidJSON had a timing column but no speed-up column.** Every other participant had one
