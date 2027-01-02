@@ -1193,9 +1193,9 @@ int main(int argc, char** argv) {
     }
     // value 写侧：同一套 opts 形状；policy 在这里被忽略（value 自持可变树，没有源文本可留）
     {
-      auto v1 = mjs::value::parse("[1,2] // note", mjs::comments::allow);
+      auto v1 = mjs::value::parse("[1,2] // note", mjs::comments_on());
       CHECK(v1.is_array() && v1.size() == 2);
-      auto v2 = mjs::value::parse("/*a*/[1,2]", mjs::comments::allow);
+      auto v2 = mjs::value::parse("/*a*/[1,2]", mjs::comments_on());
       CHECK(v2.is_array() && v2.size() == 2);
       auto v3 = mjs::value::parse("[1,2] // note");        // 默认拒绝
       CHECK(!v3.valid());
@@ -1206,7 +1206,7 @@ int main(int argc, char** argv) {
       auto v5 = mjs::value::parse("[1,2] // note", ec, bp, allow_c);
       CHECK(ec == mjs::err::ok && v5.size() == 2 && bp == 0);
       mjs::value rv = mjs::value::parse("[1]");
-      CHECK(rv.reload("[1,2] /*x*/", mjs::comments::allow));
+      CHECK(rv.reload("[1,2] /*x*/", mjs::comments_on()));
       CHECK(rv.size() == 2);
       CHECK(rv.reload("[3,4] /*x*/", allow_c) && rv.size() == 2);
     }
@@ -1519,11 +1519,11 @@ int main(int argc, char** argv) {
       CHECK(dflt.valid() && !dflt.has_source() && dflt.source().empty());
       CHECK(dflt.dump() == R"({"a":[1,{"b":"x"}],"c":true})");   // 不给原文也照样能写回
       const std::string body = R"({"a":[1,{"b":"x"}],"c":true})";
-      auto kept = mjs::doc::parse(body, mjs::source_policy::keep);
+      auto kept = mjs::doc::parse(body, mjs::keep_source());
       CHECK(kept.has_source() && kept.source() == body);
-      CHECK(!mjs::doc::parse(body, mjs::source_policy::drop).has_source());
+      CHECK(!mjs::doc::parse(body).has_source());
     }
-    auto d = mjs::doc::parse(R"({"a":[1,{"b":"x"}],"c":true})", mjs::source_policy::keep);
+    auto d = mjs::doc::parse(R"({"a":[1,{"b":"x"}],"c":true})", mjs::keep_source());
     CHECK(d.valid());
     CHECK(d.source() == std::string_view(R"({"a":[1,{"b":"x"}],"c":true})"));
     CHECK(d.dump() == std::string(d.source()));                       // 紧凑输出与源码等长（本输入无空白）
@@ -1753,8 +1753,8 @@ int main(int argc, char** argv) {
     size_t ran = 0;
 
     for (const auto& text : samples) {
-      auto dk = mjs::doc::parse(text, mjs::source_policy::keep);
-      auto dp = mjs::doc::parse(text, mjs::source_policy::drop);
+      auto dk = mjs::doc::parse(text, mjs::keep_source());
+      auto dp = mjs::doc::parse(text);
       auto da = mjs::doc::adopt(std::string(text));
       std::string body = text;
       auto di = mjs::doc::parse_insitu(std::move(body));
@@ -1790,7 +1790,7 @@ int main(int argc, char** argv) {
       // 3) drop 的关键安全属性：源缓冲被覆写、释放后，文档仍然自持且输出不变
       {
         std::string tmp(text);
-        auto dd = mjs::doc::parse(std::string_view(tmp), mjs::source_policy::drop);
+        auto dd = mjs::doc::parse(std::string_view(tmp));
         if (!tmp.empty()) std::memset(tmp.data(), 'x', tmp.size());
         tmp.clear();
         tmp.shrink_to_fit();
@@ -1842,7 +1842,7 @@ int main(int argc, char** argv) {
 
       // 7) 非标准缩进走手写路径，输出仍能解析回同一棵树
       const std::string i3 = di.dump(3);
-      auto rt = mjs::doc::parse(i3, mjs::source_policy::drop);
+      auto rt = mjs::doc::parse(i3);
       CHECK(rt.valid());
       CHECK_STR(rt.dump(), ref);
 
@@ -1879,7 +1879,7 @@ int main(int argc, char** argv) {
 
     // 9) 错误输入：drop / insitu 同样给出无效 doc，出口退回 "null" 而不是崩
     for (auto bad_text : {"", "{", "[1,", "{\"a\":}", "tru"}) {
-      auto d1 = mjs::doc::parse(std::string_view(bad_text), mjs::source_policy::drop);
+      auto d1 = mjs::doc::parse(std::string_view(bad_text));
       std::string b2(bad_text);
       auto d2 = mjs::doc::parse_insitu(std::move(b2));
       CHECK(!d1.valid());

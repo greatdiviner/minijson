@@ -20,7 +20,7 @@ int main() {
   mjs::err ec{};
   auto d = mjs::doc::parse(s);
   auto d2 = mjs::doc::parse(s, ec); if (ec == mjs::err::ok) {}
-  auto d3 = mjs::doc::parse(s, mjs::source_policy::drop);
+  auto d3 = mjs::doc::parse(s);
   auto d3b = mjs::doc::parse(s, ec, mjs::parse_opts{mjs::source_policy::drop});
   auto d4 = mjs::doc::parse_insitu(std::move(body));
   auto d5 = mjs::doc::adopt(std::string(s));
@@ -32,7 +32,7 @@ int main() {
     std::string_view n1 = a1["name"].sv();
     a1.dump_to(o2);
     mjs::doc a2 = mjs::doc::adopt(std::move(b2));
-    mjs::doc a3 = mjs::doc::parse(s, mjs::source_policy::keep);
+    mjs::doc a3 = mjs::doc::parse(s, mjs::keep_source());
     mjs::err e1{};
     size_t bad1 = 0;
     mjs::doc a4 = mjs::doc::parse(s, e1, bad1);
@@ -118,7 +118,7 @@ int main() {
   d.reload(s, ec);
   d.reload(s, ec, mjs::parse_opts{mjs::source_policy::drop});
   (void)mjs::value::parse(s);
-  (void)mjs::value::parse(s, mjs::comments::allow);
+  (void)mjs::value::parse(s, mjs::comments_on());
   w.reload(s);
 
   // ---- 四层同名表的逐格编译检查（README「一个动词，四种受体」） ----

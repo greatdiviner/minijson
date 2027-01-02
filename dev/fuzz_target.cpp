@@ -47,11 +47,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 
   // 2) 合法输入：dump 必须能再解析回来，且字节稳定
   const std::string c = d.dump();
-  mjs::doc again = mjs::doc::parse(c, mjs::source_policy::drop);
+  mjs::doc again = mjs::doc::parse(c);
   if (!again.valid()) boom();
   if (again.dump() != c) boom();
   const std::string i2 = again.dump(2);
-  mjs::doc again2 = mjs::doc::parse(i2, mjs::source_policy::drop);
+  mjs::doc again2 = mjs::doc::parse(i2);
   if (!again2.valid() || again2.dump() != c) boom();
 
   // 3) 三路同字节（value 有 512 层构建上限，超深合法文档跳过）

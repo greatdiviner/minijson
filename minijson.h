@@ -22,12 +22,15 @@
 #ifndef MINIJSON_H
 #define MINIJSON_H
 
-// 2.0.0 = 当前生产版：公开 API 从这一版起冻结，2.x 内只增不改；
-// 删名或改语义只能进 3.0.0，且记在仓库根目录的 CHANGELOG.md 里。
-// 2.0.0 相对 1.x 只改一条语义：四种句柄上 kind::invalid 与 kind::null 分家，
-// value(nullptr) 变成真正的 null 节点（依据与影响面见 docs/PLAN-2.0.0-null.md）。
+// 3.0.0 = 当前生产版：公开 API 从这一版起冻结，3.x 内只增不改；
+// 删名或改语义只能进 4.0.0，且记在仓库根目录的 CHANGELOG.md 里。
+// 3.0.0 相对 2.0.0 只改一件接口事实：解析入口的第二位置只接受 parse_opts，
+// 删掉按枚举写的四个便捷重载，改用 mjs::keep_source() / mjs::comments_on()
+// （依据与影响面见 docs/PLAN-3.0.0-surface.md）。
+// 2.0.0 的唯一语义变更：四种句柄上 kind::invalid 与 kind::null 分家，
+// value(nullptr) 变成真正的 null 节点（见 docs/PLAN-2.0.0-null.md）。
 // 1.0.0 之前是换了两次内核的开发期版本，不提供源码兼容，也没有作为兼容层保留。
-#define MINIJSON_VERSION_MAJOR 2
+#define MINIJSON_VERSION_MAJOR 3
 #define MINIJSON_VERSION_MINOR 0
 #define MINIJSON_VERSION_PATCH 0
 #define MINIJSON_DETAIL_STRINGIFY_HELPER(x) #x
@@ -1307,12 +1310,23 @@ enum class source_policy {
 // 两个开关如果都做成位置参数，调用点会变成 parse(s, false, true) —— 没人读得懂；
 // 而重载全排列是 2×2=4 个，再加 bad_pos 就是 8 个。
 // 用法：doc::parse(s, mjs::parse_opts{source_policy::keep, comments::allow});
-// 注意这里故意是聚合体、没有隐式转换构造，所以 parse(s, source_policy::keep) 不会
-// 变成二义；要指定其中一项就写全（另一项用默认值）。
+// 3.0.0 起第二位置只接受 parse_opts 一个类型：只打开其中一个开关时用下面两个工厂，
+// 不再提供 parse(s, source_policy::keep) / parse(s, comments::allow) 这类便捷重载
+// （它们让同一个位置在 doc 上是 policy、在 value 上是 comments）。
 struct parse_opts {
   source_policy policy = source_policy::drop;
   comments cs = comments::reject;
 };
+
+// 只打开一个开关的写法，替代 3.0.0 删掉的按枚举写的便捷重载。
+//   doc::parse(s, mjs::keep_source())   留一份源文本
+//   doc::parse(s, mjs::comments_on())   允许注释
+inline constexpr parse_opts keep_source() noexcept {
+  return parse_opts{source_policy::keep, comments::reject};
+}
+inline constexpr parse_opts comments_on() noexcept {
+  return parse_opts{source_policy::drop, comments::allow};
+}
 
 class doc {
  public:
@@ -1347,7 +1361,6 @@ class doc {
   //   拷贝（小文档上是多一次 malloc），REST 实测 +8%。
   // 「我还能不能回放原文」用 has_source() 查，不要靠记自己传了什么。
   static doc parse(std::string_view s) { return parse_core_(s, {}, nullptr); }
-  static doc parse(std::string_view s, source_policy sp) { return parse_core_(s, parse_opts{sp, comments::reject}, nullptr); }
   static doc parse(std::string_view s, const parse_opts& o) { return parse_core_(s, o, nullptr); }
 
   // 接管一块已经建好的缓冲（所有权转移，零额外拷贝）
@@ -1432,7 +1445,6 @@ class doc {
   }
 
   bool reload(std::string_view s) { return reload(s, parse_opts{}); }
-  bool reload(std::string_view s, source_policy sp) { return reload(s, parse_opts{sp, comments::reject}); }
 
   bool reload(std::string_view s, err& ec) { return reload(s, ec, parse_opts{}); }
 
@@ -2759,64 +2771,42 @@ class value {
   void dump_to(Sink& sink, int indent = -1) const { read_().dump_to(sink, indent); }
 
   // ---- 解析 ----
-  static value parse(std::string_view s, comments c = comments::reject) {
-    value t;
-    if (!parse_impl(s, t, c)) return value();
-    return t;
-  }
+  // 与 doc 同一套形状：第二位置只接受 parse_opts（单个开关用 mjs::comments_on()）。
+  // policy 在这里没有意义 —— value 的树本来就是自己 arena 里的可变副本，没有"源文本"可言
+  // （source() 也不存在），只取 cs；形状一致是为了让读侧/写侧的调用点长得一样。
+  static value parse(std::string_view s) { return parse_with_(s, comments::reject); }
+  static value parse(std::string_view s, const parse_opts& o) { return parse_with_(s, o.cs); }
+  static value parse(std::string_view s, err& ec) { return parse_with_(s, ec, comments::reject); }
+  static value parse(std::string_view s, err& ec, const parse_opts& o) { return parse_with_(s, ec, o.cs); }
   // 解析失败时把出错字节偏移写进 bad_pos（成功时置 0）
-  static value parse(std::string_view s, err& ec, size_t& bad_pos, comments c = comments::reject) {
-    value t;
-    yyjson_read_err re{};
-    if (!parse_impl(s, t, c, &re)) { ec = err::bad_syntax; bad_pos = re.pos; return value(); }
-    ec = err::ok;
-    bad_pos = 0;
-    return t;
+  static value parse(std::string_view s, err& ec, size_t& bad_pos) {
+    return parse_with_(s, ec, bad_pos, comments::reject);
+  }
+  static value parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
+    return parse_with_(s, ec, bad_pos, o.cs);
   }
   // 任意流式输入（std::istream 及其派生、自定义带 read/gcount 的流）：
   // 读满整段再交给同一个解析入口，所以行为与 parse(string_view) 完全一致
   template <class Stream, class = decltype(std::declval<Stream&>().gcount())>
-  static value parse(Stream& is, comments c = comments::reject) {
+  static value parse(Stream& is) {
     std::string buf;
     char chunk[4096];
     while (is.read(chunk, sizeof chunk) || is.gcount() > 0) {
       buf.append(chunk, static_cast<size_t>(is.gcount()));
       if (!is) break;
     }
-    return parse(std::string_view(buf), c);
+    return parse(std::string_view(buf));
   }
 
-  static value parse(std::string_view s, err& ec, comments c = comments::reject) {
-    value t;
-    if (!parse_impl(s, t, c)) { ec = err::bad_syntax; return value(); }
-    ec = err::ok;
-    return t;
-  }
-  // 与 doc 同一套入口：写侧解析也收 parse_opts。policy 在这里没有意义 ——
-  // value 的树本来就是自己 arena 里的可变副本，没有"源文本"可言（source() 也不存在），
-  // 只取 cs；留着同一套形状是为了让"读侧/写侧"的调用点长得一样（这条也被 conformance 钉住）。
-  static value parse(std::string_view s, const parse_opts& o) { return parse(s, o.cs); }
-  static value parse(std::string_view s, err& ec, const parse_opts& o) { return parse(s, ec, o.cs); }
-  static value parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
-    return parse(s, ec, bad_pos, o.cs);
-  }
-  bool reload(std::string_view s, comments c = comments::reject) { return parse_impl(s, *this, c); }
+  bool reload(std::string_view s) { return parse_impl(s, *this, comments::reject); }
   bool reload(std::string_view s, const parse_opts& o) { return parse_impl(s, *this, o.cs); }
-  bool reload(std::string_view s, err& ec, const parse_opts& o) { return reload(s, ec, o.cs); }
+  bool reload(std::string_view s, err& ec) { return reload_with_(s, ec, comments::reject); }
+  bool reload(std::string_view s, err& ec, const parse_opts& o) { return reload_with_(s, ec, o.cs); }
+  bool reload(std::string_view s, err& ec, size_t& bad_pos) {
+    return reload_with_(s, ec, bad_pos, comments::reject);
+  }
   bool reload(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
-    return reload(s, ec, bad_pos, o.cs);
-  }
-  bool reload(std::string_view s, err& ec, comments c = comments::reject) {
-    const bool r = parse_impl(s, *this, c);
-    ec = r ? err::ok : err::bad_syntax;
-    return r;
-  }
-  bool reload(std::string_view s, err& ec, size_t& bad_pos, comments c = comments::reject) {
-    yyjson_read_err re{};
-    const bool r = parse_impl(s, *this, c, &re);
-    ec = r ? err::ok : err::bad_syntax;
-    bad_pos = r ? 0 : re.pos;
-    return r;
+    return reload_with_(s, ec, bad_pos, o.cs);
   }
 
   // ---- 遍历（与 value_ref 共用同一套范围类型）----
@@ -2825,6 +2815,38 @@ class value {
 
  private:
   static bool parse_impl(std::string_view s, value& out, comments c, yyjson_read_err* re = nullptr);
+
+  static value parse_with_(std::string_view s, comments c) {
+    value t;
+    if (!parse_impl(s, t, c)) return value();
+    return t;
+  }
+  static value parse_with_(std::string_view s, err& ec, comments c) {
+    value t;
+    if (!parse_impl(s, t, c)) { ec = err::bad_syntax; return value(); }
+    ec = err::ok;
+    return t;
+  }
+  static value parse_with_(std::string_view s, err& ec, size_t& bad_pos, comments c) {
+    value t;
+    yyjson_read_err re{};
+    if (!parse_impl(s, t, c, &re)) { ec = err::bad_syntax; bad_pos = re.pos; return value(); }
+    ec = err::ok;
+    bad_pos = 0;
+    return t;
+  }
+  bool reload_with_(std::string_view s, err& ec, comments c) {
+    const bool r = parse_impl(s, *this, c);
+    ec = r ? err::ok : err::bad_syntax;
+    return r;
+  }
+  bool reload_with_(std::string_view s, err& ec, size_t& bad_pos, comments c) {
+    yyjson_read_err re{};
+    const bool r = parse_impl(s, *this, c, &re);
+    ec = r ? err::ok : err::bad_syntax;
+    bad_pos = r ? 0 : re.pos;
+    return r;
+  }
 
   yyjson_mut_doc* new_doc_() {
     if (!d_) d_ = yyjson_mut_doc_new(nullptr);

@@ -271,7 +271,7 @@ void check_file(const std::string& path) {
     if (!di || di.dump() != d.dump()) fail(file, "D/insitu", di ? "字节不同" : "解析失败");
     if (di.has_source()) fail(file, "D/insitu", "insitu 不该再有源文本");
 
-    mjs::doc dk = mjs::doc::parse(body, mjs::source_policy::keep);
+    mjs::doc dk = mjs::doc::parse(body, mjs::keep_source());
     if (!dk || !dk.has_source()) fail(file, "D/keep", "keep 却没留下源文本");
     else if (dk.source() != body) fail(file, "D/keep", "source 与原文不同");
 

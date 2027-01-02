@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
           (void)!p.parse(pad).get(e);
         },
         [&] {
-          auto dd = mjs::doc::parse(s, mjs::source_policy::drop);
+          auto dd = mjs::doc::parse(s);
           g_sink += dd ? 1 : 0;
         },
         [&] {
@@ -494,7 +494,7 @@ int main(int argc, char** argv) {
           g_sink += a.i + static_cast<long long>(a.d) + static_cast<long long>(a.s);
         },
         [&] {
-          auto dd = mjs::doc::parse(s, mjs::source_policy::drop);
+          auto dd = mjs::doc::parse(s);
           if (!dd) return;
           acc a;
           scan_v(dd.root(), a);
@@ -548,7 +548,7 @@ int main(int argc, char** argv) {
     double t_rj_n = MJ_HAVE_RAPIDJSON ? sn[5] : 0.0;
 
     // ---------------- 序列化（解析在计时外）----------------
-    const auto d = mjs::doc::parse(s, mjs::source_policy::drop);
+    const auto d = mjs::doc::parse(s);
     const auto value = mjs::value::parse(s);
     padded_string spad(s);
     dom::parser rp;
@@ -690,7 +690,7 @@ int main(int argc, char** argv) {
 #endif
     auto sem = [](const std::string& x, const std::string& ref) -> const char* {
       if (x.empty()) return "-";
-      return mjs::doc::parse(x, mjs::source_policy::drop).dump() == ref ? "yes" : "NO";
+      return mjs::doc::parse(x).dump() == ref ? "yes" : "NO";
     };
 
     printf("\n== %s  %.2f MB ==\n", argv[ai], mb);

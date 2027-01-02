@@ -128,6 +128,7 @@ v["items"].push_back(1);                          //    value_ref 是那个游�
 | 动词 | 含义 | 分配 |
 | --- | --- | --- |
 | `parse` / `parse_insitu` / `reload` / `reload_insitu` / `adopt` | 构建文档 | 会，一次（输入拷贝是可选项） |
+| `keep_source` / `comments_on` | 只打开一个解析开关，结果是一个 `parse_opts` | 不会 |
 | `operator[]`、`find_path`、`items`、`elements` | 导航 | 不 |
 | `is_*` | 问类型 | 不 |
 | `as<T>` / `sv` | 读标量 | `sv` 不，`as<std::string>` 会 |
@@ -150,7 +151,7 @@ v["items"].push_back(1);                          //    value_ref 是那个游�
 - **`adopt` / `parse_insitu` / `reload_insitu` 在 `doc` 上，不在 `value` 上。** 这三条的存在意义是替只读文档省掉一次输入拷贝。`value` 无论如何都要拷进可变 arena，所以 `parse_insitu` 省不下可测量的时间——656 B 订单 body 上是 340–357 ns，而普通 `parse` 是 324 ns——这个重载只是净增长，没有回报。
 - **只有 `-1`、`2`、`4` 是内核布局。** 内核写紧凑与两空格；其余任何非负缩进都走本库自己的写器，`## 它在哪里不是最快的` 一节说清了原因。
 
-其中有一处 *不是* 刻意的对称：第二个位置参数在 `doc` 上是 `source_policy`、在 `value` 上是 `comments`，于是同一个两参数调用在一个句柄上编得过、在另一个上编不过。要修就得删掉四个便捷重载，那是 3.0.0 的事；`docs/PLAN-3.0.0-surface.md` 就是那份施工图。
+第二个位置参数在每个句柄、每个重载上都是 `parse_opts`：只打开一个开关时写 `mjs::keep_source()` 与 `mjs::comments_on()`，而 3.0.0 删掉了原先让这个位置在 `doc` 上是 `source_policy`、在 `value` 上是 `comments` 的那四个便捷重载（`docs/PLAN-3.0.0-surface.md`）。
 
 ## 四条写路径
 
@@ -680,7 +681,7 @@ d.dump_to(out);                                       // one kernel write, no al
 
 - 版本只存在一处：头里的 `MINIJSON_VERSION_MAJOR/MINOR/PATCH`，`CMakeLists.txt` 反向读取它，所以头文件与 CMake 包不可能对不上。
 - **C++17 及以上**是这个头文件需要、也是它宣称的标准：每次提交都在 `-std=c++17` 下编译头文件、探针、矩阵和完整 conformance（第 16 道门禁），CI 还会用 `-std=c++17` 在 GCC 与 Clang 上重跑一遍 conformance。基准与 sanitizer 脚本传 `-std=c++20` 只是因为它们的 harness 用了它。本机用 GCC 11.4 测过，CI 里用 GCC / Clang / MSVC 测过，`-Wall -Wextra -Wpedantic` 干净，且可用 `-fno-exceptions -fno-rtti` 构建。
-- **2.0.0 是当前生产版，公开 API 从这一版起冻结。** 名字、四种受体、动词表、错误枚举在 2.x 内都不变；新增走次版本号，删名或改语义只在 3.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。2.0.0 自身只带一条语义变更——四种句柄上的 `kind::invalid` 与 `kind::null` 之分，外加 `value(nullptr)` 变成真的 null 节点——它的依据、受影响断言与回滚方案都在 [`docs/PLAN-2.0.0-null.md`](docs/PLAN-2.0.0-null.md)。1.x 已被取代：它把未物化的 `value` 报成 `null`，那正是 2.0.0 补掉的裂缝。1.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
+- **3.0.0 是当前生产版，公开 API 从这一版起冻结。** 名字、四种受体、动词表、错误枚举在 3.x 内都不变；新增走次版本号，删名或改语义只在 4.0.0 发。每一次变更都记在 [`CHANGELOG.md`](CHANGELOG.md)。3.0.0 只带一件接口变更——`parse` / `reload` 的第二个位置参数只接受 `parse_opts`，只打开一个开关时写 `mjs::keep_source()` / `mjs::comments_on()`，四个按枚举写的便捷重载删除——它的依据、受影响的调用点与回滚方案都在 [`docs/PLAN-3.0.0-surface.md`](docs/PLAN-3.0.0-surface.md)。在此之前 2.0.0 带的是语义变更：四种句柄上的 `kind::invalid` 与 `kind::null` 之分，外加 `value(nullptr)` 变成真的 null 节点（`docs/PLAN-2.0.0-null.md`）。1.x 已被取代：它把未物化的 `value` 报成 `null`，那正是 2.0.0 补掉的裂缝。1.0.0 之前是换了两次内核的开发期版本，没有作为兼容层保留 —— 与那些版本的源码兼容是有意不承诺的。
 - **支持范围：** GCC 9+、Clang 10+、MSVC 19.20+，x86-64 / ARM64 / macOS / Windows；头文件只需要 C++17，别的都不要。门禁是九个 CI job（GCC、Clang、ARM64、`-m32`、Windows-MSVC、macOS、ASan+UBSan、libFuzzer、性能门禁），最近一轮九个全绿，含 macOS —— 之前有一轮 macOS job 是 GitHub 的 runner 排队把它取消掉的（0 步执行，不是编译或测试失败），所以看到 macOS 红先确认是不是"再跑一次"的问题。问题按门禁回答：能让你把某道门禁跑出 `FAIL` 的反例就是 bug，会在补丁版修掉。
 
 ## 许可

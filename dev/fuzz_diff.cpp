@@ -99,7 +99,7 @@ void gen_value(std::string& o, Rng& r, int depth, int maxd) {
 
 // 三方一致：doc 的 dump、裸内核写器、value 的 dump 必须字节相同
 bool same_bytes_doc_vs_kernel(const std::string& src, std::string& why) {
-  mjs::doc d = mjs::doc::parse(src, mjs::source_policy::drop);
+  mjs::doc d = mjs::doc::parse(src);
   if (!d.valid()) { why = "doc 解析失败"; return false; }
   // yyjson_read 不要求消费全部输入（"-9223F..." 会以前缀 -9223 成功返回），
   // 所以这里必须核对 read_len，否则"合法性"口径比我们松。
@@ -146,7 +146,7 @@ bool value_roundtrip(const std::string& src, std::string& why) {
     return false;
   }
   // 与 doc 侧同字节
-  mjs::doc d = mjs::doc::parse(src, mjs::source_policy::drop);
+  mjs::doc d = mjs::doc::parse(src);
   if (d.valid() && d.dump(-1) != compact) {
     why = "value 与 doc 的 dump 不同";
     return false;

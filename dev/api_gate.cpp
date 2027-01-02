@@ -115,9 +115,9 @@ static_assert(mjs::parse_opts{}.policy == mjs::source_policy::drop &&
               mjs::parse_opts{}.cs == mjs::comments::reject,
               "parse_opts 的默认值必须是 drop + reject（默认档 = 推荐用法）");
 // 注释是能力不是风格：读侧写侧都要能开（1.0.0 之前 doc 开不了，是缺口）。
-// 但每个类型只收它真的会用的开关：
-//   doc  —— 两开关都要（policy 决定 source() 能不能回放、cs 决定放不放注释），收结构体
-//   value —— 只有 cs 有意义（树本来就在自己的 arena 里，没有源文本），只收 comments
+// 3.0.0 起两边的第二位置都只收 parse_opts：doc 的两个开关都有意义（policy 决定
+// source() 能不能回放、cs 决定放不放注释），value 只取 cs（树在自己的 arena 里，
+// 没有源文本）。只打开一个开关用 mjs::keep_source() / mjs::comments_on()。
 static_assert(has_opts_parse<mjs::doc>::value, "doc::parse 要收 parse_opts（含 comments）");
 static_assert(has_opts_parse<mjs::value>::value,
               "value::parse 要收 parse_opts（只取 cs，policy 被忽略是写在文档里的契约）");
@@ -137,6 +137,13 @@ MJS_HAS2(has_parse_badpos_sp, T::parse(std::declval<std::string_view>(), std::de
                                       std::declval<size_t&>(), std::declval<mjs::source_policy>()));
 MJS_HAS2(has_parse_opts4, T::parse(std::declval<std::string_view>(), std::declval<mjs::err&>(),
                                   std::declval<size_t&>(), std::declval<const mjs::parse_opts&>()));
+// 3.0.0：第二位置按枚举写的便捷重载全部删除，一个位置只有 parse_opts 一个类型。
+MJS_HAS2(has_parse_sp1, T::parse(std::declval<std::string_view>(), std::declval<mjs::source_policy>()));
+MJS_HAS2(has_reload_sp1, std::declval<T&>().reload(std::declval<std::string_view>(),
+                                                  std::declval<mjs::source_policy>()));
+MJS_HAS2(has_parse_cs1, T::parse(std::declval<std::string_view>(), std::declval<mjs::comments>()));
+MJS_HAS2(has_reload_cs1, std::declval<T&>().reload(std::declval<std::string_view>(),
+                                                   std::declval<mjs::comments>()));
 MJS_HAS2(has_i64, std::declval<const T&>().i64(std::declval<int64_t>()));
 MJS_HAS2(has_u64, std::declval<const T&>().u64(std::declval<uint64_t>()));
 MJS_HAS2(has_dbl, std::declval<const T&>().dbl(std::declval<double>()));
@@ -145,6 +152,21 @@ MJS_HAS2(has_bl, std::declval<const T&>().bl(std::declval<bool>()));
 // 诊断形态只收结构体：带 err / bad_pos 的入口不再各复制一份 source_policy 简写，
 // 否则"诊断 × 开关"就是 2×2 个名字（这曾经是 8 个重载的来源）。
 static_assert(!has_parse_err_sp<mjs::doc>::value, "doc::parse(s, ec, sp) 不该存在：诊断形态收 parse_opts");
+static_assert(!has_parse_sp1<mjs::doc>::value && !has_reload_sp1<mjs::doc>::value,
+              "doc 的第二位置不该再收 source_policy：写 mjs::keep_source()");
+static_assert(!has_parse_cs1<mjs::doc>::value && !has_parse_cs1<mjs::value>::value,
+              "第二位置不该再收 comments：写 mjs::comments_on()");
+static_assert(!has_reload_cs1<mjs::doc>::value && !has_reload_cs1<mjs::value>::value,
+              "同上：reload 的第二位置也只收 parse_opts");
+// 两个工厂必须正好等价于"只翻一个开关"，否则删掉便捷重载就是净损失。
+static_assert(std::is_same_v<decltype(mjs::keep_source()), mjs::parse_opts> &&
+              mjs::keep_source().policy == mjs::source_policy::keep &&
+              mjs::keep_source().cs == mjs::comments::reject,
+              "keep_source() == {keep, reject}");
+static_assert(std::is_same_v<decltype(mjs::comments_on()), mjs::parse_opts> &&
+              mjs::comments_on().cs == mjs::comments::allow &&
+              mjs::comments_on().policy == mjs::source_policy::drop,
+              "comments_on() == {drop, allow}");
 static_assert(!has_reload_err_sp<mjs::doc>::value, "doc::reload(s, ec, sp) 不该存在：诊断形态收 parse_opts");
 static_assert(!has_parse_badpos_sp<mjs::doc>::value, "doc::parse(s, ec, bp, sp) 不该存在：诊断形态收 parse_opts");
 static_assert(has_parse_opts4<mjs::doc>::value, "doc::parse(s, ec, bp, opts) 必须有：唯一带偏移的入口");
@@ -477,7 +499,7 @@ int main() {
 
   // ---- 12. 解析入口在 doc 与 value 上完全对称 -------------------------
   //   造新值：parse(s) / parse(s, ec)；覆盖自身：reload(s) / reload(s, ec)
-  const mjs::value withc = mjs::value::parse(R"({"a":1, /*c*/ "b":2})", mjs::comments::allow);
+  const mjs::value withc = mjs::value::parse(R"({"a":1, /*c*/ "b":2})", mjs::comments_on());
   ck(withc.is_object() && withc.size() == 2, "comments::allow");
   ck(!mjs::value::parse(R"({"a":1} // x)").is_object(), "默认拒绝注释");
   ec = mjs::err::ok;
@@ -531,9 +553,9 @@ int main() {
     auto dflt = mjs::doc::parse(body);
     ck(!dflt.has_source() && dflt.source().empty(), "doc::parse 默认 = drop（不回放原文）");
     ck(dflt.dump() == body, "默认 drop 仍然能原样写回");
-    auto kept = mjs::doc::parse(body, mjs::source_policy::keep);
+    auto kept = mjs::doc::parse(body, mjs::keep_source());
     ck(kept.has_source() && kept.source() == body, "keep 才回放原文");
-    ck(!mjs::doc::parse(body, mjs::source_policy::drop).has_source(), "显式 drop 不回放原文");
+    ck(!mjs::doc::parse(body).has_source(), "显式 drop 不回放原文");
 
     // 只读算法必须对 view 和 value_ref 都能实例化，并给出同一个答案：
     // 这样"同一段只读代码吃两种句柄"是被断言保证的，而不是靠巧合。
@@ -563,7 +585,7 @@ int main() {
   }
 
   // ---- 15. 版本号 -----------------------------------------------------
-  ck(std::strcmp(MINIJSON_VERSION_STRING, "2.0.0") == 0, "版本 2.0.0");
+  ck(std::strcmp(MINIJSON_VERSION_STRING, "3.0.0") == 0, "版本 3.0.0");
 
   if (g_bad == 0) {
     std::printf("api_gate 全部通过\n");

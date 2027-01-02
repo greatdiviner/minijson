@@ -5,8 +5,40 @@ All notable changes to this project are documented here. The format follows
 adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 中文导读：条目本身用英文写（与代码、提交信息、README 英文版同一套术语），
-版本策略见 README 的 "Stability and support"。**2.0.0 是当前生产版**：
-公开 API 从这一版起冻结，破坏性变更只能进 3.0.0；1.x 已被 2.0.0 取代。
+版本策略见 README 的 "Stability and support"。**3.0.0 是当前生产版**：
+公开 API 从这一版起冻结，破坏性变更只能进 4.0.0；2.0.0 的语义变更与 1.x 的取代关系见下。
+
+## [3.0.0] — 2027-01-02
+
+One interface change, nothing semantic: the second positional argument of the parse family is
+`parse_opts` on every handle and every overload. Basis, measured blast radius and the rollback
+plan are in `docs/PLAN-3.0.0-surface.md`. All 19 gates pass on the committed tree.
+
+### Removed (3.0.0 — four per-enum convenience overloads)
+
+- **`doc::parse(std::string_view, source_policy)` and `doc::reload(std::string_view, source_policy)`**
+  are gone: that slot used to mean `source_policy` on `doc` and `comments` on `value`, so the same
+  two-argument call compiled on one handle and not on the other.
+- **`value::parse(std::string_view, comments = reject)` and `value::reload(std::string_view, comments)`
+  are gone**, together with the two `err&` variants that took `comments` as a third or fourth
+  argument. The arities they used to provide through default arguments are real overloads now:
+  `parse(s)`, `parse(s, opts)`, `parse(s, ec)`, `parse(s, ec, opts)`, `parse(s, ec, bad_pos)`,
+  `parse(s, ec, bad_pos, opts)` — and the same six for `reload`, plus `parse(Stream&)`.
+
+### Added (3.0.0)
+
+- **`mjs::keep_source()` and `mjs::comments_on()`**, both `constexpr` and both returning
+  `parse_opts`, are the one-switch spellings that replace the deleted overloads:
+  `doc::parse(body, mjs::keep_source())`, `value::parse(body, mjs::comments_on())`.
+- **`api_gate` now locks the slot shut**: four probes assert that no handle accepts
+  `(string_view, source_policy)` or `(string_view, comments)`, and two more assert the factories
+  are exactly `{keep, reject}` and `{drop, allow}`.
+
+### Changed (3.0.0 — bookkeeping)
+
+- Compile-time assertions: **99 → 104**. Runtime assertion sites (680), matrix cells (1 827) and
+  the conformance check count (5 022 872) are unchanged: this release removes names and adds no
+  behaviour.
 
 ## [2.0.0] — 2027-01-02
 

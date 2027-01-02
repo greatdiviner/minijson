@@ -107,7 +107,7 @@ int main() {
       "esc": "a\"b\\c\n\t\u00e9\ud83d\ude00",
       "f": -1.25e-3, "acc": true
     })";
-    ck(p.reload(txt, mjs::comments::allow), "reload with comments");
+    ck(p.reload(txt, mjs::comments_on()), "reload with comments");
     ck(p["big"].as<uint64_t>() == 18446744073709551615ull, "uint64 exact");
     ck(p["neg"].as<int64_t>() == -9223372036854775807ll, "int64 exact");
     ck(p["esc"].as<std::string>() == "a\"b\\c\n\t\xc3\xa9\xf0\x9f\x98\x80", "escape + surrogate");
