@@ -51,6 +51,16 @@ One addition, nothing else: `mjs::index(arr)`. All 19 gates pass on the committe
   points into a thread-local buffer, so it must not be held across a coroutine suspension
   point**, plus the concurrency contract (shared `doc` reads TSan-clean, one writer per `value`)
   and the include cost (≈1.2 s more per translation unit than the bare kernel).
+- **`docs/REST-SURFACE.md`: the call-surface contract for a service**, written for the
+  HTTP layer it will actually be embedded in. It is a review document, not new API: the
+  verdict rule (a verb that REST never calls is not dead weight — it costs zero code, and
+  the cost that matters is *misuse*), the 8-line facade that is the only JSON entry point,
+  six conditional verbs with the precondition each needs, nine verbs to keep out of the
+  request/response path with the measured price of each (dump +9%, keep +7%, insitu +6%,
+  `value::parse` about twice the read), the concurrency contract, the seven-item MR
+  checklist, and the two verbs that are genuinely 4.0.0 deletion candidates
+  (`doc::reload_insitu`, `value::parse(Stream&)`). Both READMEs link to it from the REST
+  section.
 - **Capability boundary written down**: no RFC 6901 JSON Pointer (`find_path` is this
   library's own `a.b[2].c`), no RFC 6902 JSON Patch (`merge_patch` is the RFC 7396 subset),
   no incremental encoder, and no unicode-escaping policy beyond the kernel default.

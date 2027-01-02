@@ -314,7 +314,7 @@ conn.write(conn.out);                                            // 一次 uv_wr
 4. **一个请求一个 `doc`，一个 `value` 只许一个写者。** 共享 `doc` 上的并发 `dump`、每线程各自一个 `view`，都是 TSan 干净的（门禁第 11 步，`dev/tsan.cpp`）；并发写同一个 `value` 不在契约内，失败形态是文档被写坏而不是抛异常。每线程一个 libuv loop 本来就只有这一个写者，守这条不花成本。
 5. **把 JSON 收在一个编译单元里。** 这个头比裸内核**每编译单元多花约 1.2 s**（1.4–1.6 s 对 0.26 s，`-fsyntax-only`，C++23），所以要 include 在 HTTP 层，而不是每个碰巧碰一下字节的文件里。
 
-REST 层还得自己补的几样：**RFC 6901 JSON Pointer**——`find_path` 说的是本库自己的 `a.b[2].c`，不是 `/a/b/2`；**RFC 6902 JSON Patch**——这里只有 RFC 7396 的 merge 语义；**增量编码**——每个 `dump*` 都一次写出整份文档，长列表要么分页，要么按元素自己驱动内核写器；以及内核默认之外的转义策略，unicode 转义没有暴露。
+REST 层还得自己补的几样：**RFC 6901 JSON Pointer**——`find_path` 说的是本库自己的 `a.b[2].c`，不是 `/a/b/2`；**RFC 6902 JSON Patch**——这里只有 RFC 7396 的 merge 语义；**增量编码**——每个 `dump*` 都一次写出整份文档，长列表要么分页，要么按元素自己驱动内核写器；以及内核默认之外的转义策略，unicode 转义没有暴露。服务里完整的调用面契约——该用哪些、哪些不要出现在请求路径上、每一条的代价从哪来——见 [`docs/REST-SURFACE.md`](docs/REST-SURFACE.md)。
 
 ### 1 000 元素数组上的随机下标（ns/次）
 
