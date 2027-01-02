@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**One header. Zero interface tax. 6.2×–27.1× the parsing speed and 2.0×–24.0× the writing speed of the ergonomic C++ baseline — at 0.99×–1.00× of the C kernel it wraps, measured in a direct A/B.**
+**One header. Zero interface tax. 6.2×–27.1× the parsing speed and 2.0×–24.0× the writing speed of the ergonomic C++ baseline (2.2×–26.9× with the buffer-reusing writers) — at 0.99×–1.00× of the C kernel it wraps, measured in a direct A/B.**
 
 `minijson` is one C++17 header over a hand-tuned C JSON kernel that ships in the tree. It keeps the vocabulary C++ programmers already type — `is_*`, `as<T>`, `contains`, `find_path`, `operator[]`, `dump` — and answers every read with a cursor instead of an object, so navigation allocates nothing.
 
@@ -10,12 +10,68 @@ Both directions come from one API: read with `doc`/`view`, build with `value`, w
 
 Nothing in this document is a claim you have to take on faith. The benchmarks, the 18 scenario comparisons, the 1 734-cell method matrix and the differential fuzzer are all in the repository, all run on every commit, and all re-runnable with one command each.
 
+## Contents
+
+- **Getting started** — [Start here](#start-here-the-five-lines-you-will-actually-write) · [Install](#install) · [Stability and support](#stability-and-support)
+- **What it is** — [At a glance](#at-a-glance) · [Why this library](#why-this-library) · [What this library is](#what-this-library-is) · [Why this design](#why-this-design)
+- **Using it** — [Naming](#naming-the-verb-tells-you-the-cost) · [The four write paths](#the-four-write-paths) · [Writing costs](#writing-every-verb-and-what-it-costs) · [Building a mutable document](#building-a-mutable-document) · [One verb, three receivers](#one-verb-three-receivers) · [Semantics worth knowing](#semantics-worth-knowing)
+- **Numbers** — [Performance](#performance-six-libraries-one-process) · [Where it is not the fastest](#where-this-library-is-not-the-fastest) · [Ease of use](#ease-of-use-the-same-six-tasks-both-libraries-line-by-line)
+- **Evidence** — [Every call ends in the kernel](#every-call-ends-in-the-kernel) · [Production readiness](#production-readiness) · [What it deliberately does not do](#what-it-deliberately-does-not-do)
+
+Three ways in, depending on why you opened this page:
+
+| If you are | Read in this order |
+| --- | --- |
+| evaluating it for a service | [Start here](#start-here-the-five-lines-you-will-actually-write) → [Performance](#performance-six-libraries-one-process) → [Ease of use](#ease-of-use-the-same-six-tasks-both-libraries-line-by-line) → [Production readiness](#production-readiness) |
+| adopting it | [Install](#install) → [Semantics worth knowing](#semantics-worth-knowing) → [Stability and support](#stability-and-support) |
+| checking the claims | [Every call ends in the kernel](#every-call-ends-in-the-kernel) → [Production readiness](#production-readiness) → the gates it cites |
+
+## Start here: the five lines you will actually write
+
+Those five lines are the whole library; everything after this section is those lines plus options.
+
+```cpp
+#include "minijson.h"
+
+std::string body = R"({"order":{"id":7},"name":"ada","items":[]})";   // your bytes, already owned
+auto d = mjs::doc::parse(body);                  // 1. parse: your input is not copied
+int64_t id = d["order"]["id"].as<int64_t>(0);    // 2. read: a 16-byte cursor, no allocation
+std::string_view name = d["name"].sv();           //    borrow the bytes instead of copying them
+std::string out;                                 // 3. write: kernel bytes into your own buffer
+d.dump_to(out);                                  //    (use dump() when you want a fresh string)
+mjs::value v;                                    // 4. edit: own a mutable document (8 bytes)
+v["items"].push_back(1);                          //    value_ref is the cursor (16 bytes)
+```
+
+The two tables below answer the two questions that come up first, and §Semantics worth knowing collects the rest.
+
+### Which parse overload
+
+All of them report failure through `valid()` or an `err&`, and none of them throws:
+
+| Your input | Write | Why |
+| --- | --- | --- |
+| text you hold once and never replay | `doc::parse(body)` | the default: no copy of the input, and the fastest parse row in the per-request table |
+| a `std::string` you own **and** you need `source()` back | `doc::adopt(std::move(body))` | one O(1) move instead of the full copy `keep` pays |
+| something you cannot hand over (a `const char*`, a mapped region) but you still need `source()` | `doc::parse(body, mjs::source_policy::keep)` | exactly one copy, no more |
+| a very large string, memory-bound, bytes disposable | `doc::parse_insitu(std::move(body))` | string values stay in your buffer instead of a second pool — but **the buffer is rewritten** (so `source()` is gone), and it is *not* faster: see the per-request table |
+| you want to edit, or parse straight into a mutable tree | `value::parse(body)` | builds the mutable document directly, at about twice the read path |
+| the byte offset of a failure matters | add `ec, bad_pos`: `doc::parse(body, ec, bad_pos)` | the same path with one more out-parameter |
+
+### Which handle for what
+
+| You want | Hold | Size |
+| --- | --- | --- |
+| read, zero copy | `doc` as the owner, `view` as the cursor | 56 B / 16 B |
+| edit | `value` as the owner, `value_ref` as the cursor | 8 B / 16 B |
+| cross over | `to_value()` on a `doc` / `view`, and `root()` back | one bulk copy, once |
+
 ## At a glance
 
 | | |
 |---|---|
 | Parse | **0.99×–1.00×** of the bundled C kernel in a direct A/B, i.e. no interface tax (0.89×–1.01× inside the six-way loop, whose kernel column only resolves ±20%); **6.2×–27.1×** faster than the ergonomic C++ baseline; **0.78×–1.19×** of the SIMD parser — behind it on the one shape its two-stage scan is built for (`tw_indent`), level on two, ahead on two; **1.13×–5.04×** faster than RapidJSON's DOM parser (2.88×–4.05× once both DOMs are walked) |
-| Serialize | **2.0×–24.0×** faster than the ergonomic C++ baseline, **1.7×–10.3×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.93×–0.98×** of the kernel, while `dump()` pays one zero-fill (REST +9%); **2.25×–7.76×** faster than RapidJSON's writer compact, **1.97×–5.19×** at indent 2 |
+| Serialize | **2.0×–24.0×** faster than the ergonomic C++ baseline through `dump()`, and **2.2×–26.9×** through the buffer-reusing `dump_view`/`dump_to`, **1.7×–10.3×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.93×–0.98×** of the kernel, while `dump()` pays one zero-fill (REST +9%); **2.25×–7.76×** faster than RapidJSON's writer compact, **1.97×–5.19×** at indent 2 |
 | Read path | zero copy by construction: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
 | Default mode | `parse(s)` already copies nothing (`drop`) and is the fastest path; `keep` buys `source()` back for one copy (+7% on REST); `has_source()` reports which one you have |
 | Write path | `create → mutate → dump` on a kernel-owned mutable document; a scalar write is in place (no node per assignment), `push_back`/`emplace_back`/`add` land in one kernel call, and the full edit vocabulary (`insert`, `erase`, `clear`, `merge_patch`, `update`) plus one-line `MJS_FIELDS` struct mapping |
@@ -83,6 +139,8 @@ One rule, applied everywhere:
 | `size`, `empty`, `contains`, `valid`, `has_source` | ask a question | no |
 
 No aliases are kept for compatibility. There is exactly one name per operation, and it is the name that describes what it costs.
+
+One name needs a gloss: **`insitu` is the kernel's word for *in situ* (in its original place)** — the kernel decodes escapes directly over the bytes you handed it and therefore rewrites them. That is not what `adopt` does (it only takes ownership, the bytes stay untouched), and it is not C++'s `in_place` (which constructs an object inside storage you provide).
 
 ## The four write paths
 
@@ -483,11 +541,18 @@ Four rules keep it one-to-one rather than merely parallel:
 
 ## Semantics worth knowing
 
+### Handles, source text, and lifetime
+
 - **`source()` returns the text you handed in** (after BOM stripping) only when you asked for `keep`. `parse` defaults to `drop`, so `source()` is empty and `has_source()` is false — that is the copy you did not make. Query `has_source()` instead of remembering which overload you called.
 - **`parse_insitu` takes your buffer.** The in-situ parser needs `YYJSON_PADDING_SIZE` (8) writable bytes past the end. If your buffer has them (`reserve(size + 8)`), the kernel decodes in place: string values point into your bytes, escapes are decoded over them, and `source()` stays empty. If it does not, the library does **not** reallocate your buffer just to make padding room — the kernel keeps its own copy instead, so the call still skips the layer's copy and `source()` remains available. Either way it never parses twice: with room it copies no input at all, without room it copies once, exactly as `keep` does.
 - **`valid()` and `type()` answer two different questions, and 2.0.0 made them agree on every handle.** `valid()` asks *is there anything here* — a parsed document, a node, a key that exists; `type()` says *what it is*, and `kind::invalid` now means exactly "nothing here", never "a null". So `parse("not json")` is `invalid`, `parse("null")` is `null`, `value v;` is `invalid` (nothing has been materialised yet) and `value(nullptr)` is a real `null` node that dumps `null` and compares equal to `nullptr`. Reading any of them never fails: you get the default you passed. Writing never changes either: `dump()` on "nothing" still emits `null`, and the moment a value is written into a container, "nothing" is coerced into a `null` node. Before 2.0.0 an un-materialised `value` reported `null`, which made "missing key" and "the value is null" the same answer on a `value_ref` while `view` already told them apart — that one crack is what 2.0.0 closed.
 - **`reload()` replaces the whole document; every `view` and `value_ref` obtained before it is dangling.** Handles are borrows, not owners: re-acquire after `reload`, and do not hold one across it. This is the same rule as a `vector` iterator across `clear()`.
 - **One options struct, not two switches in position.** `parse_opts{policy, cs}` is the same shape on `doc::parse` and `value::parse`; `value` ignores `policy` because its tree is already a private copy with no source text to keep. `doc::reload_insitu` mirrors `parse_insitu` for the re-parse loop.
+- **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not dump a view after its doc is gone.
+- **One back door, and it lives in `detail`.** `mjs::detail::raw(v)` hands out the kernel node pointer for hand-written hot scans. No kernel type appears on the public surface, so a kernel change only touches `detail` — that is why `raw()` is not a member of `view` or `value_ref`.
+
+### Numbers, strings, and output bytes
+
 - **Duplicate keys:** the last one wins on lookup, all of them appear in `items()`. This matches every library in the comparison table.
 - **Number typing:** the kernel stores every non-negative integer as unsigned, but this layer reports `kind::integer` whenever the value fits `int64_t` and `kind::uinteger` only past that — so `3` and `-3` are both `integer`, and `is_int()` is true for both. `as<int64_t>()` and `as<uint64_t>()` read either storage. (nlohmann calls every non-negative number unsigned, so `is_number_unsigned()` differs between the two libraries; `is_int()` and `as<T>()` agree.)
 - **`as<T>` never wraps.** If the stored value cannot be represented in `T` — `2^64-1` read as `int64_t`, `-5` read as `uint64_t`, `3e9` read as `int32_t`, `1e300` read as anything integral — you get the default you passed, not a truncated or two's-complement value. nlohmann casts and wraps in exactly these cells; that difference is deliberate: an id of `18446744073709551615` silently becoming `-1` is the shape of most JSON-related production incidents. Out-of-range doubles also stopped being undefined behaviour here (UBSan used to flag it).
@@ -495,12 +560,12 @@ Four rules keep it one-to-one rather than merely parallel:
 - **String escaping on dump:** control characters are emitted as `\u001F` (uppercase hex), `0x7F` is not escaped, and the output is byte-identical to the kernel's writer — verified per corpus in every benchmark run.
 - **Number formatting on dump:** integers and reals go through the kernel's formatter, so the same number produces the same bytes through `doc`, `view` and `value` — including `1e308`, `5e-324` and `-0.0`. Cross-checked per corpus and by the differential fuzz gate.
 - **`dump_view()` lifetime:** the returned `std::string_view` points into a per-thread buffer and is invalidated by the next dump on that thread. Copy it, or use `dump_to`, if you need it longer.
+
+### Concurrency and limits
+
 - **Thread safety:** reading from one `doc` on many threads is safe (TSan gate). Mutating a `value` is not, and the failure mode is not graceful: concurrent writes race inside the kernel arena and on the node chain, so you get a corrupted document or a crash, not an exception. Share a `value` across threads by reading only, or give each thread its own copy. Each thread gets its own `dump_view` buffer.
 - **Depth:** the kernel reads with an explicit stack, so parsing into a `doc` is not bounded by the call stack — 200 000 levels parse fine, and `value::parse` (kernel read plus one bulk copy) handles the same depth. `to_value()` is the one recursive path (20 000 levels fit an 8 MB stack).
 - **No size cap on documents.** A 2 MB single string and a 100 000-element array are both covered by the gates.
-- **Lifetime:** a `view` borrows from its `doc`. Keep the `doc` alive, and do not dump a view after its doc is gone.
-- **One back door, and it lives in `detail`.** `mjs::detail::raw(v)` hands out the kernel node pointer for hand-written hot scans. No kernel type appears on the public surface, so a kernel change only touches `detail` — that is why `raw()` is not a member of `view` or `value_ref`.
-
 ## Production readiness
 
 This library does not claim to be bug-free — no library can, and a README that says so is telling you something about its author, not its code. It claims something narrower and checkable: **every counter-example search that can be built is wired into the repository, runs on every commit, and currently finds nothing.** Each row below is falsifiable in one command, by you, in a few minutes; the last section says how to attack it.

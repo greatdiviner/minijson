@@ -24,6 +24,23 @@ int main() {
   auto d3b = mjs::doc::parse(s, ec, mjs::parse_opts{mjs::source_policy::drop});
   auto d4 = mjs::doc::parse_insitu(std::move(body));
   auto d5 = mjs::doc::adopt(std::string(s));
+  // README「从这里开始」与「该用哪个 parse 重载」里打印的每一行，都在这里真编一次
+  {
+    std::string b2 = s, o2;
+    auto a1 = mjs::doc::parse(b2);
+    int64_t i1 = a1["order"]["id"].as<int64_t>(0);
+    std::string_view n1 = a1["name"].sv();
+    a1.dump_to(o2);
+    mjs::doc a2 = mjs::doc::adopt(std::move(b2));
+    mjs::doc a3 = mjs::doc::parse(s, mjs::source_policy::keep);
+    mjs::err e1{};
+    size_t bad1 = 0;
+    mjs::doc a4 = mjs::doc::parse(s, e1, bad1);
+    mjs::value v1;
+    v1["items"].push_back(1);
+    mjs::value v2 = mjs::value::parse(s);
+    (void)i1; (void)n1; (void)a2; (void)a3; (void)a4; (void)v2;
+  }
   (void)d2; (void)d3; (void)d3b; (void)d4; (void)d5;
 
   // ---- 读 ----
