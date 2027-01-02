@@ -332,7 +332,6 @@ Four pieces of logic are local, and none of them sits on the byte path:
 
 So each hot path has exactly one layer-shaped difference: `doc::parse` is `yyjson_read_opts` plus a BOM skip and a destructor, and serialisation asks `yyjson_val_write_buf` to write into your buffer while the layer only computes the capacity hint. Where a cell is not 1.00×, that is the kernel's own variance or, for `dump()`, one `resize()` zero-fill — not a second pass over the tree.
 
-
 ## Building a mutable document
 
 If you need to modify JSON rather than read it, `mjs::value` owns a mutable document and `value_ref` is the cursor you write through. It costs what an arena-backed document costs:
@@ -346,7 +345,6 @@ If you need to modify JSON rather than read it, `mjs::value` owns a mutable docu
 | esc | 3.1779 | 2.3121 | 3.1666 |
 
 Rule of thumb: **read with `doc`/`view`, build with `value`, convert with `to_value()` only at the boundary.** A `view` or `value_ref` is 16 bytes and free to copy; a `value` owns a whole document and copies when you copy it.
-
 
 ```cpp
 mjs::value v;                                    // owns one mutable document (8 bytes)
@@ -614,26 +612,6 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 | 17 | method × handle × state matrix | a public method that only works on its easy input: **1 827** cells — 8 JSON kinds × 4 handles, plus the 9th state (`invalid`) where every read must return its default and `type()` must not say `null` | step 17 |
 | 18 | `write_api` | a write verb that compiles but misbehaves: in-place assignment moving the node, `merge_patch` off the RFC 7396 table, `MJS_FIELDS` not round-tripping, `dump_view` disagreeing across the four types, a stream parse losing the error position, iteration by reference not editing, a path syntax misread | step 18 |
 | 19 | `realworld` | a real protocol shape breaking anywhere in the chain: 14 payloads, 7 519 nodes, 1 778 sampled paths, three writers byte-identical to the kernel, node by node against nlohmann — point it at captured traffic with `MJS_CORPUS_DIR=…` | step 19 |
-
-01. The header compiles standalone (no other include needed).
-02. `-Wall -Wextra -Wpedantic` produce zero warnings.
-03. `-fno-exceptions -fno-rtti` compiles.
-04. `view_gate` — the read-only layer against the kernel, byte for byte.
-05. `value_gate` — the owning layer against the kernel, byte for byte.
-06. Exactly one public header exists.
-07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
-08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, `value` must expose `valid()` while `doc` must not expose `ok()`, `i64/u64/dbl/bl` must not be public on any of the four receivers, a const subscript must return `const value_ref`, `to_value() &&` must return `value`, and the `(s, ec, sp)` parse/reload forms must stay gone.
-09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of those assertion sites: 5 022 872 checks, 10 corpora + 125 fuzz inputs, zero failures.
-11. The concurrency contract under ThreadSanitizer.
-12. AddressSanitizer over the whole conformance run.
-13. Every API call printed in this README, and both sides of S1–S6, actually compile.
-14. Differential fuzz: three writers must emit identical bytes, and byte mutations must be accepted or rejected by both implementations alike.
-15. Coverage-guided fuzz (libFuzzer; skipped locally without clang, always run in CI for 120 s).
-16. The header and the whole public surface compile under `-std=c++17`, the standard this library advertises.
-17. The method × handle × kind matrix: 1 827 cells, every one executed with its result asserted — 8 JSON kinds × 4 handles, plus the 9th state (`invalid`) on the three handles that can express it, where every read must return its default and `type()` must not say `null`.
-18. `write_api` — every write verb; in-place assignment must keep the node's address; `merge_patch` against the whole RFC 7396 table; `MJS_FIELDS` both ways; `dump_view` agreement across all four types; stream parsing with error position; iteration by reference; the four path syntaxes.
-19. `realworld` — 14 payloads in real protocol shape, each through the whole chain: parse, three writers byte-identical to the kernel, mutable round trip, three input forms, the `dump_to` contract, node-by-node against nlohmann, 1 778 sampled paths, depth agreement. Point it at captured traffic with `MJS_CORPUS_DIR=…`.
 
 The matrix is not decoration. Writing it found five things this document would otherwise have stated incorrectly or not at all:
 
