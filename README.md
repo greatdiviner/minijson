@@ -469,7 +469,7 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 | `to_value` | yes | yes | yes | yes |
 | mutation | — | — | yes | yes |
 
-Where a row is blank the operation does not exist, rather than existing and failing at runtime; this table has no blanks left. One nuance applies to `dump_to(char*, cap)`: while writing, the kernel keeps its container-offset stack at the **end** of your buffer, so the single-write path wants `cap >= output + 8 × nesting + 16`. Sized to the output alone the call still returns the right bytes, but it pays a second pass (≈120 ns against 79 ns on the sample below); `dump_to(std::string&)` has no such rule because the string grows for you.
+The `doc` column is **generated vocabulary**: every read member on `doc` is a `root()` forward, kept deliberately so that `doc` and `view` read the same way, and checked by the gates so the two cannot drift. Where a row is blank the operation does not exist, rather than existing and failing at runtime; this table has no blanks left. One nuance applies to `dump_to(char*, cap)`: while writing, the kernel keeps its container-offset stack at the **end** of your buffer, so the single-write path wants `cap >= output + 8 × nesting + 16`. Sized to the output alone the call still returns the right bytes, but it pays a second pass (≈120 ns against 79 ns on the sample below); `dump_to(std::string&)` has no such rule because the string grows for you.
 
 Four rules keep it one-to-one rather than merely parallel:
 
@@ -532,7 +532,7 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 05. `value_gate` — the owning layer against the kernel, byte for byte.
 06. Exactly one public header exists.
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
-08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
+08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, `value` must expose `valid()` while `doc` must not expose `ok()`, `i64/u64/dbl/bl` must not be public on any of the four receivers, a const subscript must return `const value_ref`, `to_value() &&` must return `value`, and the `(s, ec, sp)` parse/reload forms must stay gone.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
 10. `conformance` — the largest block of those assertion sites: 5 022 870 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.

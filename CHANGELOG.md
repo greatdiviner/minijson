@@ -89,29 +89,23 @@ Not released yet; everything below is on `master` and covered by the 19 gates.
 
 ### Planned for 2.0.0 (breaking, recorded now so it is not forgotten)
 
-### Planned for 2.0.0 (breaking, recorded now so it is not forgotten)
-
 公开面在 1.x 冻结，下面每一条都要改公开面，所以现在只登记、不动代码。
 它们都是"能主动产出错误答案"或"语义漏"，不是风格偏好。
 
-- **`const` receivers must hand out read-only handles.** Today
-  `const value& j = ...; j["a"] = 1;` compiles: the `const` overload of
-  `operator[]` returns a writable `value_ref`. 2.0.0 makes it return a
-  read-only node handle.
-- **Fold `source_policy` into `parse_opts`.** The standalone overload set
-  (`parse(s, sp)`, `reload(s, sp)`, …) exists only for 1.x compatibility; the
-  options struct is the shape that can grow.
-- **Decide the fate of `i64/u64/dbl/bl`.** They are public on `view`, private
-  (`i64_/…`) on `value_ref`, absent on `value`: three idioms for one thing,
-  and `as<int64_t>()` already compiles to the same tag switch. 2.0.0 either
-  makes them uniform on all four or demotes all of them into `detail`.
-- **`value::to_value()` should have an rvalue overload.** It returns
-  `const value&` today, while the `view`/`doc` versions return by value; a
-  `&&` overload makes `std::move(j).to_value()` a move instead of a copy.
-- **Document `doc`'s root forwarding as generated vocabulary.** `doc` exposes
-  ~28 read members that are `root()` forwards. Keeping them is the right call
-  ergonomically; the 2.0.0 work is to state the rule ("the doc's read
-  vocabulary is the root's") so the two never drift apart.
+- **Fold the remaining single-flag shorthand into `parse_opts`.** `doc::parse(s, sp)` and
+  `doc::reload(s, sp)` survive as the one-argument shorthand; the diagnostic forms already
+  take the struct. 2.0.0 decides whether those two shortcuts stay (they cost a call site
+  three words) or become named constants.
+
+### Done during the 1.0.0 freeze (recorded so the list above is not mistaken for a backlog)
+
+- `const` receivers now hand out `const value_ref`, so writing through a const object is a
+  compile-time error; no fifth type was added.
+- `i64/u64/dbl/bl` are private branch implementations on every receiver; `as<T>(def)` is the
+  only public scalar read, with one contract across layers.
+- `value::to_value() &&` moves the arena instead of deep-copying.
+- `doc`'s root forwarding is documented as generated vocabulary (README, "One verb, three
+  receivers"), so the two vocabularies cannot drift silently.
 
 ## [1.0.0] — 2027-01-02
 
