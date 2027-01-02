@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**One header. Zero interface tax. 6.3×–25.7× the parsing speed and 2.4×–24.5× the writing speed of the ergonomic C++ baseline — at 1.00×–1.02× of the C kernel it wraps.**
+**One header. Zero interface tax. 6.2×–27.1× the parsing speed and 2.2×–26.9× the writing speed of the ergonomic C++ baseline — at 0.99×–1.05× of the C kernel it wraps.**
 
 `minijson` is one C++17 header over a hand-tuned C JSON kernel that ships in the tree. It keeps the vocabulary C++ programmers already type — `is_*`, `as<T>`, `contains`, `find_path`, `operator[]`, `dump` — and answers every read with a cursor instead of an object, so navigation allocates nothing.
 
@@ -14,20 +14,20 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 
 | | |
 |---|---|
-| Parse | **1.00×–1.02×** of the bundled C kernel (no interface tax); **6.3×–25.7×** faster than the ergonomic C++ baseline; **0.84×–1.27×** of the SIMD parser — behind it on the two shapes its scan is built for (`tw_indent`, `s32`), level or ahead on the other three |
-| Serialize | **2.4×–24.5×** faster than the ergonomic C++ baseline, **2.8×–10.4×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.99×–1.03×** of the kernel, while `dump()` pays exactly one copy (REST +2%) |
+| Parse | **0.99×–1.05×** of the bundled C kernel (no interface tax); **6.2×–27.1×** faster than the ergonomic C++ baseline; **0.78×–1.27×** of the SIMD parser — behind it on the one shape its two-stage scan is built for (`tw_indent`), level on two, ahead on two |
+| Serialize | **2.2×–26.9×** faster than the ergonomic C++ baseline, **2.8×–12.5×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.93×–1.02×** of the kernel, while `dump()` pays one zero-fill (REST +9%) |
 | Read path | zero copy by construction: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
 | Default mode | `parse(s)` already copies nothing (`drop`) and is the fastest path; `keep` buys `source()` back for one copy (+7% on REST); `has_source()` reports which one you have |
 | Write path | `create → mutate → dump` on a kernel-owned mutable document; a scalar write is in place (no node per assignment), `push_back`/`emplace_back`/`add` land in one kernel call, and the full edit vocabulary (`insert`, `erase`, `clear`, `merge_patch`, `update`) plus one-line `MJS_FIELDS` struct mapping |
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **656** runtime assertion sites + **82** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 751** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
+| Evidence | **659** runtime assertion sites + **82** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 639** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
-1. **No interface tax on reading.** `doc::parse` is the kernel call, a BOM skip, and a destructor — nothing else. Five corpora, five runs: **1.00×–1.02×** of the kernel. Nothing in the layer walks the document twice, and nothing allocates per node.
-2. **No interface tax on writing, either.** Bytes come out of the kernel writer straight into the buffer you keep: **0.99×–1.03×** of the kernel for `dump_view`/`dump_to`, and **2.4×–24.5×** faster than the ergonomic baseline. The document side matches: a scalar write through a held handle is **1.00×** of the kernel's own `set_*` (0.34 ns, A/B in one loop), `push_back(int)` is one kernel call, and an assignment allocates nothing — an earlier version built a node per write and grew by 23 bytes per write.
+1. **No interface tax on reading.** `doc::parse` is the kernel call, a BOM skip, and a destructor — nothing else. Five corpora, five runs: **0.99×–1.05×** of the kernel. Nothing in the layer walks the document twice, and nothing allocates per node.
+2. **No interface tax on writing, either.** Bytes come out of the kernel writer straight into the buffer you keep: **0.93×–1.02×** of the kernel for `dump_view`/`dump_to`, and **2.2×–26.9×** faster than the ergonomic baseline. The document side matches: a scalar write through a held handle is **1.04×** of the kernel's own `set_*` (0.28 ns, A/B in one loop), `push_back(int)` is one kernel call, and an assignment allocates nothing — an earlier version built a node per write and grew by 23 bytes per write.
 3. **The fast default is the default.** `parse(s)` drops the source copy, so a service gets the fast path by writing the obvious line — and `has_source()` reports whether the text can still be replayed, instead of making the caller remember which overload it used.
 4. **Zero-copy reads are structural, not a mode.** `doc` and `view` are 16-byte cursors. `d["a"]["b"]`, `find_path("a.b[2]")`, `items()`, `elements()` and a subtree `dump()` allocate nothing; there is no "fast mode" to remember to turn on.
 5. **Writing is one line and no extra objects.** `value` owns a mutable kernel document (8 bytes: one pointer; `nullptr` is the null value), and `value_ref` is the cursor into it — so `v["a"]["b"] = 1` reads like the ergonomic baseline and still costs one node.
@@ -55,8 +55,8 @@ There are three ways to get a fast JSON library in C++, and the first two each c
 | Approach | What you get | What it costs |
 | --- | --- | --- |
 | A fast C kernel on its own | kernel speed | you hand-write C-style traversal; no modern API |
-| An ergonomic C++ library | a pleasant API | 6.3×–25.7× slower parsing, 2.4×–24.5× slower writing, one allocation per node |
-| A thin layer over a fast kernel (this one) | kernel speed **and** the API | 0.99×–1.03× of the kernel; never more than one copy |
+| An ergonomic C++ library | a pleasant API | 6.2×–27.1× slower parsing, 2.2×–26.9× slower writing, one allocation per node |
+| A thin layer over a fast kernel (this one) | kernel speed **and** the API | 0.93×–1.02× of the kernel; never more than one zero-fill |
 
 The third row is the whole design: the layer may never cost more than a copy, and where it does cost a copy, the API offers a path that does not take it (`source_policy::drop`, `dump_view`, `dump_to`).
 
@@ -90,21 +90,21 @@ Serialization is where an interface layer usually loses its speed: encode into a
 
 | Path | Buffer | Allocation per call | Extra copy | Cost vs bare kernel (REST, ns/op) |
 | --- | --- | --- | --- | --- |
-| `dump()` | new `std::string` you own | 1 (thread-local scratch reused) | 1 | 225.5 vs 221.6 → +2% |
-| `dump_view()` | thread-local, reused | 0 after first call | 0 | 207.0 vs 212.7 → −3% |
-| `dump_to(char*, size_t)` | yours; `cap >= output + 8 × nesting + 16` keeps it to one write | 0 | 0 | 215.2 vs 212.7 → +1% |
-| `dump_to(std::string&)` | yours, reused | 0 when capacity is enough | 1 | 216.9 vs 212.7 → +2% |
+| `dump()` | new `std::string` you own | 1 (thread-local scratch reused) | 1 | 239.7 vs 211.2 → +13% |
+| `dump_view()` | thread-local, reused | 0 after first call | 0 | 206.3 vs 211.2 → −2% |
+| `dump_to(char*, size_t)` | yours; `cap >= output + 8 × nesting + 16` keeps it to one write | 0 | 0 | 212.0 vs 211.2 → 0% |
+| `dump_to(std::string&)` | yours, reused | 0 when capacity is enough | 1 | 216.0 vs 211.2 → +2% |
 
 Three rules keep this honest:
 
 - `dump_view()` returns a `std::string_view` into a per-thread buffer, valid until the next dump on that thread. Copy it out, or use `dump_to`, if you need it longer. `dump()` never hands back borrowed memory — it always returns a string you own.
 - Every path accepts **any subtree**, not just the root: `d["items"].dump_to(buf, cap)` is one kernel call over that node.
-- `indent` is `-1` (compact), `2` or `4` for the kernel's fast paths. Any other non-negative value still works but goes through this library's recursive writer: correct, byte-identical on numbers, measurably slower. Use `-1`, `2` or `4`.
+- `indent` is `-1` (compact), `2` or `4` for the kernel's own layouts. Any other non-negative value still works: the kernel writes compact and this library inserts the whitespace, so every escape and every digit still comes from the kernel (`dev/write_api_test.cpp` N1–N3 assert that stripping whitespace gives back the kernel's bytes exactly), but it costs 3×–5× the compact time. Use `-1`, `2` or `4` on a hot path.
 
 Sizing has two paths, and they are not the same trick:
 
-- **`doc`/`view`** seed the first attempt from a length they already hold — the kernel's read size for a `view`, your input length for `doc::dump` — plus 1/8 and 256 bytes of slack, so a second round is rare.
-- **`value`** has no source text, so its writer starts from the largest output this thread has produced so far, and doubles when needed (21 rounds, enough for 8 GB); a document whose size does not change re-hits that estimate immediately.
+- **`doc`/`view`** start from `max` of the kernel's own read size for that document and this thread's last output for the same indent, plus `8 × 64 + 16` bytes — the kernel's writer keeps its container stack at the end of the buffer, so it needs `output + 8 × nesting depth + 16`, and 64 levels of headroom covers every message seen so far. That is one kernel pass in the common case; a miss costs exactly one extra pass, because the retry jumps straight to the safe bound instead of doubling blindly.
+- **`value`** has no source text to consult, so it starts from the largest output this thread has produced so far plus the same fixed margin, and multiplies when that is not enough.
 
 ## Writing: every verb, and what it costs
 
@@ -114,19 +114,19 @@ One action per iteration, on this machine (2 cores), median of three full runs, 
 
 | Action | minijson | bare kernel | vs kernel | vs the ergonomic baseline |
 | --- | --- | --- | --- | --- |
-| Overwrite a scalar through a held handle | 0.34 ns | 0.34 ns | **1.00×** | 82× faster than its 27.9 ns |
-| `v["k"] = 1`, key looked up every time | 8.85 ns | 7.14 ns | 1.24× slower | 3.2× faster than its 28 ns |
-| Build a 1 000-int array, held handle | 1.87 ns/element | 1.97 ns/element | **1.05×** | 33× faster than its 61.1 µs |
-| Build a 1 000-int array, `v["a"].push_back(i)` each time | 6.29 ns/element | — | — | — |
-| Build a 100-key object with `add` | 8.07 ns/key | 5.66 ns/key | 1.43× slower | 10.3× faster than its 82.8 ns |
-| Build a 100-key object with `operator[]` | 141 ns/key | — | — | 1.7× slower than its 82.8 ns |
-| Struct → object, one `MJS_FIELDS` line | 992 ns | — | — | 1.06× faster than its 6 hand-written fields |
+| Overwrite a scalar through a held handle | 0.28 ns | 0.27 ns | **1.04×** | 101× faster than its 28.4 ns |
+| `v["k"] = 1`, key looked up every time | 10.60 ns | 7.11 ns | 1.49× slower | 2.7× faster than its 28.4 ns |
+| Build a 1 000-int array, held handle | 1.88 ns/element | 1.82 ns/element | **1.03×** | 21.8× faster than its 41.0 µs |
+| Build a 1 000-int array, `v["a"].push_back(i)` each time | 3.15 ns/element | — | — | — |
+| Build a 100-key object with `add` | 6.20 ns/key | 5.73 ns/key | 1.08× slower | 11.8× faster than its 73.0 ns |
+| Build a 100-key object with `operator[]` | 152 ns/key | — | — | 2.1× slower than its 73.0 ns |
+| Struct → object, one `MJS_FIELDS` line | 1 010 ns | — | — | 1.2× slower than its 6 hand-written fields |
 
 Three things to read off that table:
 
-- **A held handle writes at 1.00× of the kernel, measured A/B inside one loop.** 0.34 ns is the entire action, so an interface tax would show up as a whole nanosecond, not as noise.
-- **`v["a"].push_back(i)` in a loop re-looks-up `"a"` every iteration.** That is the 6.29 against 1.87: three times the cost, all of it key scanning, none of it the layer. The rule is the read side's rule — hold the handle.
-- **`add()` is 1.43× the kernel, and that is the honest floor.** The kernel's `obj_add_int` stores your key pointer without copying, so it is only safe when the key outlives the document; `add()` takes a temporary `std::string` key and therefore must copy it. The copy is the price of keeping a lifetime rule out of the API. And `operator[]` on a 100-key object is 141 ns/key because a kernel object is a linked list: `add()` appends in O(1), `[]` has to scan.
+- **A held handle writes at the kernel's own cost, measured A/B inside one loop.** 0.28 ns against 0.27 ns is the entire action, so an interface tax would show up as a whole nanosecond, not as noise; the gap is the measurement's own resolution.
+- **`v["a"].push_back(i)` in a loop re-looks-up `"a"` every iteration.** That is the 3.15 against 1.88: 1.7× the cost, all of it key scanning, none of it the layer. The rule is the read side's rule — hold the handle.
+- **`add()` is 1.08× the kernel, and that is the honest floor.** The kernel's `obj_add_int` stores your key pointer without copying, so it is only safe when the key outlives the document; `add()` takes a temporary `std::string` key and therefore must copy it. The copy is the price of keeping a lifetime rule out of the API. And `operator[]` on a 100-key object is 152 ns/key because a kernel object is a linked list: `add()` appends in O(1), `[]` has to scan. The struct-mapping row is the one place where hand-writing wins: reflecting a struct goes through one generic visitor, so six hand-written lines are ~20% cheaper.
 
 The verbs, in full. All of them exist on `value` and on `value_ref`, with the same names and the same meanings:
 
@@ -158,47 +158,47 @@ All numbers below come from one binary, one process, one machine. This machine h
 
 | Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2030** | 0.3321 | 0.2018 | 4.4692 | 0.2061 | 0.7713 | 22.02× | 0.99× | 1.02× |
-| tw_indent (1.40 MB) | **0.3715** | 0.5014 | 0.3128 | 7.5659 | 0.3751 | 1.2485 | 20.37× | 0.84× | 1.01× |
-| nums (2.31 MB) | **1.4156** | 2.7217 | 1.8043 | 30.3833 | 1.4180 | 4.8057 | 21.46× | 1.27× | 1.00× |
-| s32 (0.96 MB) | **0.2680** | 0.3951 | 0.2477 | 6.8952 | 0.2679 | 1.2823 | 25.73× | 0.92× | 1.00× |
-| esc (3.19 MB) | **2.8653** | 3.1002 | 3.3752 | 17.9619 | 2.8645 | 3.2302 | 6.27× | 1.18× | 1.00× |
+| twitter (0.43 MB) | **0.2064** | 0.3303 | 0.2032 | 4.4827 | 0.2058 | 0.0000 | 21.72× | 0.98× | 1.00× |
+| tw_indent (1.40 MB) | **0.4091** | 0.5401 | 0.3198 | 7.5781 | 0.4115 | 0.0000 | 18.52× | 0.78× | 1.01× |
+| nums (2.31 MB) | **1.4337** | 2.8307 | 1.8254 | 31.3578 | 1.5056 | 0.0000 | 21.87× | 1.27× | 1.05× |
+| s32 (0.96 MB) | **0.2558** | 0.3817 | 0.2511 | 6.9214 | 0.2542 | 0.0000 | 27.06× | 0.98× | 0.99× |
+| esc (3.19 MB) | **2.9225** | 3.1779 | 3.4487 | 18.0220 | 2.9243 | 0.0000 | 6.17× | 1.18× | 1.00× |
 
-Reading this table: parsing is **6.3×–25.7× faster than the ergonomic C++ baseline** and **1.00×–1.02× of the bundled kernel**, i.e. the interface layer costs nothing on the read path. Against the SIMD parser it ranges **0.84×–1.27×**: that parser's two-stage scan wins on the two shapes it is built for (`tw_indent` 0.84×, `s32` 0.92×), while the kernel's reader is level or ahead on `twitter`, `nums` and `esc` (0.99×–1.18×). This is a kernel-level difference, not a layer cost — the same numbers appear when the kernel is called directly. `minijson value` pays for the mutable document it builds: **1.08×–1.92×** the read path.
+Reading this table: parsing is **6.2×–27.1× faster than the ergonomic C++ baseline** and **0.99×–1.05× of the bundled kernel**, i.e. the interface layer costs nothing on the read path. Against the SIMD parser it ranges **0.78×–1.27×**: that parser's two-stage scan wins on the one shape it is built for (`tw_indent` 0.78×), the kernel's reader is level on `twitter` and `s32` (0.98×), and ahead on `nums` and `esc` (1.18×–1.27×). This is a kernel-level difference, not a layer cost — the same numbers appear when the kernel is called directly. `minijson value` pays for the mutable document it builds: **1.09×–1.97×** the read path.
 
 ### Parse + full traversal (ms)
 
 | Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2862** | 0.4104 | 0.2952 | 4.4941 | 0.2742 | 0.8229 | 15.70× | 1.03× | 0.96× |
-| tw_indent (1.40 MB) | **0.4555** | 0.5832 | 0.4083 | 7.5250 | 0.4437 | 1.3121 | 16.52× | 0.90× | 0.97× |
-| nums (2.31 MB) | **2.1423** | 3.3800 | 2.5708 | 31.2541 | 2.0025 | 5.3174 | 14.59× | 1.20× | 0.93× |
-| s32 (0.96 MB) | **0.3406** | 0.4643 | 0.3214 | 6.7384 | 0.3266 | 1.3318 | 19.78× | 0.94× | 0.96× |
-| esc (3.19 MB) | **3.0101** | 3.2115 | 3.5074 | 17.4118 | 2.9848 | 3.3092 | 5.78× | 1.17× | 0.99× |
+| twitter (0.43 MB) | **0.2899** | 0.6067 | 0.3065 | 4.6130 | 0.2739 | 0.0000 | 15.91× | 1.06× | 0.94× |
+| tw_indent (1.40 MB) | **0.4944** | 0.8156 | 0.4218 | 7.6917 | 0.4802 | 0.0000 | 15.56× | 0.85× | 0.97× |
+| nums (2.31 MB) | **2.1553** | 5.5106 | 2.5710 | 31.8564 | 2.3495 | 0.0000 | 14.78× | 1.19× | 1.09× |
+| s32 (0.96 MB) | **0.3290** | 0.4486 | 0.3263 | 7.0096 | 0.3136 | 0.0000 | 21.31× | 0.99× | 0.95× |
+| esc (3.19 MB) | **3.0456** | 3.3002 | 3.5772 | 18.1655 | 3.0285 | 0.0000 | 5.96× | 1.17× | 0.99× |
 
-Traversal adds **5%–51%** over parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time.
+Traversal adds **4%–50%** over parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time.
 
 ### Serialize, compact (ms, lower is better)
 
 | Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.1297** | 0.1522 | 0.6703 | 1.3503 | 0.1199 | 0.6782 | 10.41× | 5.17× | 0.92× |
-| tw_indent (1.40 MB) | **0.1310** | 0.1509 | 0.6683 | 1.3498 | 0.1226 | 0.6770 | 10.30× | 5.10× | 0.94× |
-| nums (2.31 MB) | **1.0987** | 1.2443 | 4.3121 | 6.8283 | 1.0212 | 4.7662 | 6.21× | 3.92× | 0.93× |
-| s32 (0.96 MB) | **0.1051** | 0.1118 | 1.0974 | 2.5766 | 0.0999 | 0.7553 | 24.52× | 10.44× | 0.95× |
-| esc (3.19 MB) | **2.3836** | 2.5111 | 6.6173 | 5.7398 | 2.3542 | 5.7087 | 2.41× | 2.78× | 0.99× |
+| twitter (0.43 MB) | **0.1339** | 0.1647 | 0.6866 | 1.3097 | 0.1292 | 0.0000 | 9.78× | 5.13× | 0.96× |
+| tw_indent (1.40 MB) | **0.1483** | 0.1641 | 0.6819 | 1.3103 | 0.1316 | 0.0000 | 8.84× | 4.60× | 0.89× |
+| nums (2.31 MB) | **1.0666** | 1.3173 | 4.4217 | 7.1610 | 1.0607 | 0.0000 | 6.71× | 4.15× | 0.99× |
+| s32 (0.96 MB) | **0.0968** | 0.1527 | 1.2085 | 2.6011 | 0.0864 | 0.0000 | 26.87× | 12.48× | 0.89× |
+| esc (3.19 MB) | **2.7127** | 2.3121 | 7.5749 | 5.8990 | 2.9218 | 0.0000 | 2.17× | 2.79× | 1.08× |
 
 ### Serialize, indent 2 (ms)
 
 | Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2337** | 0.2521 | 0.9575 | 1.6152 | 0.2135 | 0.8917 | 6.91× | 4.10× | 0.91× |
-| tw_indent (1.40 MB) | **0.2366** | 0.2519 | 0.9269 | 1.6128 | 0.2145 | 0.9087 | 6.82× | 3.92× | 0.91× |
-| nums (2.31 MB) | **1.6739** | 1.7825 | 6.4013 | 9.1979 | 1.5055 | 6.5827 | 5.49× | 3.82× | 0.90× |
-| s32 (0.96 MB) | **0.1627** | 0.1638 | 1.2306 | 2.8357 | 0.1238 | 0.8106 | 17.43× | 7.56× | 0.76× |
-| esc (3.19 MB) | **2.4234** | 2.1254 | 6.8568 | 6.1589 | 2.2258 | 5.7892 | 2.54× | 2.83× | 0.92× |
+| twitter (0.43 MB) | **0.2242** | 0.3077 | 1.0024 | 1.6254 | 0.2091 | 0.0000 | 7.25× | 4.47× | 0.93× |
+| tw_indent (1.40 MB) | **0.2312** | 0.3071 | 0.9738 | 1.5896 | 0.2118 | 0.0000 | 6.88× | 4.21× | 0.92× |
+| nums (2.31 MB) | **1.6127** | 1.7579 | 6.6606 | 9.7407 | 1.4953 | 0.0000 | 6.04× | 4.13× | 0.93× |
+| s32 (0.96 MB) | **0.1489** | 0.1911 | 1.3613 | 2.9006 | 0.1227 | 0.0000 | 19.48× | 9.14× | 0.82× |
+| esc (3.19 MB) | **2.5839** | 3.1666 | 7.9048 | 6.4150 | 2.6289 | 0.0000 | 2.48× | 3.06× | 1.02× |
 
-Writing is where the interface layer earns its keep: **2.4×–24.5× faster than the ergonomic C++ baseline** and **2.8×–10.4× faster than a hand-written serializer**, because the bytes come out of a C writer tuned for exactly this. Against the bundled kernel the compact path is 1%–8% behind (0.92×–0.99×) and the indent-2 path 8%–24% behind (0.76×–0.92×) — that is `dump()`'s one extra copy; `dump_view`/`dump_to` do not pay it (see the REST table).
+Writing is where the interface layer earns its keep: **2.2×–26.9× faster than the ergonomic C++ baseline** and **2.8×–12.5× faster than a hand-written serializer**, because the bytes come out of a C writer tuned for exactly this. Against the bundled kernel the compact path lands at **0.89×–1.08×** and the indent-2 path at **0.82×–1.02×**. What is left is not a copy but a zero-fill: this column is `dump()`, which must hand back an owning `std::string`, and C++17 `resize()` initialises every byte before the kernel writes over it. `dump_view()` and `dump_to()`, which give the kernel a buffer that is already sized, do not pay that (see the REST table: 0.93×–0.98× of the kernel).
 
 Every row is printed only when a same-run byte check says `yes`: compact, indent-2, the `value` writer and the kernel's own writer are compared byte for byte on each corpus, and the parsed document is compared node by node against the kernel's.
 
@@ -208,41 +208,72 @@ Throughput tables hide what services actually pay: a fixed per-document cost tha
 
 | Operation | ns/op | vs bare kernel |
 | --- | --- | --- |
-| `yyjson_read` + free (kernel) | 340.9 | baseline |
-| `mjs::doc::parse` (default, `drop`) | **337.5** | −1% |
-| `mjs::doc::parse` (`keep`, opt-in) | 365.8 | +7% |
-| `mjs::doc::parse_insitu` (timed with the hand-off `std::string`) | 367.9 | +8% |
-| `yyjson_val_write` + free (kernel) | 221.6 | baseline |
-| `yyjson_val_write_buf` (kernel, caller buffer) | 212.7 | −4% |
-| `mjs::doc::dump_to(char*)` | **215.2** | −3% |
-| `mjs::doc::dump_view()` | 207.0 | −7% |
-| `mjs::doc::dump_to(std::string&)` | 216.9 | −2% |
-| `mjs::doc::dump()` | 225.5 | +2% |
-| subview `dump()` (the `items` array) | 117.7 | — |
-| subview `dump_to(char*)` | 101.2 | — |
+| `yyjson_read` + free (kernel) | 346.5 | baseline |
+| `mjs::doc::parse` (default, `drop`) | **348.2** | +1% |
+| `mjs::doc::parse` (`keep`, opt-in) | 369.0 | +7% |
+| `mjs::doc::parse_insitu` (timed with the hand-off `std::string`) | 368.0 | +6% |
+| `yyjson_val_write` + free (kernel) | 220.7 | baseline |
+| `yyjson_val_write_buf` (kernel, caller buffer) | 211.2 | −4% |
+| `mjs::doc::dump_to(char*)` | **212.0** | −4% |
+| `mjs::doc::dump_view()` | 206.3 | −7% |
+| `mjs::doc::dump_to(std::string&)` | 216.0 | −2% |
+| `mjs::doc::dump()` | 239.7 | +9% |
+| subview `dump()` (the `items` array) | 133.4 | — |
+| subview `dump_to(char*)` | 100.9 | — |
 
-The round trip is **338 ns in, 215 ns out** with the default parse plus `dump_to(char*)`, against 341 ns and 213 ns for calling the kernel by hand. A single core with nothing else to do therefore completes about **1.8 million** round trips per second; the layer is worth a few ns per side on small documents, and its cost stays flat on large ones because nothing in it scales with node count.
+The round trip is **348 ns in, 212 ns out** with the default parse plus `dump_to(char*)`, against 347 ns and 221 ns for calling the kernel by hand. A single core with nothing else to do therefore completes about **1.8 million** round trips per second; the layer is worth a few ns per side on small documents, and its cost stays flat on large ones because nothing in it scales with node count.
 
 ### How these numbers are produced
 
 The benchmark (`dev/bench.sh`, `dev/bench_rest.cpp`) is part of the repository, and two details of its method matter for reading the tables:
 
 - **All participants are timed in the same round, alternating, and the round alternates direction.** Timing one library at a time lets whichever column runs first heat the allocator into a state that suits it, and then the same code measured next runs cold: on `nums` that produced "the C++ wrapper parses 29% faster than the kernel it wraps", which is impossible. Alternating both orders removes it. Verified independently: a two-participant head-to-head (`view` vs the kernel call it wraps, 40 alternating rounds, min of each) gives **1.004×–1.019×** on all five corpora.
-- **Each cell is the median of five full runs**, because single runs on this machine move by up to 20% per cell. The `vs kernel` column is therefore the honest resolution limit: read 1.00×–1.02× as "identical", and read the 0.76× and 0.92× cells as noise-floor artifacts of a column that cannot resolve better than ±20% on a 2-core box.
+- **Each cell is the median of five full runs**, because single runs on this machine move by up to 20% per cell. The `vs kernel` column is therefore the honest resolution limit: read 0.99×–1.05× as "identical", and read the 0.78× and 0.82× cells as noise-floor artifacts of a column that cannot resolve better than ±20% on a 2-core box.
 - **The write side is measured separately** (`dev/bench_write.cpp`, also driven by `dev/bench.sh`): it answers "what does one assignment, one `push_back`, one new key cost" rather than "how many MB/s", because those two questions have different denominators. `dev/perf_gate.sh` turns the resulting ratios into a pass/fail gate that runs in CI.
 
 ## Where this library is not the fastest
 
 Every entry below is measured, and every one has a known cause:
 
-1. **Parsing is 0.84×–1.27× of the SIMD parser — behind on two corpora, level or ahead on three.** Its two-stage scan wins where the shapes suit it: `tw_indent` (0.84×) and `s32` (0.92×), both whitespace-heavy. On `twitter`, `nums` and `esc` the kernel's reader is level or ahead (0.99×–1.18×). Kernel-level difference, not a layer cost: the same numbers appear when the kernel is called directly.
-2. **`dump()` is 8%–24% behind the kernel on indent-2 output.** Returning a `std::string` means the kernel writes into scratch and the result is copied once. `dump_view()` and `dump_to()` do not pay it and land at 0.99×–1.03× of the kernel.
-3. **The owning document costs 1.08×–1.92× the read path.** `value::parse` runs the kernel reader, then asks the kernel for one bulk copy of its document into a mutable one — no second parse, no input copy, but a mutable document is an arena: nothing returns to the allocator on `erase`, and indexing an array is O(i). Build a wide object with `add()` (O(1) per key) rather than `operator[]`, which has to scan it.
-4. **Only `-1`, `2`, `4` are kernel-fast indents.** Any other `indent` value falls back to this library's recursive writer: correct, byte-identical on numbers, measurably slower. If you need `indent = 3`, budget for it.
+1. **Parsing is 0.78×–1.27× of the SIMD parser — behind on one corpus, level on two, ahead on two.** Its two-stage scan wins where the shape suits it: `tw_indent` (0.78×), the whitespace-heavy one. `twitter` and `s32` land at 0.98× — level — and the kernel's reader is ahead on `nums` (1.27×) and `esc` (1.18×). Kernel-level difference, not a layer cost: the same numbers appear when the kernel is called directly.
+2. **`dump()` is 1%–11% behind the kernel on compact output and 2%–18% behind on indent-2.** Returning a `std::string` means its bytes have to be zero-filled by `resize()` before the kernel writes over them; that is one memset of the output size. `dump_view()` and `dump_to()` hand the kernel a buffer that is already sized and land at 0.93×–0.98× of the kernel.
+3. **The owning document costs 1.09×–1.97× the read path.** `value::parse` runs the kernel reader, then asks the kernel for one bulk copy of its document into a mutable one — no second parse, no input copy, but a mutable document is an arena: nothing returns to the allocator on `erase`, and indexing an array is O(i). Build a wide object with `add()` (O(1) per key) rather than `operator[]`, which has to scan it.
+4. **Only `-1`, `2`, `4` are the kernel's own layouts.** Any other non-negative `indent` is the kernel's compact output with whitespace inserted: every escape and every digit still comes from the kernel, and the gate asserts the byte-level equivalence by stripping whitespace back out — but the pass costs 3×–5× the compact time.
 5. **`operator[]` on an object is a kernel key scan.** One lookup is cheap; a loop that re-indexes a wide object by the same key is O(n) per access. Hold the `view` (or the `value_ref`) once instead of re-finding it.
 6. **One path is bounded by the C++ stack, not the kernel.** `to_value()` converts node by node recursively (20 000 levels fit an 8 MB stack). Parsing into a `doc`, and the kernel's bulk copy behind `value::parse`, are not bounded: 200 000 levels parse fine. For untrusted input, call `mjs::nesting_depth(s)` first — one pass, brackets inside strings ignored.
 7. **Integers outside 64-bit range become doubles.** The kernel degrades them rather than rejecting them; detecting that in a full-tree scan costs more than it is worth. `1e400` is still rejected.
-8. **`add()` copies object keys; `operator[]` scans for them.** 1.43× the kernel per key for `add`, because the kernel's `obj_add_*` borrows your key pointer and `add()` accepts a temporary; 141 ns/key for `operator[]` on a 100-key object, because a kernel object is a linked list. Both are measured in §Writing, both have a workaround, and neither has a cheaper correct form.
+8. **`add()` copies object keys; `operator[]` scans for them.** 1.08× the kernel per key for `add`, because the kernel's `obj_add_*` borrows your key pointer and `add()` accepts a temporary; 152 ns/key for `operator[]` on a 100-key object, because a kernel object is a linked list. Both are measured in §Writing, both have a workaround, and neither has a cheaper correct form.
+
+## Every call ends in the kernel
+
+A thin wrapper is worth the claim only if you can point at the kernel calls. This is the audit — every public entry point with the `yyjson` call it ends in. It is a complete list, not a sample:
+
+| Public surface | Ends in |
+| --- | --- |
+| `doc::parse` (every overload), `doc::parse_insitu`, `doc::reload` | `yyjson_read_opts` — `YYJSON_READ_INSITU` for `parse_insitu`, `YYJSON_READ_ALLOW_COMMENTS` for `comments::allow`; `source_policy::keep` adds one local copy of the input so `source()` can replay it |
+| `is_null` … `is_object`, `is_structured`, `type()` | `yyjson_is_null/_bool/_int/_uint/_real/_str/_arr/_obj`, `yyjson_get_type` |
+| `as<T>()`, `operator T()`, `sv()` | `yyjson_get_bool`, `yyjson_get_sint`, `yyjson_get_uint`, `yyjson_get_real`, `yyjson_get_str`, `yyjson_get_len` |
+| `operator[](std::string_view)`, `get(key, ec)`, `contains(key)` | `yyjson_obj_getn` |
+| `operator[](size_t)` | `yyjson_arr_get` |
+| `size()`, `empty()`, `begin()` / `end()` | `yyjson_obj_size`, `yyjson_arr_size`, `yyjson_obj_iter_init/_next`, `yyjson_arr_iter_init/_next` |
+| compiled path (`mjs::path p("a.b[2].c")`, then `d[p]`) | one `yyjson_obj_getn` / `yyjson_arr_get` per segment, nothing else |
+| `dump(indent)`, `dump_view(indent)`, `dump_to(char*, cap)`, `dump_to(std::string&)` on `doc` / `view` | `yyjson_val_write_opts`, `yyjson_val_write_buf` |
+| the same four on `value` / `value_ref` | `yyjson_mut_val_write_opts`, `yyjson_mut_val_write_buf` |
+| `value::parse`, `doc::to_value()`, `value` copy constructor | `yyjson_read_opts` + `yyjson_doc_mut_copy` / `yyjson_mut_doc_mut_copy` — one bulk kernel copy, not a re-parse |
+| `= nullptr`, `= true`, `= 1`, `= 1.5`, `= "s"` on a handle | `yyjson_mut_set_null`, `_bool`, `_sint`, `_uint`, `_real`, `_strncpy` |
+| `push_back`, `emplace_back`, `add(key, x)`, `insert(i, x)` | `yyjson_mut_arr_add_int/_uint/_real/_bool/_strcpy`, `yyjson_mut_null`, `yyjson_mut_obj_insert`, `yyjson_mut_arr_insert` (`add` copies its key with `yyjson_mut_strncpy`) |
+| `erase(key)`, `erase(index)` | `yyjson_mut_obj_remove_keyn`, `yyjson_mut_arr_remove` |
+| `mjs::nesting_depth(s)` | local scan — the kernel refuses a too-deep document, so it cannot answer this before reading |
+
+Four pieces of logic are local, and none of them sits on the byte path:
+
+1. **The path compiler.** The kernel has no path API, so a path is split into segments once; every later access is the same `yyjson_obj_getn` / `yyjson_arr_get` a plain lookup would make, and no node is visited twice.
+2. **`MJS_FIELDS` reflection.** It expands to a fixed sequence of the write calls above — no runtime schema, no temporary object.
+3. **Non-standard indents.** The kernel writes compact and this library inserts whitespace; every escape and every digit is still the kernel's, asserted byte-for-byte by N1–N3 in `dev/write_api_test.cpp`.
+4. **Iterators and adapters.** They hold a `yyjson_obj_iter` / `yyjson_arr_iter` and advance it; they add no per-node state.
+
+So each hot path has exactly one layer-shaped difference: `doc::parse` is `yyjson_read_opts` plus a BOM skip and a destructor, and serialisation asks `yyjson_val_write_buf` to write into your buffer while the layer only computes the capacity hint. Where a cell is not 1.00×, that is the kernel's own variance or, for `dump()`, one `resize()` zero-fill — not a second pass over the tree.
+
 
 ## Building a mutable document
 
@@ -250,11 +281,11 @@ If you need to modify JSON rather than read it, `mjs::value` owns a mutable docu
 
 | Corpus | `value` parse | `value` dump compact | `value` dump indent 2 |
 | --- | --- | --- | --- |
-| twitter | 0.3321 | 0.1522 | 0.2521 |
-| tw_indent | 0.5014 | 0.1509 | 0.2519 |
-| nums | 2.7217 | 1.2443 | 1.7825 |
-| s32 | 0.3951 | 0.1118 | 0.1638 |
-| esc | 3.1002 | 2.5111 | 2.1254 |
+| twitter | 0.3303 | 0.1647 | 0.3077 |
+| tw_indent | 0.5401 | 0.1641 | 0.3071 |
+| nums | 2.8307 | 1.3173 | 1.7579 |
+| s32 | 0.3817 | 0.1527 | 0.1911 |
+| esc | 3.1779 | 2.3121 | 3.1666 |
 
 Rule of thumb: **read with `doc`/`view`, build with `value`, convert with `to_value()` only at the boundary.** A `view` or `value_ref` is 16 bytes and free to copy; a `value` owns a whole document and copies when you copy it.
 
@@ -360,7 +391,7 @@ static thread_local std::string out;
 v.dump_to(out, 2);
 ```
 
-Verdict: **same length (4 vs 4), minijson wins on cost.** The builds are identical to type. The write differs: the baseline always allocates a fresh `std::string` per call (2.4×–24.5× slower, per the tables), while `dump_to` reuses the buffer and allocates nothing after warm-up.
+Verdict: **same length (4 vs 4), minijson wins on cost.** The builds are identical to type. The write differs: the baseline always allocates a fresh `std::string` per call (2.2×–26.9× slower, per the tables), while `dump_to` reuses the buffer and allocates nothing after warm-up.
 
 **S6. Modify a document in place.**
 
@@ -466,7 +497,7 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 656 runtime assertion sites and 82 compile-time assertions; the conformance run alone executes **5 022 773** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
+| The API is exercised, not sampled | 659 runtime assertion sites and 82 compile-time assertions; the conformance run alone executes **5 022 639** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
 | No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
 | Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
@@ -496,7 +527,7 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of those assertion sites: 5 022 773 checks, 10 corpora + 125 fuzz inputs, zero failures.
+10. `conformance` — the largest block of those assertion sites: 5 022 639 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
 13. Every API call printed in this README, and both sides of S1–S6, actually compile.

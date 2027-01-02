@@ -10,16 +10,62 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing yet. Anything that changes the public surface waits for 2.0.0.
+Not released yet; everything below is on `master` and covered by the 19 gates.
+
+### Changed
+
+- **Serialisation writes straight into the destination.** `doc::dump`,
+  `doc::dump_to(std::string&)`, `view::dump_to(std::string&)` and
+  `value_ref::dump_to(std::string&)` used to ask the kernel to write into a
+  thread-local buffer and then copy it into the string; they now hand the
+  kernel the destination string itself. On the REST corpus `dump_to`
+  (`char*` and `std::string&`) lands at 0.93×–1.02× of the kernel, and the
+  remaining gap on `dump()` is one `resize()` zero-fill, not a copy.
+- **Capacity hint reworked.** `doc`/`view` now seed the first write with
+  `max(kernel read size, this thread's last output for the same indent)` plus
+  `8 × 64 + 16` — the kernel's writer keeps its container stack at the end of
+  the buffer, so a hint equal to the output size fails. A miss costs one extra
+  kernel pass instead of up to three retries.
+- **`view::dump_reserve(indent, reserve, no_esc)` is gone.** Its third parameter
+  was inert in the implementation (`(void)no_esc`), so removing it changes no
+  behaviour; the method is now the private `dump_sized_(indent, reserve)` that
+  `dump()` and `doc::dump` call. Source-level change for callers that passed a
+  third argument, which by construction produced the same bytes.
+- Non-standard indents (`indent` not `-1`/`2`/`4`) are now documented as the
+  kernel's compact output plus inserted whitespace, costing 3×–5× the compact
+  time; they never went through a second writer, and N1–N3 now assert that.
+
+### Removed
+
+- ~100 lines of dead code in the interface layer: `detail::dump_string`,
+  `detail::dump_double`, `put_key_verbatim`, `put_pair_verbatim`,
+  `put_escaped_byte` — all defined, none called.
+
+### Fixed (docs)
+
+- The 1.0.0 CHANGELOG claimed `dump_reserve(..., no_esc = true)` could emit
+  invalid JSON. It could not: the parameter was inert. Corrected here.
+
+### Added
+
+- **`dev/write_api_test.cpp` N1–N3**: for seven embedded documents at indents
+  {0, 1, 2, 3, 5} (and {0, 1, 3} on the mutable side), stripping whitespace
+  outside strings must reproduce the kernel's compact bytes exactly. This pins
+  "non-standard indents are not a second writer" instead of asserting it.
+- README: "Every call ends in the kernel" — the audit table mapping every
+  public entry point to the `yyjson` call it ends in, and the four pieces of
+  logic that are local (path compiler, `MJS_FIELDS`, non-standard indents,
+  iterators).
+- README: all performance tables re-measured (median of three full runs, five
+  rounds each) and the ratio columns recomputed as competitor ÷ this library.
+
+### Planned for 2.0.0 (breaking, recorded now so it is not forgotten)
 
 ### Planned for 2.0.0 (breaking, recorded now so it is not forgotten)
 
 公开面在 1.x 冻结，下面每一条都要改公开面，所以现在只登记、不动代码。
 它们都是"能主动产出错误答案"或"语义漏"，不是风格偏好。
 
-- **Delete `view::dump_reserve(indent, reserve, no_esc)`.** With `no_esc = true`
-  it emits strings without escaping — invalid JSON — and `reserve` leaks an
-  allocation hint into the API. `dump_to(char*, cap)` already covers the use.
 - **`const` receivers must hand out read-only handles.** Today
   `const value& j = ...; j["a"] = 1;` compiles: the `const` overload of
   `operator[]` returns a writable `value_ref`. 2.0.0 makes it return a

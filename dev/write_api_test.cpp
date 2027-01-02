@@ -396,6 +396,52 @@ int main() {
        "M7 子树上也一致");
   }
 
+
+  // ---- N 非标准缩进只加空白：字符串外的空白去掉后，必须与内核紧凑输出逐字节相同
+  // （这条钉住"0/1/3/5 档不是第二套写器"：一旦转义或数字格式与内核对不上就红）
+  {
+    auto strip_ws = [](const std::string& in) {
+      std::string o;
+      o.reserve(in.size());
+      bool in_str = false, esc = false;
+      for (char c : in) {
+        if (in_str) {
+          o.push_back(c);
+          if (esc) esc = false;
+          else if (c == '\\') esc = true;
+          else if (c == '"') in_str = false;
+          continue;
+        }
+        if (c == '"') { in_str = true; o.push_back(c); continue; }
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') continue;
+        o.push_back(c);
+      }
+      return o;
+    };
+    const char* docs[] = {
+        "{\"a\":[1,2,3],\"b\":{\"c\":\"x\\ty\",\"d\":[]},\"e\":{},\"f\":true,\"g\":null}",
+        "[{\"n\":-0.0},{\"n\":1e308},{\"n\":123456789012345678},{\"s\":\"\\u00e9\\\"q\\\\\"}]",
+        "{\"deep\":{\"a\":{\"b\":{\"c\":{\"d\":[1,[2,[3,[4]]]]}}}}}",
+        "{\"esc\":\"tab\\there\\nnew \\u0001ctl \\\\ \\\" done\",\"k\":\"\"}",
+        "[]", "{}", "[[],{},[{},[]]]",
+    };
+    for (const char* t : docs) {
+      const doc du = doc::parse(t);
+      const std::string flat = du.dump();
+      const std::string flat_ref = strip_ws(flat);
+      for (int ind : {0, 1, 2, 3, 5}) {
+        const std::string s = du.dump(ind);
+        ck(strip_ws(s) == flat_ref, "N1 缩进档只加空白，字节与内核紧凑输出一致");
+        ck(doc::parse(s).valid(), "N2 缩进输出可回读");
+      }
+      value vv = value::parse(t);
+      const std::string mflat = strip_ws(vv.dump());
+      for (int ind : {0, 1, 3}) {
+        ck(strip_ws(vv.dump(ind)) == mflat, "N3 可变树同一条规则");
+      }
+    }
+  }
+
   if (bad == 0) std::printf("写口门禁通过\n");
   else std::printf("写口门禁失败 %d 项\n", bad);
   return bad ? 1 : 0;
