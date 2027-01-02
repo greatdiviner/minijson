@@ -12,6 +12,14 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Not released yet; everything below is on `master` and covered by the 19 gates.
 
+### Fixed (the missing RapidJSON ratio)
+
+- **RapidJSON had a timing column but no speed-up column.** Every other participant had one
+  (`vs nlohmann`, `vs simdjson`, `vs kernel`), so its row forced the reader to divide by hand.
+  All four tables in both languages now carry `vs RapidJSON` / `对 RapidJSON` in the same place,
+  computed from the same medians already in the table: parse **1.13×–5.04×**, parse + walk
+  **1.10×–4.05×**, compact write **2.25×–7.76×**, indent-2 write **1.97×–5.19×**.
+
 ### Fixed (threshold of one sub-10 ns row)
 
 - **`v["k"] = 1` (key looked up every time) no longer fails the perf gate on fast runners.**

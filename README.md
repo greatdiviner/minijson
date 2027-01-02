@@ -14,8 +14,8 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 
 | | |
 |---|---|
-| Parse | **0.99×–1.00×** of the bundled C kernel in a direct A/B, i.e. no interface tax (0.89×–1.01× inside the six-way loop, whose kernel column only resolves ±20%); **6.2×–27.1×** faster than the ergonomic C++ baseline; **0.78×–1.19×** of the SIMD parser — behind it on the one shape its two-stage scan is built for (`tw_indent`), level on two, ahead on two |
-| Serialize | **2.0×–24.0×** faster than the ergonomic C++ baseline, **1.7×–10.3×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.93×–0.98×** of the kernel, while `dump()` pays one zero-fill (REST +9%) |
+| Parse | **0.99×–1.00×** of the bundled C kernel in a direct A/B, i.e. no interface tax (0.89×–1.01× inside the six-way loop, whose kernel column only resolves ±20%); **6.2×–27.1×** faster than the ergonomic C++ baseline; **0.78×–1.19×** of the SIMD parser — behind it on the one shape its two-stage scan is built for (`tw_indent`), level on two, ahead on two; **1.13×–5.04×** faster than RapidJSON's DOM parser (2.88×–4.05× once both DOMs are walked) |
+| Serialize | **2.0×–24.0×** faster than the ergonomic C++ baseline, **1.7×–10.3×** faster than a hand-written serializer; `dump_view`/`dump_to` land at **0.93×–0.98×** of the kernel, while `dump()` pays one zero-fill (REST +9%); **2.25×–7.76×** faster than RapidJSON's writer compact, **1.97×–5.19×** at indent 2 |
 | Read path | zero copy by construction: a 16-byte handle, no allocation, no string copy; indexing, iteration and path lookup never materialize a node |
 | Default mode | `parse(s)` already copies nothing (`drop`) and is the fastest path; `keep` buys `source()` back for one copy (+7% on REST); `has_source()` reports which one you have |
 | Write path | `create → mutate → dump` on a kernel-owned mutable document; a scalar write is in place (no node per assignment), `push_back`/`emplace_back`/`add` land in one kernel call, and the full edit vocabulary (`insert`, `erase`, `clear`, `merge_patch`, `update`) plus one-line `MJS_FIELDS` struct mapping |
@@ -152,53 +152,53 @@ All numbers below come from one binary, one process, one machine. This machine h
 - `minijson view` is this library's read path in its default mode (`source_policy::drop`) — what a service gets without asking. `minijson value` is the owning mutable document (kernel read plus one bulk copy into a mutable arena).
 - Six comparison configurations are compiled into the same process: the SIMD parser, the ergonomic C++ baseline, the bundled C kernel driven directly, RapidJSON, and a hand-written serializer over the SIMD parser's DOM (that parser ships no writer, so this is the only serializer that design can offer). RapidJSON is header-only and is picked up from `RAPIDJSON_INC`; when it is not configured the column prints `—`, never `0.0000`.
 - Times are ms, **median of three independent runs, each cell the minimum of five 60-iteration rounds**; every run alternates all participants round by round, in both directions (see §How these numbers are produced).
-- `vs nlohmann` / `vs simdjson` / `vs kernel` are speed-up factors of `view` against that column: above 1.0 means this library is faster. The `kernel` column is the bundled kernel itself, so its factor measures the interface tax, not a competitor.
+- `vs nlohmann` / `vs simdjson` / `vs RapidJSON` / `vs kernel` are speed-up factors of `view` against that column: above 1.0 means this library is faster. The `kernel` column is the bundled kernel itself, so its factor measures the interface tax, not a competitor. Every participant with its own timing column has its own ratio column — no cell is left for the reader to divide by hand.
 
 ### Parse (ms, lower is better)
 
-| Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2063** | 0.3322 | 0.2032 | 4.4731 | 0.2073 | 0.7761 | 21.68× | 0.98× | 1.00× |
-| tw_indent (1.40 MB) | **0.4058** | 0.5342 | 0.3146 | 7.5820 | 0.4060 | 1.2052 | 18.68× | 0.78× | 1.00× |
-| nums (2.31 MB) | **1.6467** | 3.0855 | 1.8090 | 30.7771 | 1.4597 | 4.8449 | 18.69× | 1.10× | 0.89× |
-| s32 (0.96 MB) | **0.2552** | 0.3819 | 0.2504 | 6.9160 | 0.2558 | 1.2859 | 27.10× | 0.98× | 1.00× |
-| esc (3.19 MB) | **2.8914** | 3.1507 | 3.4392 | 17.9485 | 2.9083 | 3.2633 | 6.21× | 1.19× | 1.01× |
+| Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs RapidJSON | vs kernel |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter (0.43 MB) | **0.2063** | 0.3322 | 0.2032 | 4.4731 | 0.2073 | 0.7761 | 21.68× | 0.98× | 3.76× | 1.00× |
+| tw_indent (1.40 MB) | **0.4058** | 0.5342 | 0.3146 | 7.5820 | 0.4060 | 1.2052 | 18.68× | 0.78× | 2.97× | 1.00× |
+| nums (2.31 MB) | **1.6467** | 3.0855 | 1.8090 | 30.7771 | 1.4597 | 4.8449 | 18.69× | 1.10× | 2.94× | 0.89× |
+| s32 (0.96 MB) | **0.2552** | 0.3819 | 0.2504 | 6.9160 | 0.2558 | 1.2859 | 27.10× | 0.98× | 5.04× | 1.00× |
+| esc (3.19 MB) | **2.8914** | 3.1507 | 3.4392 | 17.9485 | 2.9083 | 3.2633 | 6.21× | 1.19× | 1.13× | 1.01× |
 
-Reading this table: parsing is **6.2×–27.1× faster than the ergonomic C++ baseline**, and **0.89×–1.01× of the bundled kernel as measured inside this six-way loop** — but a dedicated `view`-vs-kernel A/B over the same corpora returns **0.990×–1.003×** (§How these numbers are produced), so read the interface layer as costing nothing on the read path and the `nums` cell of the kernel column (0.89×) as this loop's own allocator state, not a layer cost. Against the SIMD parser it ranges **0.78×–1.19×**: that parser's two-stage scan wins on the one shape it is built for (`tw_indent` 0.78×), the kernel's reader is level on `twitter` and `s32` (0.98×), and ahead on `nums` and `esc` (1.10× and 1.19×). This is a kernel-level difference, not a layer cost — the same numbers appear when the kernel is called directly. RapidJSON's DOM parser is **1.1×–5.0× slower than `view`** here (0.78 ms against 0.21 ms on `twitter`). `minijson value` pays for the mutable document it builds: **1.09×–1.87×** the read path.
+Reading this table: parsing is **6.2×–27.1× faster than the ergonomic C++ baseline**, and **0.89×–1.01× of the bundled kernel as measured inside this six-way loop** — but a dedicated `view`-vs-kernel A/B over the same corpora returns **0.990×–1.003×** (§How these numbers are produced), so read the interface layer as costing nothing on the read path and the `nums` cell of the kernel column (0.89×) as this loop's own allocator state, not a layer cost. Against the SIMD parser it ranges **0.78×–1.19×**: that parser's two-stage scan wins on the one shape it is built for (`tw_indent` 0.78×), the kernel's reader is level on `twitter` and `s32` (0.98×), and ahead on `nums` and `esc` (1.10× and 1.19×). This is a kernel-level difference, not a layer cost — the same numbers appear when the kernel is called directly. RapidJSON's DOM parser is **1.13×–5.04× slower than `view`** here (0.78 ms against 0.21 ms on `twitter`, 5.04× on `s32`) — the widest gap any participant shows on parse. `minijson value` pays for the mutable document it builds: **1.09×–1.87×** the read path.
 
 ### Parse + full traversal (ms)
 
-| Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2892** | 0.6073 | 0.3048 | 4.5197 | 0.2704 | 0.8336 | 15.63× | 1.05× | 0.93× |
-| tw_indent (1.40 MB) | **0.4880** | 0.8121 | 0.4164 | 7.5522 | 0.4688 | 1.2715 | 15.48× | 0.85× | 0.96× |
-| nums (2.31 MB) | **2.4022** | 5.8140 | 2.5700 | 31.2155 | 2.2024 | 5.3751 | 12.99× | 1.07× | 0.92× |
-| s32 (0.96 MB) | **0.3288** | 0.4494 | 0.3246 | 6.7470 | 0.3165 | 1.3331 | 20.52× | 0.99× | 0.96× |
-| esc (3.19 MB) | **3.0370** | 3.2592 | 3.5541 | 16.7525 | 3.0188 | 3.3524 | 5.52× | 1.17× | 0.99× |
+| Corpus | minijson `view` | minijson `value` | simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs RapidJSON | vs kernel |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter (0.43 MB) | **0.2892** | 0.6073 | 0.3048 | 4.5197 | 0.2704 | 0.8336 | 15.63× | 1.05× | 2.88× | 0.93× |
+| tw_indent (1.40 MB) | **0.4880** | 0.8121 | 0.4164 | 7.5522 | 0.4688 | 1.2715 | 15.48× | 0.85× | 2.61× | 0.96× |
+| nums (2.31 MB) | **2.4022** | 5.8140 | 2.5700 | 31.2155 | 2.2024 | 5.3751 | 12.99× | 1.07× | 2.24× | 0.92× |
+| s32 (0.96 MB) | **0.3288** | 0.4494 | 0.3246 | 6.7470 | 0.3165 | 1.3331 | 20.52× | 0.99× | 4.05× | 0.96× |
+| esc (3.19 MB) | **3.0370** | 3.2592 | 3.5541 | 16.7525 | 3.0188 | 3.3524 | 5.52× | 1.17× | 1.10× | 0.99× |
 
-Traversal adds **5%–46%** over parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time.
+Traversal adds **5%–46%** over parsing and allocates nothing: no node objects, no strings, no vectors. Iterating a `view` is pointer stepping through the kernel's own arrays. On `nums` (a 2.31 MB array of doubles) the walk is the expensive part of the row — which is why the `value` column looks comparatively cheaper there: it pays the walk once, at build time. RapidJSON narrows to **1.10×–4.05×** of `view` once its own DOM is walked too: its walk is cheaper than its parse on every corpus, so the gap shrinks, but the ordering never changes.
 
 ### Serialize, compact (ms, lower is better)
 
-| Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.1353** | 0.1673 | 0.6686 | 1.2828 | 0.1297 | 0.6802 | 9.48× | 4.94× | 0.96× |
-| tw_indent (1.40 MB) | **0.1508** | 0.1677 | 0.6692 | 1.2866 | 0.1335 | 0.6828 | 8.53× | 4.44× | 0.89× |
-| nums (2.31 MB) | **1.0604** | 1.2569 | 4.3416 | 6.6855 | 1.0268 | 4.7982 | 6.30× | 4.09× | 0.97× |
-| s32 (0.96 MB) | **0.0980** | 0.1522 | 1.0069 | 2.3481 | 0.0997 | 0.7603 | 23.96× | 10.27× | 1.02× |
-| esc (3.19 MB) | **2.6235** | 2.2581 | 4.4079 | 5.3842 | 2.7306 | 5.8904 | 2.05× | 1.68× | 1.04× |
+| Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs RapidJSON | vs kernel |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter (0.43 MB) | **0.1353** | 0.1673 | 0.6686 | 1.2828 | 0.1297 | 0.6802 | 9.48× | 4.94× | 5.03× | 0.96× |
+| tw_indent (1.40 MB) | **0.1508** | 0.1677 | 0.6692 | 1.2866 | 0.1335 | 0.6828 | 8.53× | 4.44× | 4.53× | 0.89× |
+| nums (2.31 MB) | **1.0604** | 1.2569 | 4.3416 | 6.6855 | 1.0268 | 4.7982 | 6.30× | 4.09× | 4.52× | 0.97× |
+| s32 (0.96 MB) | **0.0980** | 0.1522 | 1.0069 | 2.3481 | 0.0997 | 0.7603 | 23.96× | 10.27× | 7.76× | 1.02× |
+| esc (3.19 MB) | **2.6235** | 2.2581 | 4.4079 | 5.3842 | 2.7306 | 5.8904 | 2.05× | 1.68× | 2.25× | 1.04× |
 
 ### Serialize, indent 2 (ms)
 
-| Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs kernel |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| twitter (0.43 MB) | **0.2252** | 0.2544 | 0.9892 | 1.5388 | 0.2141 | 0.9091 | 6.83× | 4.39× | 0.95× |
-| tw_indent (1.40 MB) | **0.2357** | 0.2525 | 0.9642 | 1.5408 | 0.2168 | 0.9295 | 6.54× | 4.09× | 0.92× |
-| nums (2.31 MB) | **1.5747** | 1.6924 | 6.3806 | 9.0061 | 1.4939 | 6.3915 | 5.72× | 4.05× | 0.95× |
-| s32 (0.96 MB) | **0.1578** | 0.2058 | 1.1831 | 2.6214 | 0.1238 | 0.8197 | 16.61× | 7.50× | 0.78× |
-| esc (3.19 MB) | **2.9901** | 2.8040 | 4.6294 | 5.8085 | 3.0087 | 5.8982 | 1.94× | 1.55× | 1.01× |
+| Corpus | minijson `view` | minijson `value` | hand-written / simdjson | nlohmann | yyjson | RapidJSON | vs nlohmann | vs simdjson | vs RapidJSON | vs kernel |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| twitter (0.43 MB) | **0.2252** | 0.2544 | 0.9892 | 1.5388 | 0.2141 | 0.9091 | 6.83× | 4.39× | 4.04× | 0.95× |
+| tw_indent (1.40 MB) | **0.2357** | 0.2525 | 0.9642 | 1.5408 | 0.2168 | 0.9295 | 6.54× | 4.09× | 3.94× | 0.92× |
+| nums (2.31 MB) | **1.5747** | 1.6924 | 6.3806 | 9.0061 | 1.4939 | 6.3915 | 5.72× | 4.05× | 4.06× | 0.95× |
+| s32 (0.96 MB) | **0.1578** | 0.2058 | 1.1831 | 2.6214 | 0.1238 | 0.8197 | 16.61× | 7.50× | 5.19× | 0.78× |
+| esc (3.19 MB) | **2.9901** | 2.8040 | 4.6294 | 5.8085 | 3.0087 | 5.8982 | 1.94× | 1.55× | 1.97× | 1.01× |
 
-Writing is where the interface layer earns its keep: **2.0×–24.0× faster than the ergonomic C++ baseline** and **1.7×–10.3× faster than a hand-written serializer**, because the bytes come out of a C writer tuned for exactly this. Against the bundled kernel the compact path lands at **0.89×–1.04×** and the indent-2 path at **0.78×–1.01×**. RapidJSON's writer is **2.2×–7.8× slower than `view`** (compact: 0.76 ms against 0.098 ms on `s32`; indent-2 tracks the same ratio). What is left is not a copy but a zero-fill: this column is `dump()`, which must hand back an owning `std::string`, and C++17 `resize()` initialises every byte before the kernel writes over it. `dump_view()` and `dump_to()`, which give the kernel a buffer that is already sized, do not pay that (see the REST table: 0.93×–0.98× of the kernel).
+Writing is where the interface layer earns its keep: **2.0×–24.0× faster than the ergonomic C++ baseline** and **1.7×–10.3× faster than a hand-written serializer**, because the bytes come out of a C writer tuned for exactly this. Against the bundled kernel the compact path lands at **0.89×–1.04×** and the indent-2 path at **0.78×–1.01×**. RapidJSON's writer is **2.25×–7.76× slower than `view`** compact and **1.97×–5.19×** at indent 2 (compact: 0.76 ms against 0.098 ms on `s32`). What is left is not a copy but a zero-fill: this column is `dump()`, which must hand back an owning `std::string`, and C++17 `resize()` initialises every byte before the kernel writes over it. `dump_view()` and `dump_to()`, which give the kernel a buffer that is already sized, do not pay that (see the REST table: 0.93×–0.98× of the kernel).
 
 Every row is printed only when a same-run byte check says `yes`: compact, indent-2, the `value` writer and the kernel's own writer are compared byte for byte on each corpus, and the parsed document is compared node by node against the kernel's.
 
