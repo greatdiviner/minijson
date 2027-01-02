@@ -12,6 +12,23 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Not released yet; everything below is on `master` and covered by the 19 gates.
 
+### Fixed (the missing RapidJSON column)
+
+- **`dev/bench.cpp` printed `0.0000` for a participant that was not compiled in, and one of
+  those zeros had been copied into the README as if it were a time.** Every comparison column
+  (nlohmann, yyjson, RapidJSON) now prints `—` when the header is absent, so an absent
+  participant can no longer be mistaken for an infinitely fast one.
+- **The RapidJSON column now carries real numbers.** All four performance tables were
+  regenerated from three full runs with RapidJSON 1.1.0 compiled into the same binary
+  (`RAPIDJSON_INC=<dir>`), and the prose ranges moved with them: RapidJSON's DOM parser is
+  1.1×–5.0× slower than `view` on parse and its writer 2.2×–7.8× slower on serialize.
+  `dump()` vs kernel is now quoted as 0.89×–1.04× compact / 0.78×–1.01× indent-2, and the
+  `value` document at 1.09×–1.87× the read path.
+- **The interface-tax claim now quotes a direct A/B, not the six-way loop.** The loop's kernel
+  column reported 0.89× on `nums` while a two-participant `view`-vs-kernel A/B over the same
+  corpora returns **0.990×–1.003×**; both numbers are now in the README, with the loop's
+  ±10%–20% resolution stated so the 0.89× cell cannot be read as a layer cost.
+
 ### Fixed (measurement and the gate that reads it)
 
 - **The struct-mapping row in the write-side table was measuring the kernel's arena, not

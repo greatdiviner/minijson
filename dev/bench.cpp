@@ -697,17 +697,30 @@ int main(int argc, char** argv) {
     printf("   view* = mjs::doc::parse(..., source_policy::drop)，生产推荐口径\n");
     printf("%-12s %9s %9s %9s %9s %9s %9s   %8s %8s %8s\n", "ms", "view*", "value", "simdjson",
            "nlohmann", "yyjson", "rapidjson", "v/sj", "v/nl", "v/yy");
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "parse",
-           t_v_p, t_val_p, t_sj_p, t_nl_p, t_yy_p, t_rj_p,
+    // 没编进来的对照列打 “—”，绝不打 0.0000 —— 零值会被当成"极快"，也会被抄进 README。
+    auto cell = [](double v, bool have) {
+      char b[16];
+      if (have) std::snprintf(b, sizeof b, "%.4f", v);
+      else std::snprintf(b, sizeof b, "—");
+      return std::string(b);
+    };
+    const bool have_nl = MJ_HAVE_NLOHMANN != 0, have_yy = MJ_HAVE_YYJSON != 0,
+               have_rj = MJ_HAVE_RAPIDJSON != 0;
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %+7.2f%% %6.1fx %6.1fx\n", "parse",
+           cell(t_v_p, true).c_str(), cell(t_val_p, true).c_str(), cell(t_sj_p, true).c_str(),
+           cell(t_nl_p, have_nl).c_str(), cell(t_yy_p, have_yy).c_str(), cell(t_rj_p, have_rj).c_str(),
            100.0 * (t_v_p / t_sj_p - 1), t_nl_p / t_v_p, t_yy_p / t_v_p);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "parse+scan",
-           t_v_n, t_val_n, t_sj_n, t_nl_n, t_yy_n, t_rj_n,
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %+7.2f%% %6.1fx %6.1fx\n", "parse+scan",
+           cell(t_v_n, true).c_str(), cell(t_val_n, true).c_str(), cell(t_sj_n, true).c_str(),
+           cell(t_nl_n, have_nl).c_str(), cell(t_yy_n, have_yy).c_str(), cell(t_rj_n, have_rj).c_str(),
            100.0 * (t_v_n / t_sj_n - 1), t_nl_n / t_v_n, t_yy_n / t_v_n);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "ser compact",
-           t_v_c, t_val_c, t_raw_c, t_nl_c, t_yy_c, t_rj_c,
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %+7.2f%% %6.1fx %6.1fx\n", "ser compact",
+           cell(t_v_c, true).c_str(), cell(t_val_c, true).c_str(), cell(t_raw_c, true).c_str(),
+           cell(t_nl_c, have_nl).c_str(), cell(t_yy_c, have_yy).c_str(), cell(t_rj_c, have_rj).c_str(),
            100.0 * (t_v_c / t_raw_c - 1), t_nl_c / t_v_c, t_yy_c / t_v_c);
-    printf("%-12s %9.4f %9.4f %9.4f %9.4f %9.4f %9.4f   %+7.2f%% %6.1fx %6.1fx\n", "ser indent2",
-           t_v_i, t_val_i, t_raw_i, t_nl_i, t_yy_i, t_rj_i,
+    printf("%-12s %9s %9s %9s %9s %9s %9s   %+7.2f%% %6.1fx %6.1fx\n", "ser indent2",
+           cell(t_v_i, true).c_str(), cell(t_val_i, true).c_str(), cell(t_raw_i, true).c_str(),
+           cell(t_nl_i, have_nl).c_str(), cell(t_yy_i, have_yy).c_str(), cell(t_rj_i, have_rj).c_str(),
            100.0 * (t_v_i / t_raw_i - 1), t_nl_i / t_v_i, t_yy_i / t_v_i);
     printf("  minify(ref) %9.4f   GB/s parse: view %.2f  simdjson %.2f  nlohmann %.2f  yyjson %.2f  rapidjson %.2f\n",
            t_min_c, mb / t_v_p, mb / t_sj_p, mb / t_nl_p, t_yy_p ? mb / t_yy_p : 0, t_rj_p ? mb / t_rj_p : 0);
