@@ -1439,7 +1439,9 @@ int main(int argc, char** argv) {
     CHECK(v["r"].as<double>() == 2.5);
     CHECK(v["r"].as<float>() == 2.5f);
     CHECK(v["b"].as<bool>());
-    CHECK(v["b"].as<int>() == 1);                                    // bool → 数值
+    // bool 不是数值：两个层都回默认值（曾经可变层把 true 读成 1，只读层回 def，两层口径不一）
+    CHECK(v["b"].as<int>(0) == 0);
+    CHECK(v["b"].as<double>(0.5) == 0.5);
     CHECK(v["i"].as<bool>(false) == false);                          // 数值不转 bool
     CHECK(v["s"].sv() == "txt");
     CHECK(v["s"].as<std::string>() == "txt");
@@ -1694,6 +1696,40 @@ int main(int argc, char** argv) {
     // 8) 泛型：一个模板函数吃三种接收者，答案必须相同
     CHECK_STR(canon_of(d), canon_of(v));
     CHECK_STR(canon_of(v), canon_of(val));
+  }
+
+  // 9) 标量读取的"同值"必须逐格成立：九个种类 × 六种 as<T> × sv。
+  //    as<T> 的契约是"给我这个 T，给不了就回 def"——两层不许一格宽一格严
+  //    （曾经 view 的 as<bool> 只认 bool、value_ref 也认，但 value_ref 的 int32 越界
+  //    是 static_cast 静默回绕，view 是回 def；这条把两边钉成同一口径）。
+  {
+    const char* bodies[] = {"null", "true", "false", "-7", "7", "4294967296",
+                            "1.5", "\"s\"", "[1,2]", "{\"a\":1}"};
+    for (const char* bd : bodies) {
+      auto dd = mjs::doc::parse(bd);
+      CHECK(dd.valid());
+      const mjs::view vv = dd.root();
+      const mjs::value mv = dd.to_value();
+      CHECK(vv.as<bool>(false) == mv.as<bool>(false));
+      CHECK(vv.as<int32_t>(-1) == mv.as<int32_t>(-1));     // 越界回 -1，不静默回绕
+      CHECK(vv.as<uint32_t>(9) == mv.as<uint32_t>(9));
+      CHECK(vv.as<int64_t>(-1) == mv.as<int64_t>(-1));
+      CHECK(vv.as<uint64_t>(9) == mv.as<uint64_t>(9));
+      CHECK(vv.as<double>(0.5) == mv.as<double>(0.5));
+      CHECK(vv.as<std::string>("d") == mv.as<std::string>("d"));
+      CHECK(vv.sv("d") == mv.sv("d"));
+    }
+    // 定点：2^32 既不是 bool，也装不进 int32 —— 三个接收者都要回默认值
+    auto dn = mjs::doc::parse("4294967296");
+    const mjs::value dv = dn.to_value();
+    CHECK(dn.root().as<bool>(false) == false);
+    CHECK(dn.root().as<int32_t>(-1) == -1);
+    CHECK(dv.as<bool>(false) == false);
+    CHECK(dv.as<int32_t>(-1) == -1);
+    // const 接收者只能读：句柄是 const value_ref，写它必须是编译期错误（api_gate 钉住）
+    const mjs::value& cv = dv;
+    CHECK(cv["x"].as<int64_t>(-5) == -5);
+    CHECK(cv[0].as<int64_t>(-5) == -5);
   }
 
   // =========================================================================

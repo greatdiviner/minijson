@@ -106,9 +106,69 @@ static_assert(std::is_same_v<decltype(mjs::parse_opts{}.cs), mjs::comments>, "pa
 static_assert(mjs::parse_opts{}.policy == mjs::source_policy::drop &&
               mjs::parse_opts{}.cs == mjs::comments::reject,
               "parse_opts 的默认值必须是 drop + reject（默认档 = 推荐用法）");
-// 注释是能力不是风格：读侧写侧都要能开（1.0.0 之前 doc 开不了，是缺口）
+// 注释是能力不是风格：读侧写侧都要能开（1.0.0 之前 doc 开不了，是缺口）。
+// 但每个类型只收它真的会用的开关：
+//   doc  —— 两开关都要（policy 决定 source() 能不能回放、cs 决定放不放注释），收结构体
+//   value —— 只有 cs 有意义（树本来就在自己的 arena 里，没有源文本），只收 comments
 static_assert(has_opts_parse<mjs::doc>::value, "doc::parse 要收 parse_opts（含 comments）");
-static_assert(has_opts_parse<mjs::value>::value, "value::parse 要收 parse_opts");
+static_assert(has_opts_parse<mjs::value>::value,
+              "value::parse 要收 parse_opts（只取 cs，policy 被忽略是写在文档里的契约）");
+// 本批新增的四条规则要自己一段探测宏（上面的 MJS_HAS 已经 #undef）
+template <class T, class = void> struct MJS_HAS2_impl : std::false_type {};
+#define MJS_HAS2(name, expr) \
+  template <class T, class = void> struct name : std::false_type {}; \
+  template <class T> struct name<T, std::void_t<decltype(expr)>> : std::true_type {}; \
+  static_assert(true, "")
+MJS_HAS2(has_parse_err_plain, T::parse(std::declval<std::string_view>(), std::declval<mjs::err&>()));
+MJS_HAS2(has_reload_err_plain, std::declval<T&>().reload(std::declval<std::string_view>(), std::declval<mjs::err&>()));
+MJS_HAS2(has_parse_err_sp, T::parse(std::declval<std::string_view>(), std::declval<mjs::err&>(),
+                                   std::declval<mjs::source_policy>()));
+MJS_HAS2(has_reload_err_sp, std::declval<T&>().reload(std::declval<std::string_view>(), std::declval<mjs::err&>(),
+                                                     std::declval<mjs::source_policy>()));
+MJS_HAS2(has_parse_badpos_sp, T::parse(std::declval<std::string_view>(), std::declval<mjs::err&>(),
+                                      std::declval<size_t&>(), std::declval<mjs::source_policy>()));
+MJS_HAS2(has_parse_opts4, T::parse(std::declval<std::string_view>(), std::declval<mjs::err&>(),
+                                  std::declval<size_t&>(), std::declval<const mjs::parse_opts&>()));
+MJS_HAS2(has_i64, std::declval<const T&>().i64(std::declval<int64_t>()));
+MJS_HAS2(has_u64, std::declval<const T&>().u64(std::declval<uint64_t>()));
+MJS_HAS2(has_dbl, std::declval<const T&>().dbl(std::declval<double>()));
+MJS_HAS2(has_bl, std::declval<const T&>().bl(std::declval<bool>()));
+#undef MJS_HAS2
+// 诊断形态只收结构体：带 err / bad_pos 的入口不再各复制一份 source_policy 简写，
+// 否则"诊断 × 开关"就是 2×2 个名字（这曾经是 8 个重载的来源）。
+static_assert(!has_parse_err_sp<mjs::doc>::value, "doc::parse(s, ec, sp) 不该存在：诊断形态收 parse_opts");
+static_assert(!has_reload_err_sp<mjs::doc>::value, "doc::reload(s, ec, sp) 不该存在：诊断形态收 parse_opts");
+static_assert(!has_parse_badpos_sp<mjs::doc>::value, "doc::parse(s, ec, bp, sp) 不该存在：诊断形态收 parse_opts");
+static_assert(has_parse_opts4<mjs::doc>::value, "doc::parse(s, ec, bp, opts) 必须有：唯一带偏移的入口");
+static_assert(has_parse_err_plain<mjs::doc>::value && has_reload_err_plain<mjs::doc>::value,
+              "doc::parse(s, ec) 与 doc::reload(s, ec) 必须保留：最常见的那一格不给简写就是倒退");
+
+
+// 标量读取对外只有一个名字：as<T>(def)。i64/u64/dbl/bl 是四个类型各自的私有分支实现，
+// 谁都不许把它们摆到公开面上（曾经 view 与 value_ref 各有一套私有拼法 i64 / i64_）。
+static_assert(!has_i64<mjs::view>::value && !has_u64<mjs::view>::value && !has_dbl<mjs::view>::value &&
+              !has_bl<mjs::view>::value, "view 不该公开 i64/u64/dbl/bl：公开名只有 as<T>()");
+static_assert(!has_i64<mjs::value_ref>::value && !has_u64<mjs::value_ref>::value &&
+              !has_dbl<mjs::value_ref>::value && !has_bl<mjs::value_ref>::value,
+              "value_ref 不该公开 i64/u64/dbl/bl");
+static_assert(!has_i64<mjs::value>::value && !has_u64<mjs::value>::value && !has_dbl<mjs::value>::value &&
+              !has_bl<mjs::value>::value, "value 不该公开 i64/u64/dbl/bl");
+static_assert(!has_i64<mjs::doc>::value && !has_u64<mjs::doc>::value, "doc 不该公开 i64/u64");
+
+// const 的对象只能拿到只读句柄：写它必须是编译错误，不是运行期才炸，也不是悄悄改树。
+static_assert(std::is_same_v<decltype(std::declval<const mjs::value&>()[std::declval<std::string_view>()]),
+                             const mjs::value_ref>,
+              "const value 的 [] 必须返回 const value_ref");
+static_assert(std::is_same_v<decltype(std::declval<const mjs::value_ref&>()[size_t(0)]),
+                             const mjs::value_ref>,
+              "const value_ref 的 [] 必须返回 const value_ref");
+static_assert(!std::is_assignable_v<
+                  decltype(std::declval<const mjs::value&>()[std::declval<std::string_view>()]), int>,
+              "const value 的 [] 结果不可赋值：const 对象不可写");
+// to_value 的右值形态：移动而不是深拷贝
+static_assert(std::is_same_v<decltype(std::declval<mjs::value&&>().to_value()), mjs::value>,
+              "value::to_value() && 必须返回值（移动），不是 const&");
+
 // 就地重解析与就地解析对称：parse_insitu 有，reload 侧就必须有 reload_insitu
 static_assert(has_reload_insitu<mjs::doc>::value, "doc::reload_insitu 要有（与 parse_insitu 对称）");
 static_assert(!has_reload_insitu<mjs::value>::value,

@@ -22,7 +22,7 @@ Nothing in this document is a claim you have to take on faith. The benchmarks, t
 | Ease of use | 18 scenarios compared line by line against the ergonomic C++ baseline: **none needs more code**, 7 read the same, 11 are shorter or stricter |
 | Dependency | one header plus one bundled C file; no package manager, no kernel version to match |
 | Footprint | `view` 16 B, `value_ref` 16 B, `value` 8 B (it owns a document, not a node tree), `doc` 56 B, `path` 32 B; C++17 or later; `-fno-exceptions -fno-rtti` buildable |
-| Evidence | **659** runtime assertion sites + **82** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 639** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
+| Evidence | **675** runtime assertion sites + **96** compile-time assertions (`bash dev/assert_count.sh` recounts them); **5 022 870** checks in the conformance run alone; **1 542** method × handle × kind cells; 10 benchmark corpora (12.6 MB) + 14 real-protocol payloads (300 KB, 7 519 nodes) + 125 fuzz inputs; 3-way differential; ASan + TSan + UBSan; 32-bit; 3 compilers; **19** gates plus a perf gate; 9 CI jobs |
 
 ## Why this library
 
@@ -471,6 +471,13 @@ Tally: **7 read the same, 11 are shorter or stricter, 0 need more code.** Where 
 
 Where a row is blank the operation does not exist, rather than existing and failing at runtime; this table has no blanks left. One nuance applies to `dump_to(char*, cap)`: while writing, the kernel keeps its container-offset stack at the **end** of your buffer, so the single-write path wants `cap >= output + 8 × nesting + 16`. Sized to the output alone the call still returns the right bytes, but it pays a second pass (≈120 ns against 79 ns on the sample below); `dump_to(std::string&)` has no such rule because the string grows for you.
 
+Four rules keep it one-to-one rather than merely parallel:
+
+- **Scalar reads have exactly one public name: `as<T>(def)`.** The `i64`/`u64`/`dbl`/`bl` helpers are private branch implementations on every receiver, with one shared contract: `bool` comes only from a bool node, an out-of-range integer returns your default instead of wrapping, and `as<std::string>` materialises while `sv()` borrows. The gates compare the read-only and mutable layers cell by cell over nine node kinds.
+- **A const receiver hands out a read-only handle.** `const value& j; j["a"] = 1;` is a compile-time error, because the const subscript returns `const value_ref`; reading through it is unchanged. Sharing the same type keeps the two layers at one name each instead of adding a fifth "read-only mutable node".
+- **`to_value()` has an rvalue form.** `std::move(v).to_value()` moves the arena instead of deep-copying it; the lvalue form still returns `const value&` at zero cost.
+- **Diagnostics take the struct; only the plain call takes the short flag.** `doc::parse(s, sp)` exists for the one-flag call; anything asking for `err` or `bad_pos` passes `parse_opts`, so "diagnostic × flag" does not multiply into an overload per combination. `value` accepts `comments` (its tree has no source text to keep) and also accepts `parse_opts` for shape symmetry, using `cs` only.
+
 ## Semantics worth knowing
 
 - **`source()` returns the text you handed in** (after BOM stripping) only when you asked for `keep`. `parse` defaults to `drop`, so `source()` is empty and `has_source()` is false — that is the copy you did not make. Query `has_source()` instead of remembering which overload you called.
@@ -497,7 +504,7 @@ This library does not claim to be bug-free — no library can, and a README that
 
 | Claim | Evidence in the repository | How to re-run it |
 | --- | --- | --- |
-| The API is exercised, not sampled | 659 runtime assertion sites and 82 compile-time assertions; the conformance run alone executes **5 022 639** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
+| The API is exercised, not sampled | 675 runtime assertion sites and 96 compile-time assertions; the conformance run alone executes **5 022 870** checks per run, zero failures | `dev/gate.sh` steps 10, 18; `dev/assert_count.sh` |
 | Write verbs behave, not just compile | in-place assignment keeps the node address, `merge_patch` is checked against the whole RFC 7396 table, `MJS_FIELDS` round-trips, iteration by reference edits the document | `dev/gate.sh` step 18 |
 | No method is tested on only its easy input | **1 542** cells: every read-only method × 8 JSON kinds × 4 handle types, each cell executed and its defined result asserted | `dev/gate.sh` step 17 |
 | Correctness on real shapes, not toys | 10 benchmark corpora (12.6 MB: unicode, escapes, floats, deep nesting, a 2 MB string, a 100 000-element array) + 125 fuzz inputs | `dev/gate.sh` step 10 |
@@ -527,7 +534,7 @@ Nineteen gates, all of which must pass, and all of which pass on the committed t
 07. The kernel dependency is explicit (`#include "yyjson.h"`), not accidental.
 08. `api_gate` — the naming contract: every documented name exists, every removed alias fails to compile, one read-only algorithm must accept both `view` and `value_ref`, and `value` must expose `valid()` while `doc` must not expose `ok()`.
 09. CMake reads the version from a single source of truth (`MJ_GATE_CMAKE=1` also builds and runs `ctest`).
-10. `conformance` — the largest block of those assertion sites: 5 022 639 checks, 10 corpora + 125 fuzz inputs, zero failures.
+10. `conformance` — the largest block of those assertion sites: 5 022 870 checks, 10 corpora + 125 fuzz inputs, zero failures.
 11. The concurrency contract under ThreadSanitizer.
 12. AddressSanitizer over the whole conformance run.
 13. Every API call printed in this README, and both sides of S1–S6, actually compile.

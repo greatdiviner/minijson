@@ -12,6 +12,34 @@ adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 Not released yet; everything below is on `master` and covered by the 19 gates.
 
+### Changed (interface surface: four rules, one meaning per name)
+
+- **Scalar reads have one public name: `as<T>(def)`.** `i64`/`u64`/`dbl`/`bl` are private
+  branch implementations on `view` and `value_ref`; the mutable layer's helpers lost their
+  `i64_`/`u64_`/`dbl_` spelling and gained the same `bl`, so the two layers now read the same
+  code. `value` exposes only `as<T>()`/`sv()`.
+- **`as<T>` no longer converts across families on the mutable side.** `true` read as `int`
+  used to give `1`; it now returns your default, matching the read-only layer (and nlohmann,
+  which throws). `int32_t` overflow used to wrap through `static_cast`; it now returns your
+  default, matching the read-only layer. Both differences are the "never silently wrap"
+  contract already documented for `view`.
+- **A `const` receiver hands out a read-only handle.** `const value&` / `const value_ref`
+  subscripts now return `const value_ref`, so `j["a"] = 1` on a const object is a
+  compile-time error instead of a silent write. Reading through it is unchanged, and the
+  surface gains no fifth type.
+- **`value::to_value() &&`** moves the arena instead of deep-copying it; the `const&` form
+  still returns the reference at zero cost.
+- **Diagnostics take the struct.** `doc::parse(s, ec, sp)`, `doc::parse(s, ec, bp, sp)` and
+  the two `reload` twins are gone: anything that asks for `err`/`bad_pos` passes
+  `parse_opts` (whose `bad_pos` form now defaults the options to `{}`), so "diagnostic ×
+  flag" no longer multiplies into an overload per combination. `doc::parse(s, sp)` and
+  `doc::reload(s, sp)` keep the single-flag shorthand. `value` keeps its `comments` and
+  `parse_opts` forms (it has no source text, so `policy` is documented as ignored).
+- Four rules above are pinned by `dev/api_gate.cpp`: absence of the removed overloads, absence
+  of public `i64/u64/dbl/bl` on all four receivers, `const value_ref` from const subscripts,
+  and the `&&` form of `to_value`. Cross-layer read agreement is now asserted per node kind in
+  `dev/conformance.cpp` (section T9), which is what caught the two `as<T>` divergences above.
+
 ### Changed
 
 - **Serialisation writes straight into the destination.** `doc::dump`,

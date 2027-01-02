@@ -21,7 +21,7 @@ int main() {
   auto d = mjs::doc::parse(s);
   auto d2 = mjs::doc::parse(s, ec); if (ec == mjs::err::ok) {}
   auto d3 = mjs::doc::parse(s, mjs::source_policy::drop);
-  auto d3b = mjs::doc::parse(s, ec, mjs::source_policy::drop);
+  auto d3b = mjs::doc::parse(s, ec, mjs::parse_opts{mjs::source_policy::drop});
   auto d4 = mjs::doc::parse_insitu(std::move(body));
   auto d5 = mjs::doc::adopt(std::string(s));
   (void)d2; (void)d3; (void)d3b; (void)d4; (void)d5;
@@ -99,7 +99,7 @@ int main() {
   (void)mjs::nesting_depth(s);
   d.reload(s);
   d.reload(s, ec);
-  d.reload(s, ec, mjs::source_policy::drop);
+  d.reload(s, ec, mjs::parse_opts{mjs::source_policy::drop});
   (void)mjs::value::parse(s);
   (void)mjs::value::parse(s, mjs::comments::allow);
   w.reload(s);
@@ -161,7 +161,7 @@ int main() {
   // ---- 带错误位置与流解析（README §生产就绪 提到 bad_pos）----
   mjs::err ec2{};
   size_t bad2 = 0;
-  (void)mjs::doc::parse(std::string_view(s), ec2, bad2);
+  (void)mjs::doc::parse(std::string_view(s), ec2, bad2, mjs::parse_opts{});
   (void)mjs::value::parse(std::string_view(s), ec2, bad2);
   std::istringstream is2(s);
   (void)mjs::doc::parse(is2);

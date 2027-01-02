@@ -1353,13 +1353,7 @@ class doc {
     return dd;
   }
 
-  static doc parse(std::string_view s, err& ec) { return parse(s, ec, source_policy::drop); }
-
-  static doc parse(std::string_view s, err& ec, source_policy sp) {
-    doc d = parse(s, sp);
-    ec = d.valid() ? err::ok : err::bad_syntax;
-    return d;
-  }
+  static doc parse(std::string_view s, err& ec) { return parse(s, ec, parse_opts{}); }
 
   // 注释只在显式允许时放行。读侧用 doc 的服务端要读带注释的配置，所以这一格必须
   // 和 value::parse 一样能开（1.0.0 之前只有 value 能开，是能力缺口不是风格问题）。
@@ -1371,11 +1365,9 @@ class doc {
 
   // 解析失败时把出错字节偏移写进 bad_pos（成功时置 0）。没有这个入口，
   // 层里就只能报一个 bad_syntax，调用方拿不到"错在第几个字节"。
-  static doc parse(std::string_view s, err& ec, size_t& bad_pos, source_policy sp = source_policy::drop) {
-    return parse(s, ec, bad_pos, parse_opts{sp, comments::reject});
-  }
-
-  static doc parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
+  // 规则：带诊断的形态只收 parse_opts —— 简写（parse(s, sp)）只存在于最简单的那一格，
+  // 否则每一种诊断组合都要再复制一份简写，2×2 就是这么长出来的。
+  static doc parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o = {}) {
     yyjson_read_err re{};
     doc dd = parse_core_(s, o, &re);
     if (dd.d_) { ec = err::ok; bad_pos = 0; } else { ec = err::bad_syntax; bad_pos = re.pos; }
@@ -1401,14 +1393,10 @@ class doc {
     return d;
   }
 
-  bool reload(std::string_view s) { return reload(s, source_policy::drop); }
+  bool reload(std::string_view s) { return reload(s, parse_opts{}); }
   bool reload(std::string_view s, source_policy sp) { return reload(s, parse_opts{sp, comments::reject}); }
 
-  bool reload(std::string_view s, err& ec) { return reload(s, ec, source_policy::drop); }
-
-  bool reload(std::string_view s, err& ec, source_policy sp) {
-    return reload(s, ec, parse_opts{sp, comments::reject});
-  }
+  bool reload(std::string_view s, err& ec) { return reload(s, ec, parse_opts{}); }
 
   bool reload(std::string_view s, const parse_opts& o) {
     doc d = parse_core_(s, o, nullptr);
@@ -1420,10 +1408,6 @@ class doc {
   bool reload(std::string_view s, err& ec, const parse_opts& o) {
     size_t bp = 0;                 // 不带 bad_pos 的入口：偏移只在本函数内消化
     return reload(s, ec, bp, o);
-  }
-
-  bool reload(std::string_view s, err& ec, size_t& bad_pos, source_policy sp = source_policy::drop) {
-    return reload(s, ec, bad_pos, parse_opts{sp, comments::reject});
   }
 
   bool reload(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
@@ -1960,12 +1944,26 @@ class value_ref {
     else if constexpr (std::is_same_v<T, const char*>) {
       static_assert(!sizeof(T), "as<T> cannot return const char*: use sv() or as<std::string>() — a bare pointer cannot express ownership");
     }
-    else if constexpr (std::is_same_v<T, bool>) return is_bool() ? yyjson_mut_get_bool(n_) : def;
+    // 与 view::as<T> 逐条同口径：bool 只认 bool 节点；整数越界一律回 def，绝不静默回绕
+    // （2^64-1 读 int64 得 def，-5 读 uint64 得 def，3e9 读 int32 得 def）。
+    else if constexpr (std::is_same_v<T, bool>) return bl(def);
     else if constexpr (std::is_integral_v<T>) {
-      if constexpr (std::is_signed_v<T>) return static_cast<T>(i64_(static_cast<int64_t>(def)));
-      else return static_cast<T>(u64_(static_cast<uint64_t>(def)));
+      if constexpr (std::is_signed_v<T>) {
+        const int64_t x = i64(static_cast<int64_t>(def));
+        if constexpr (sizeof(T) < sizeof(int64_t)) {
+          if (x < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+              x > static_cast<int64_t>(std::numeric_limits<T>::max())) return def;
+        }
+        return static_cast<T>(x);
+      } else {
+        const uint64_t x = u64(static_cast<uint64_t>(def));
+        if constexpr (sizeof(T) < sizeof(uint64_t)) {
+          if (x > static_cast<uint64_t>(std::numeric_limits<T>::max())) return def;
+        }
+        return static_cast<T>(x);
+      }
     }
-    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl_(static_cast<double>(def)));
+    else if constexpr (std::is_floating_point_v<T>) return static_cast<T>(dbl(static_cast<double>(def)));
     else if constexpr (detail::is_vector<T>::value) {
       using E = typename T::value_type;
       T out;
@@ -2027,11 +2025,12 @@ class value_ref {
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
   value_ref operator[](I i) { return (*this)[size_t(i)]; }
 
-  // 只读下标：不补占位（const 的对象不该因为读一次就长出新键）
-  value_ref operator[](std::string_view key) const { return ro_key_(key); }
-  value_ref operator[](size_t i) const { return ro_idx_(i); }
+  // 只读下标：不补占位（const 的对象不该因为读一次就长出新键），且返回**只读句柄**
+  // —— 所以 j["a"] = 1 在 j 为 const 时是编译错误，而不是悄悄改树。读侧照旧。
+  const value_ref operator[](std::string_view key) const { return ro_key_(key); }
+  const value_ref operator[](size_t i) const { return ro_idx_(i); }
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  value_ref operator[](I i) const { return (*this)[size_t(i)]; }
+  const value_ref operator[](I i) const { return (*this)[size_t(i)]; }
 
   value_ref find(std::string_view key) const { return ro_key_(key); }
   value_ref find_path(std::string_view p) const {
@@ -2336,7 +2335,7 @@ class value_ref {
 
   // ---- 比较 ----
   bool operator==(const value_ref& o) const {
-    if (is_number() && o.is_number()) return dbl_(0.0) == o.dbl_(0.0);
+    if (is_number() && o.is_number()) return dbl(0.0) == o.dbl(0.0);
     if (!n_ || !o.n_) return is_null() && o.is_null();
     return yyjson_mut_equals(n_, o.n_);
   }
@@ -2416,8 +2415,11 @@ class value_ref {
     if (!n_ || !yyjson_mut_is_arr(n_)) return {};
     return value_ref(d_, yyjson_mut_arr_get(n_, i));
   }
-  // 与 view::i64/u64 逐条同口径（门禁第 17 项会把两层同一格的结果对起来）
-  int64_t i64_(int64_t def) const {
+ private:
+  // 四个内部标量助手：与 view::i64/u64/dbl/bl 逐条同口径、同名（原先这里是 i64_/u64_/dbl_，
+  // 少一个 bl_，于是同一个动作在两个层里拼法不同）。它们不在公开面上 ——
+  // 标量读取对外的唯一名字是 as<T>(def)，四个助手只是它的分支实现。
+  int64_t i64(int64_t def) const {
     if (!n_) return def;
     if (yyjson_mut_is_sint(n_)) return yyjson_mut_get_sint(n_);
     if (yyjson_mut_is_uint(n_)) {
@@ -2429,10 +2431,10 @@ class value_ref {
       if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return def;
       return static_cast<int64_t>(r);
     }
-    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1 : 0;
+    // bool 不是整数：与 view 同口径，一律回 def（不做"true -> 1"的静默转换）
     return def;
   }
-  uint64_t u64_(uint64_t def) const {
+  uint64_t u64(uint64_t def) const {
     if (!n_) return def;
     if (yyjson_mut_is_uint(n_)) return yyjson_mut_get_uint(n_);
     if (yyjson_mut_is_sint(n_)) {
@@ -2444,16 +2446,21 @@ class value_ref {
       if (!(r >= 0.0 && r < 18446744073709551616.0)) return def;
       return static_cast<uint64_t>(r);
     }
-    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1u : 0u;
     return def;
   }
-  double dbl_(double def) const {
+  double dbl(double def) const {
     if (!n_) return def;
     if (yyjson_mut_is_real(n_)) return yyjson_mut_get_real(n_);
     if (yyjson_mut_is_sint(n_)) return static_cast<double>(yyjson_mut_get_sint(n_));
     if (yyjson_mut_is_uint(n_)) return static_cast<double>(yyjson_mut_get_uint(n_));
-    if (yyjson_mut_is_bool(n_)) return yyjson_mut_get_bool(n_) ? 1.0 : 0.0;
     return def;
+  }
+
+  // 与 view::bl 逐字同义：只认 bool 节点，其它一律回 def。
+  // 数字 -> bool 的隐式转换是"静默转换"，与本库 as<T> 的契约（给我这个 T，给不了就回 def）冲突。
+  bool bl(bool def) const {
+    if (!n_) return def;
+    return yyjson_mut_is_bool(n_) ? yyjson_mut_get_bool(n_) : def;
   }
 
   yyjson_mut_doc* d_ = nullptr;
@@ -2599,10 +2606,10 @@ class value {
   value_ref operator[](size_t i) { return write_()[i]; }
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
   value_ref operator[](I i) { return (*this)[size_t(i)]; }
-  value_ref operator[](std::string_view key) const { const value_ref r = read_(); return r[key]; }
-  value_ref operator[](size_t i) const { const value_ref r = read_(); return r[i]; }
+  const value_ref operator[](std::string_view key) const { const value_ref r = read_(); return r[key]; }
+  const value_ref operator[](size_t i) const { const value_ref r = read_(); return r[i]; }
   template <class I, std::enable_if_t<std::is_integral_v<I> && !std::is_same_v<I, bool> && !std::is_same_v<I, size_t>, int> = 0>
-  value_ref operator[](I i) const { return (*this)[size_t(i)]; }
+  const value_ref operator[](I i) const { return (*this)[size_t(i)]; }
 
   bool contains(std::string_view key) const { const value_ref r = read_(); return r.contains(key); }
   value_ref find(std::string_view key) const { const value_ref r = read_(); return r[key]; }
@@ -2651,7 +2658,9 @@ class value {
   T as(T def = T{}) const { return read_().template as<T>(def); }
 
   // value 自己就是那棵树，to_value 返回自身（动词在三个类型上同名）
-  const value& to_value() const { return *this; }
+  const value& to_value() const& { return *this; }
+  // 右值形态：std::move(v).to_value() 是移动，不是深拷贝（view::to_value 返回的就是值）
+  value to_value() && { return std::move(*this); }
 
   // ---- 比较 ----
   bool operator==(const value& o) const {
@@ -2716,7 +2725,7 @@ class value {
   }
   // 与 doc 同一套入口：写侧解析也收 parse_opts。policy 在这里没有意义 ——
   // value 的树本来就是自己 arena 里的可变副本，没有"源文本"可言（source() 也不存在），
-  // 只取 cs。留着同一套形状是为了让"读侧/写侧"的调用点长得一样。
+  // 只取 cs；留着同一套形状是为了让"读侧/写侧"的调用点长得一样（这条也被 conformance 钉住）。
   static value parse(std::string_view s, const parse_opts& o) { return parse(s, o.cs); }
   static value parse(std::string_view s, err& ec, const parse_opts& o) { return parse(s, ec, o.cs); }
   static value parse(std::string_view s, err& ec, size_t& bad_pos, const parse_opts& o) {
@@ -2951,7 +2960,7 @@ inline value value_ref::to_value() const {
   return value(d);
 }
 inline bool value_ref::operator==(const value& o) const {
-  if (o.is_number() && is_number()) return dbl_(0.0) == o.read_().as<double>();
+  if (o.is_number() && is_number()) return dbl(0.0) == o.read_().as<double>();
   if (!n_) return o.is_null();
   const yyjson_mut_val* b = o.root_();
   if (!b) return is_null();
