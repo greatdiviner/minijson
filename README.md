@@ -591,7 +591,29 @@ This library does not claim to be bug-free — no library can, and a README that
 | The standard it advertises is the standard it builds with | `-std=c++17` compile of the header, the probe, the matrix and the full conformance run | `dev/gate.sh` step 16, CI step `C++17 build` |
 | The documentation cannot drift | every API call printed in this README, and both sides of the six S-blocks, are compiled by a probe | `dev/gate.sh` step 13 |
 
-Nineteen gates, all of which must pass, and all of which pass on the committed tree:
+Nineteen gates, all of which must pass, and all of which pass on the committed tree. The third column is what a red row means; the fourth is the smallest thing that re-runs it — and `bash dev/gate.sh` runs all nineteen.
+
+| # | Gate | Red means | Re-run |
+| --- | --- | --- | --- |
+| 01 | header standalone | a missing include that only shows up when `minijson.h` is the first thing included | `dev/gate.sh` step 1 |
+| 02 | zero warnings | any warning under `-Wall -Wextra -Wpedantic`, in the header, the probes or the tests | step 2 |
+| 03 | no exceptions, no RTTI | a `throw`, a `try` or a `dynamic_cast` that only fails to build once those switches are on | step 3 |
+| 04 | `view_gate` | the read layer and the kernel disagreeing on a single byte | step 4 |
+| 05 | `value_gate` | the owning layer and the kernel disagreeing on a single byte | step 5 |
+| 06 | one public header | a second header appearing in the tree | step 6 |
+| 07 | explicit kernel dependency | the kernel arriving by transitive include instead of `#include "yyjson.h"` | step 7 |
+| 08 | `api_gate` | a documented name missing, a removed alias still compiling, a read-only algorithm that will not take both `view` and `value_ref`, `doc::ok()` or a public `i64/u64/dbl/bl`, a const subscript handing back a mutable handle, `to_value() &&` not returning `value`, or the `(s, ec, sp)` parse forms coming back | step 8 |
+| 09 | one version source | the header version and the CMake package version drifting apart (`MJ_GATE_CMAKE=1` also builds and runs `ctest`) | step 9 |
+| 10 | `conformance` | any of **5 022 872** checks failing, over 10 corpora plus 125 fuzz inputs | step 10 |
+| 11 | concurrency | a data race on concurrent dumps of one `doc` (ThreadSanitizer) | step 11 |
+| 12 | memory safety | any read or write past an allocation, over the whole conformance run, kernel compiled under ASan too | step 12 |
+| 13 | documentation contract | a call printed in this README, or either side of S1–S6, that does not compile | step 13 |
+| 14 | differential fuzz | three writers emitting different bytes, or the two implementations accepting or rejecting differently | step 14 |
+| 15 | coverage-guided fuzz | the same four invariants broken on inputs the generator reaches (skipped locally without clang; 120 s per push in CI) | step 15, CI job `fuzz` |
+| 16 | C++17 | anything in the public surface that needs more than the advertised `-std=c++17` | step 16 |
+| 17 | method × handle × state matrix | a public method that only works on its easy input: **1 827** cells — 8 JSON kinds × 4 handles, plus the 9th state (`invalid`) where every read must return its default and `type()` must not say `null` | step 17 |
+| 18 | `write_api` | a write verb that compiles but misbehaves: in-place assignment moving the node, `merge_patch` off the RFC 7396 table, `MJS_FIELDS` not round-tripping, `dump_view` disagreeing across the four types, a stream parse losing the error position, iteration by reference not editing, a path syntax misread | step 18 |
+| 19 | `realworld` | a real protocol shape breaking anywhere in the chain: 14 payloads, 7 519 nodes, 1 778 sampled paths, three writers byte-identical to the kernel, node by node against nlohmann — point it at captured traffic with `MJS_CORPUS_DIR=…` | step 19 |
 
 01. The header compiles standalone (no other include needed).
 02. `-Wall -Wextra -Wpedantic` produce zero warnings.
